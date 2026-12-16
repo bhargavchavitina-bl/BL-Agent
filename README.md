@@ -45,16 +45,18 @@ Deploy the Gemini Live + Permission Gate cloud brain to **Render** (Linux) and c
 
 *(Optional)* If you pre-build `client/` (`cd client && npm install && npm run build`), `orchestrator.cloud_server:app` automatically serves the Voice Command Center UI from `/` alongside `/ws` and `/ws/bridge`.
 
-#### 2. Local Windows Bridge (`local_bridge.py`)
-On your Windows machine, install only the local automation dependencies and connect outbound to your Render WebSocket URL:
+#### 2. Local Windows Bridge (`local_bridge.py` or `VoiceOS-Bridge.exe`)
+On your Windows machine, either build the standalone `.exe` once with `build_bridge_exe.bat` (outputs `dist\VoiceOS-Bridge.exe` with `wss://bl-agent.onrender.com/ws/bridge` baked in) or run Python directly:
 
 ```powershell
 cd voice-computer-agent
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-local.txt
-.\.venv\Scripts\python.exe local_bridge.py --server wss://<your-render-app>.onrender.com/ws/bridge
+.\.venv\Scripts\python.exe local_bridge.py --server wss://bl-agent.onrender.com/ws/bridge
 ```
-If `BRIDGE_TOKEN` is configured on Render, pass `--token <your-token>` (or set `BRIDGE_TOKEN` in `.env`).
+On first launch, the bridge generates and saves a persistent 6-character pairing code (e.g. `A7X-92K`) in `~/.voiceos_bridge.json` and prints:
+`Your Laptop Pairing Code: A7X-92K (Enter this code in the web dashboard)`.
+Enter that code in the **Pair Laptop** box in the top bar of the web UI to control your own laptop securely.
 
 ---
 

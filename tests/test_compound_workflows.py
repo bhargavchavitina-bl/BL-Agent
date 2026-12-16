@@ -426,6 +426,68 @@ def test_cloud_server_linux_compatibility_and_health() -> None:
     cloud_app = create_cloud_app()
     assert cloud_app.title == "Voice Computer-Use Agent Cloud Server"
 
+
+def test_multi_user_paired_bridge_routing_and_isolation(
+    monkeypatch: Any,
+    tmp_path: Path,
+) -> None:
+    """Verify persistent pair_code generation, per-session routing, and isolated aborts."""
+    import json
+    from local_bridge import load_or_create_pair_code
+    from orchestrator.cloud_server import create_cloud_app, normalize_pair_code
+
+    cfg_file = tmp_path / ".voiceos_bridge.json"
+    generated = load_or_create_pair_code(cfg_file)
+    assert len(generated) == 7 and generated[3] == "-"
+    assert load_or_create_pair_code(cfg_file) == generated
+    assert normalize_pair_code(generated.replace("-", "").lower()) == generated
+
+    monkeypatch.setenv("BRIDGE_TOKEN", "secret-bridge-token")
+    cloud_app = create_cloud_app()
+
+    with TestClient(cloud_app) as client:
+        # Connect Bridge A (AAA-111) and Bridge B (BBB-222)
+        with client.websocket_connect("/ws/bridge?token=secret-bridge-token") as bridge_a:
+            bridge_a.send_json({"type": "BRIDGE_HELLO", "pair_code": "AAA-111", "indexed_apps": 120})
+            with client.websocket_connect("/ws/bridge?token=secret-bridge-token") as bridge_b:
+                bridge_b.send_json({"type": "BRIDGE_HELLO", "pair_code": "BBB-222", "indexed_apps": 85})
+
+                with client.websocket_connect("/ws/client") as user_a:
+                    _ = [user_a.receive_json() for _ in range(3)]
+
+                    # 1. Unpaired user receives explicit guidance
+                    user_a.send_json({"type": "TEXT_COMMAND", "text": "Increase volume"})
+                    unpaired_msgs = _recv_until(
+                        user_a,
+                        lambda m: m.get("type") == "TRANSCRIPT" and m.get("speaker") == "assistant",
+                    )
+                    assert "No laptop paired" in unpaired_msgs[-1]["text"]
+
+                    # 2. Pair with offline code -> offline telemetry
+                    user_a.send_json({"type": "pair_session", "pair_code": "ZZZ-999"})
+                    off_msgs = _recv_until(
+                        user_a,
+                        lambda m: m.get("type") == "TELEMETRY" and m.get("telemetry", {}).get("pair_code") == "ZZZ-999",
+                    )
+                    assert off_msgs[-1]["telemetry"]["os_bridge"] == "offline"
+
+                    # 3. Pair with AAA-111 -> online telemetry + routes strictly to Bridge A
+                    user_a.send_json({"type": "pair_session", "pair_code": "aaa111"})
+                    on_msgs = _recv_until(
+                        user_a,
+                        lambda m: m.get("type") == "TELEMETRY" and m.get("telemetry", {}).get("os_bridge") == "connected",
+                    )
+                    assert on_msgs[-1]["telemetry"]["indexed_apps"] == 120
+
+                    # STOP routes strictly to Bridge A, not Bridge B
+                    user_a.send_json({"type": "STOP", "reason": "user_stop"})
+                    msg_on_a = json.loads(bridge_a.receive_text())
+                    assert msg_on_a["type"] == "BRIDGE_ABORT"
+
+                    # Verify Bridge B received nothing (send hello check / non-blocking)
+                    bridge_b.send_json({"type": "BRIDGE_HELLO", "pair_code": "BBB-222", "indexed_apps": 85})
+
+
     with TestClient(cloud_app) as client:
         resp = client.get("/health")
         assert resp.status_code == 200

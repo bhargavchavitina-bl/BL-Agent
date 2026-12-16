@@ -103,6 +103,7 @@ export interface ServerEnvelope {
     gemini_status?: string;
     indexed_apps?: number;
     os_bridge?: string;
+    pair_code?: string;
   };
   timestamp_ms?: number;
 }

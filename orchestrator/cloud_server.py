@@ -1,8 +1,7 @@
-"""Linux-compatible cloud orchestrator server for Render deployment.
+"""Multi-user Linux-compatible cloud orchestrator server for Render deployment.
 
-Runs Gemini Live, FastPathRouter, and PermissionGate in the cloud while
-forwarding OS/browser/UI actions over a reverse WebSocket to local_bridge.py.
-Zero Windows-only modules are imported here.
+Routes tool executions and emergency aborts from each browser session strictly
+to the paired laptop WebSocket in `bridges[pair_code]`.
 """
 
 from __future__ import annotations
@@ -12,9 +11,11 @@ import base64
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -46,130 +47,194 @@ from orchestrator.voice.gemini_live_client import GeminiLiveSessionManager
 
 logger = logging.getLogger(__name__)
 
+_PAIR_CLEAN_RE = re.compile(r"[^A-Z0-9]")
+
+
+def normalize_pair_code(raw: str | None) -> str:
+    """Normalize pairing code to canonical XXX-XXX format when 6 chars."""
+    cleaned = _PAIR_CLEAN_RE.sub("", (raw or "").strip().upper())
+    if len(cleaned) == 6:
+        return f"{cleaned[:3]}-{cleaned[3:]}"
+    return cleaned
+
+
+@dataclass
+class BridgeSession:
+    pair_code: str
+    ws: WebSocket
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
+    indexed_apps: int = 0
+    client_platform: str = "win32"
+
 
 class RemoteBridgeHub:
-    """Manages the reverse WebSocket connection to the user's Windows local_bridge.py."""
+    """Multi-user registry mapping pair_code -> connected Windows local_bridge.py."""
 
-    def __init__(self, interrupt_bus: InterruptBus, bridge_token: str = "") -> None:
-        self.interrupt_bus = interrupt_bus
+    def __init__(self, bridge_token: str = "") -> None:
         self.bridge_token = bridge_token.strip()
-        self._bridge_ws: WebSocket | None = None
-        self._send_lock = asyncio.Lock()
-        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self.indexed_apps: int = 0
-        self.client_platform: str = "disconnected"
-        self._listeners: list[Any] = []
+        self.bridges: dict[str, WebSocket] = {}
+        self._sessions: dict[str, BridgeSession] = {}
+        self._status_listeners: dict[str, list[Any]] = {}
 
-    @property
-    def is_connected(self) -> bool:
-        return self._bridge_ws is not None
+    def is_connected(self, pair_code: str | None) -> bool:
+        norm = normalize_pair_code(pair_code)
+        return bool(norm and norm in self.bridges)
 
-    def add_status_listener(self, cb: Any) -> None:
-        if cb not in self._listeners:
-            self._listeners.append(cb)
+    def get_session(self, pair_code: str | None) -> BridgeSession | None:
+        norm = normalize_pair_code(pair_code)
+        return self._sessions.get(norm) if norm else None
 
-    def remove_status_listener(self, cb: Any) -> None:
-        if cb in self._listeners:
-            self._listeners.remove(cb)
+    def add_status_listener(self, pair_code: str, cb: Any) -> None:
+        norm = normalize_pair_code(pair_code)
+        if not norm:
+            return
+        listeners = self._status_listeners.setdefault(norm, [])
+        if cb not in listeners:
+            listeners.append(cb)
 
-    async def _notify_status(self) -> None:
-        for cb in list(self._listeners):
+    def remove_status_listener(self, pair_code: str, cb: Any) -> None:
+        norm = normalize_pair_code(pair_code)
+        if not norm:
+            return
+        listeners = self._status_listeners.get(norm, [])
+        if cb in listeners:
+            listeners.remove(cb)
+
+    async def _notify_status(self, pair_code: str) -> None:
+        norm = normalize_pair_code(pair_code)
+        for cb in list(self._status_listeners.get(norm, [])):
             try:
-                await cb()
+                await cb(norm)
             except Exception:
                 pass
 
-    async def attach(self, ws: WebSocket) -> None:
-        self._bridge_ws = ws
-        await self._notify_status()
+    async def attach(self, pair_code: str, ws: WebSocket) -> BridgeSession:
+        norm = normalize_pair_code(pair_code)
+        old_session = self._sessions.get(norm)
+        if old_session is not None and old_session.ws is not ws:
+            for fut in list(old_session.pending.values()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError("Replaced by a newer local bridge connection"))
+            old_session.pending.clear()
+            try:
+                await old_session.ws.close(code=1000, reason="Replaced by new connection")
+            except Exception:
+                pass
 
-    async def detach(self) -> None:
-        self._bridge_ws = None
-        self.client_platform = "disconnected"
-        for fut in list(self._pending.values()):
-            if not fut.done():
-                fut.set_exception(RuntimeError("Local Windows bridge disconnected"))
-        self._pending.clear()
-        await self._notify_status()
+        session = BridgeSession(pair_code=norm, ws=ws)
+        self.bridges[norm] = ws
+        self._sessions[norm] = session
+        await self._notify_status(norm)
+        return session
 
-    def resolve_response(self, exec_id: str, payload: dict[str, Any]) -> None:
-        fut = self._pending.pop(exec_id, None)
+    async def detach(self, pair_code: str, ws: WebSocket) -> None:
+        norm = normalize_pair_code(pair_code)
+        if self.bridges.get(norm) is not ws:
+            return
+        self.bridges.pop(norm, None)
+        session = self._sessions.pop(norm, None)
+        if session is not None:
+            for fut in list(session.pending.values()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError(f"Laptop '{norm}' disconnected"))
+            session.pending.clear()
+        await self._notify_status(norm)
+
+    def resolve_response(self, pair_code: str, exec_id: str, payload: dict[str, Any]) -> None:
+        session = self.get_session(pair_code)
+        if session is None:
+            return
+        fut = session.pending.pop(exec_id, None)
         if fut is not None and not fut.done():
             fut.set_result(payload)
 
-    async def _send_bridge(self, payload: dict[str, Any]) -> None:
-        if self._bridge_ws is None:
-            raise RuntimeError(
-                "Local Windows bridge is not connected. Run `python local_bridge.py` on your Windows PC."
-            )
-        async with self._send_lock:
-            await self._bridge_ws.send_text(json.dumps(payload))
+    async def _send_bridge(self, session: BridgeSession, payload: dict[str, Any]) -> None:
+        async with session.send_lock:
+            await session.ws.send_text(json.dumps(payload))
 
-    async def send_abort(self, reason: str) -> None:
-        for fut in list(self._pending.values()):
+    async def send_abort(self, pair_code: str | None, reason: str) -> None:
+        session = self.get_session(pair_code)
+        if session is None:
+            return
+        for fut in list(session.pending.values()):
             if not fut.done():
                 fut.set_exception(OperationAbortedError(reason))
-        self._pending.clear()
-        if self._bridge_ws is not None:
-            try:
-                await self._send_bridge({"type": "BRIDGE_ABORT", "reason": reason})
-            except Exception:
-                pass
+        session.pending.clear()
+        try:
+            await self._send_bridge(session, {"type": "BRIDGE_ABORT", "reason": reason})
+        except Exception:
+            pass
 
-    async def get_foreground_context(self) -> tuple[str, str]:
-        if self._bridge_ws is None:
+    async def send_abort_all(self, reason: str) -> None:
+        for code in list(self._sessions.keys()):
+            await self.send_abort(code, reason)
+
+    async def get_foreground_context(self, pair_code: str | None) -> tuple[str, str]:
+        session = self.get_session(pair_code)
+        if session is None:
             return "", ""
         exec_id = f"fg-{uuid.uuid4().hex[:8]}"
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self._pending[exec_id] = fut
+        session.pending[exec_id] = fut
         try:
-            await self._send_bridge({"type": "BRIDGE_GET_FOREGROUND", "exec_id": exec_id})
+            await self._send_bridge(session, {"type": "BRIDGE_GET_FOREGROUND", "exec_id": exec_id})
             resp = await asyncio.wait_for(fut, timeout=0.5)
             return str(resp.get("title") or ""), str(resp.get("process") or "")
         except Exception:
-            self._pending.pop(exec_id, None)
+            session.pending.pop(exec_id, None)
             return "", ""
 
     async def execute_remote_step(
         self,
+        pair_code: str | None,
         call: ToolCallRequest,
         *,
+        interrupt_bus: InterruptBus,
         wait_for_window: str = "",
         timeout_s: float = 20.0,
     ) -> dict[str, Any]:
-        if self._bridge_ws is None:
+        norm = normalize_pair_code(pair_code)
+        if not norm:
             raise RuntimeError(
-                "Local Windows bridge is not connected. Run `python local_bridge.py --server <cloud_ws_url>` on your Windows PC."
+                "No laptop paired yet. Enter your 6-character Pairing Code in the TelemetryBar first."
             )
+        session = self.get_session(norm)
+        if session is None:
+            raise RuntimeError(
+                f"Laptop '{norm}' is currently offline. Launch VoiceOS-Bridge on that laptop and retry."
+            )
+
         exec_id = f"exec-{uuid.uuid4().hex[:10]}"
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self._pending[exec_id] = fut
+        session.pending[exec_id] = fut
 
         def _on_abort(reason: str) -> None:
             if not fut.done():
                 fut.set_exception(OperationAbortedError(reason))
 
-        self.interrupt_bus.register_callback(_on_abort)
+        interrupt_bus.register_callback(_on_abort)
         try:
             await self._send_bridge(
+                session,
                 {
                     "type": "BRIDGE_EXECUTE_STEP",
                     "exec_id": exec_id,
                     "call": call.model_dump(),
                     "wait_for_window": wait_for_window,
-                }
+                },
             )
             resp = await asyncio.wait_for(fut, timeout=timeout_s)
             if not resp.get("success", False):
                 raise RuntimeError(str(resp.get("error") or "Remote execution failed"))
             return dict(resp.get("data") or {})
         finally:
-            self.interrupt_bus.unregister_callback(_on_abort)
-            self._pending.pop(exec_id, None)
+            interrupt_bus.unregister_callback(_on_abort)
+            session.pending.pop(exec_id, None)
 
 
 class CloudToolDispatcher:
-    """Cloud-side multi-step dispatcher enforcing PermissionGate and forwarding to RemoteBridgeHub."""
+    """Per-session multi-step dispatcher enforcing PermissionGate & routing strictly to bridges[pair_code]."""
 
     def __init__(
         self,
@@ -177,11 +242,17 @@ class CloudToolDispatcher:
         state_machine: AgentStateMachine,
         permission_gate: PermissionGate,
         bridge_hub: RemoteBridgeHub,
+        pair_code: str = "",
     ) -> None:
         self.interrupt_bus = interrupt_bus
         self.state_machine = state_machine
         self.permission_gate = permission_gate
         self.bridge_hub = bridge_hub
+        self.pair_code = normalize_pair_code(pair_code)
+
+    def set_pair_code(self, pair_code: str) -> str:
+        self.pair_code = normalize_pair_code(pair_code)
+        return self.pair_code
 
     async def execute_sequence(
         self,
@@ -215,17 +286,18 @@ class CloudToolDispatcher:
         results: list[ToolResult] = []
         for idx, step in enumerate(steps, start=1):
             if self.interrupt_bus.is_aborted(gen):
-                aborted = ToolResult(
-                    id=step.id or f"{wf_id}-{idx}",
-                    name=step.tool,
-                    success=False,
-                    aborted=True,
-                    message=f"Step {idx}/{total} aborted",
-                    step_index=idx,
-                    total_steps=total,
-                    workflow_id=wf_id,
+                results.append(
+                    ToolResult(
+                        id=step.id or f"{wf_id}-{idx}",
+                        name=step.tool,
+                        success=False,
+                        aborted=True,
+                        message=f"Step {idx}/{total} aborted",
+                        step_index=idx,
+                        total_steps=total,
+                        workflow_id=wf_id,
+                    )
                 )
-                results.append(aborted)
                 break
 
             call = ToolCallRequest(
@@ -311,7 +383,17 @@ class CloudToolDispatcher:
         with self.interrupt_bus.track_current_task():
             try:
                 self.interrupt_bus.raise_if_aborted(gen)
-                fg_title, _ = await self.bridge_hub.get_foreground_context()
+
+                if not self.pair_code:
+                    raise RuntimeError(
+                        "No laptop paired. Enter your 6-character Pairing Code (e.g. A7X-92K) in the top bar first."
+                    )
+                if not self.bridge_hub.is_connected(self.pair_code):
+                    raise RuntimeError(
+                        f"Paired laptop '{self.pair_code}' is offline. Start VoiceOS-Bridge on that laptop."
+                    )
+
+                fg_title, _ = await self.bridge_hub.get_foreground_context(self.pair_code)
                 target_ctrl = str(
                     call.args.get("target_description")
                     or call.args.get("hotkey")
@@ -344,7 +426,9 @@ class CloudToolDispatcher:
                     )
                 else:
                     data = await self.bridge_hub.execute_remote_step(
+                        self.pair_code,
                         call,
+                        interrupt_bus=self.interrupt_bus,
                         wait_for_window=wait_for_window,
                     )
                     res = ToolResult(
@@ -464,32 +548,17 @@ class CloudToolDispatcher:
 
 
 class CloudRuntime:
-    """Linux-safe runtime holding Gemini Live, PermissionGate, FastPathRouter, and BridgeHub."""
+    """Shared multi-user registry holding BridgeHub, Settings, and FastPathRouter."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
-        self.interrupt_bus = InterruptBus()
-        self.state_machine = AgentStateMachine(AgentMode.IDLE)
-        self.permission_gate = PermissionGate(
-            interrupt_bus=self.interrupt_bus,
-            state_machine=self.state_machine,
-        )
         self.bridge_hub = RemoteBridgeHub(
-            interrupt_bus=self.interrupt_bus,
             bridge_token=os.environ.get("BRIDGE_TOKEN", ""),
-        )
-        self.dispatcher = CloudToolDispatcher(
-            interrupt_bus=self.interrupt_bus,
-            state_machine=self.state_machine,
-            permission_gate=self.permission_gate,
-            bridge_hub=self.bridge_hub,
         )
         self.fast_path_router = FastPathRouter()
 
     async def shutdown(self) -> None:
-        self.permission_gate.cancel_all("server_shutdown")
-        await self.bridge_hub.send_abort("server_shutdown")
-        await self.interrupt_bus.abort("server_shutdown")
+        await self.bridge_hub.send_abort_all("server_shutdown")
 
 
 def create_cloud_app(settings: Settings | None = None) -> FastAPI:
@@ -497,7 +566,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        logger.info("Cloud Orchestrator started (Linux-safe mode)")
+        logger.info("Multi-User Cloud Orchestrator started (Linux-safe mode)")
         try:
             yield
         finally:
@@ -520,49 +589,96 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "mode": runtime.state_machine.mode.value,
             "gemini_configured": bool(runtime.settings.effective_api_key),
-            "local_bridge_connected": runtime.bridge_hub.is_connected,
-            "indexed_apps": runtime.bridge_hub.indexed_apps,
-            "guardrails": runtime.permission_gate.get_custom_rules(),
+            "active_bridges": len(runtime.bridge_hub.bridges),
+            "local_bridge_connected": len(runtime.bridge_hub.bridges) > 0,
         }
 
     @app.websocket("/ws/bridge")
     async def bridge_websocket(websocket: WebSocket) -> None:
-        token = websocket.query_params.get("token", "")
-        if runtime.bridge_hub.bridge_token and token != runtime.bridge_hub.bridge_token:
+        query_token = websocket.query_params.get("token", "")
+        if runtime.bridge_hub.bridge_token and query_token != runtime.bridge_hub.bridge_token:
             await websocket.close(code=1008, reason="Unauthorized bridge token")
             return
 
         await websocket.accept()
-        await runtime.bridge_hub.attach(websocket)
+        pair_code = ""
         try:
             while True:
                 raw = await websocket.receive_text()
                 data = json.loads(raw)
                 msg_type = str(data.get("type") or "").upper()
+
                 if msg_type == "BRIDGE_HELLO":
-                    runtime.bridge_hub.indexed_apps = int(data.get("indexed_apps") or 0)
-                    runtime.bridge_hub.client_platform = str(data.get("platform") or "win32")
-                    await runtime.bridge_hub._notify_status()
-                elif msg_type in {"BRIDGE_STEP_RESULT", "BRIDGE_FOREGROUND"}:
+                    hello_token = str(data.get("token") or query_token or "")
+                    if runtime.bridge_hub.bridge_token and hello_token != runtime.bridge_hub.bridge_token:
+                        await websocket.close(code=1008, reason="Unauthorized bridge token")
+                        return
+                    pair_code = normalize_pair_code(str(data.get("pair_code") or ""))
+                    if not pair_code:
+                        await websocket.close(code=1008, reason="Missing pair_code in BRIDGE_HELLO")
+                        return
+                    session = await runtime.bridge_hub.attach(pair_code, websocket)
+                    session.indexed_apps = int(data.get("indexed_apps") or 0)
+                    session.client_platform = str(data.get("platform") or "win32")
+                    await runtime.bridge_hub._notify_status(pair_code)
+                    logger.info("Bridge attached for pair_code=%s (%d apps)", pair_code, session.indexed_apps)
+                elif msg_type in {"BRIDGE_STEP_RESULT", "BRIDGE_FOREGROUND"} and pair_code:
                     exec_id = str(data.get("exec_id") or "")
                     if exec_id:
-                        runtime.bridge_hub.resolve_response(exec_id, data)
+                        runtime.bridge_hub.resolve_response(pair_code, exec_id, data)
         except WebSocketDisconnect:
-            logger.info("Local Windows bridge disconnected")
+            logger.info("Bridge disconnected for pair_code=%s", pair_code or "unpaired")
         finally:
-            await runtime.bridge_hub.detach()
+            if pair_code:
+                await runtime.bridge_hub.detach(pair_code, websocket)
 
-    @app.websocket("/ws")
-    async def client_websocket(websocket: WebSocket) -> None:
+    async def handle_client_ws(websocket: WebSocket) -> None:
         await websocket.accept()
         send_lock = asyncio.Lock()
         mic_session_active = False
 
+        # Per-browser-session isolated brain & security context
+        interrupt_bus = InterruptBus()
+        state_machine = AgentStateMachine(AgentMode.IDLE)
+        permission_gate = PermissionGate(
+            interrupt_bus=interrupt_bus,
+            state_machine=state_machine,
+        )
+        dispatcher = CloudToolDispatcher(
+            interrupt_bus=interrupt_bus,
+            state_machine=state_machine,
+            permission_gate=permission_gate,
+            bridge_hub=runtime.bridge_hub,
+            pair_code="",
+        )
+
         async def emit(message: OutboundMessage) -> None:
             async with send_lock:
                 await websocket.send_text(message.model_dump_json())
+
+        async def emit_bridge_telemetry(code: str = "") -> None:
+            active_code = code or dispatcher.pair_code
+            if not active_code:
+                await emit(
+                    OutboundMessage(
+                        type=ServerMessageType.TELEMETRY.value,
+                        telemetry={"os_bridge": "unpaired", "indexed_apps": 0, "pair_code": ""},
+                    )
+                )
+                return
+            sess = runtime.bridge_hub.get_session(active_code)
+            online = sess is not None
+            await emit(
+                OutboundMessage(
+                    type=ServerMessageType.TELEMETRY.value,
+                    telemetry={
+                        "os_bridge": "connected" if online else "offline",
+                        "indexed_apps": sess.indexed_apps if sess else 0,
+                        "pair_code": active_code,
+                    },
+                )
+            )
 
         async def on_state_change(_old: AgentMode, new_mode: AgentMode, reason: str | None) -> None:
             await emit(
@@ -573,37 +689,30 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                 )
             )
 
-        async def on_bridge_status() -> None:
-            await emit(
-                OutboundMessage(
-                    type=ServerMessageType.TELEMETRY.value,
-                    telemetry={
-                        "os_bridge": "connected" if runtime.bridge_hub.is_connected else "awaiting_local_bridge",
-                        "indexed_apps": runtime.bridge_hub.indexed_apps,
-                    },
-                )
-            )
+        async def on_bridge_status(updated_code: str) -> None:
+            if updated_code == dispatcher.pair_code:
+                await emit_bridge_telemetry(updated_code)
 
-        runtime.state_machine.add_listener(on_state_change)
-        runtime.bridge_hub.add_status_listener(on_bridge_status)
+        state_machine.add_listener(on_state_change)
 
         gemini_client = GeminiLiveSessionManager(
             api_key=runtime.settings.effective_api_key,
             model=runtime.settings.gemini_live_model,
             text_model=runtime.settings.gemini_text_model,
-            interrupt_bus=runtime.interrupt_bus,
-            state_machine=runtime.state_machine,
-            pipeline=runtime.dispatcher,  # type: ignore[arg-type]
-            permission_gate=runtime.permission_gate,
+            interrupt_bus=interrupt_bus,
+            state_machine=state_machine,
+            pipeline=dispatcher,  # type: ignore[arg-type]
+            permission_gate=permission_gate,
             emit=emit,
         )
 
         async def handle_stop(reason: str) -> None:
-            runtime.permission_gate.cancel_all(reason)
-            await runtime.bridge_hub.send_abort(reason)
-            latency_ms = await runtime.interrupt_bus.abort(reason)
+            permission_gate.cancel_all(reason)
+            if dispatcher.pair_code:
+                await runtime.bridge_hub.send_abort(dispatcher.pair_code, reason)
+            latency_ms = await interrupt_bus.abort(reason)
             gemini_client.flush_outbound()
-            await runtime.state_machine.to_stopped(reason)
+            await state_machine.to_stopped(reason)
             await emit(OutboundMessage(type=ServerMessageType.TTS_FLUSH.value))
             await emit(
                 OutboundMessage(
@@ -613,18 +722,18 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                     detail=f"Aborted ({reason}) in {latency_ms:.2f} ms",
                 )
             )
-            runtime.interrupt_bus.reset()
+            interrupt_bus.reset()
             if mic_session_active:
-                await runtime.state_machine.to_listening("reset_after_stop")
+                await state_machine.to_listening("reset_after_stop")
             else:
-                await runtime.state_machine.to_idle("reset_after_stop")
+                await state_machine.to_idle("reset_after_stop")
 
         async def run_text_pipeline(raw_text_cmd: str) -> None:
             text = normalize_stt_text(raw_text_cmd)
             if not text:
                 return
 
-            handled, approved = runtime.permission_gate.try_resolve_by_voice(text)
+            handled, approved = permission_gate.try_resolve_by_voice(text)
             if handled:
                 await emit(
                     OutboundMessage(
@@ -641,7 +750,22 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                 return
 
             if fast_match is not None:
-                runtime.interrupt_bus.reset()
+                if not dispatcher.pair_code or not runtime.bridge_hub.is_connected(dispatcher.pair_code):
+                    msg_txt = (
+                        "No laptop paired yet. Enter your 6-character Pairing Code in the top bar first."
+                        if not dispatcher.pair_code
+                        else f"Paired laptop '{dispatcher.pair_code}' is offline. Start VoiceOS-Bridge on that laptop."
+                    )
+                    await emit(
+                        OutboundMessage(
+                            type=ServerMessageType.TRANSCRIPT.value,
+                            speaker="assistant",
+                            text=msg_txt,
+                        )
+                    )
+                    return
+
+                interrupt_bus.reset()
                 call = ToolCallRequest(
                     id=f"fp-{uuid.uuid4().hex[:8]}",
                     name="system_control" if fast_match.executor == "system" else "browser_task",
@@ -649,7 +773,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                     app_name="System" if fast_match.executor == "system" else "Browser",
                     description=fast_match.raw_text,
                 )
-                res = await runtime.dispatcher.execute_tool(call, emit=emit)
+                res = await dispatcher.execute_tool(call, emit=emit)
                 if res.success:
                     await emit(
                         OutboundMessage(
@@ -671,16 +795,16 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             async def _run_gemini_or_fallback() -> None:
                 handled_gemini, gemini_err = await gemini_client.process_text_turn(text)
                 if handled_gemini:
-                    if not runtime.interrupt_bus.is_aborted() and not runtime.state_machine.is_dictating:
+                    if not interrupt_bus.is_aborted() and not state_machine.is_dictating:
                         if mic_session_active:
-                            await runtime.state_machine.to_listening("turn_complete")
+                            await state_machine.to_listening("turn_complete")
                         else:
-                            await runtime.state_machine.to_idle("turn_complete")
+                            await state_machine.to_idle("turn_complete")
                     return
 
                 calls = fallback_plan_from_text(text)
                 if calls:
-                    results = await runtime.dispatcher.execute_chain(calls, emit=emit, goal=text)
+                    results = await dispatcher.execute_chain(calls, emit=emit, goal=text)
                     if all(r.success for r in results):
                         await emit(
                             OutboundMessage(
@@ -689,11 +813,19 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                                 text=f"Done: {text}.",
                             )
                         )
-                    if not runtime.interrupt_bus.is_aborted() and not runtime.state_machine.is_dictating:
+                    elif results and results[-1].message:
+                        await emit(
+                            OutboundMessage(
+                                type=ServerMessageType.TRANSCRIPT.value,
+                                speaker="assistant",
+                                text=results[-1].message,
+                            )
+                        )
+                    if not interrupt_bus.is_aborted() and not state_machine.is_dictating:
                         if mic_session_active:
-                            await runtime.state_machine.to_listening("fallback_complete")
+                            await state_machine.to_listening("fallback_complete")
                         else:
-                            await runtime.state_machine.to_idle("fallback_complete")
+                            await state_machine.to_idle("fallback_complete")
                     return
 
                 await emit(
@@ -708,14 +840,14 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                     )
                 )
 
-            runtime.interrupt_bus.register_task(asyncio.create_task(_run_gemini_or_fallback()))
+            interrupt_bus.register_task(asyncio.create_task(_run_gemini_or_fallback()))
 
         try:
             initial_gemini = "connected" if gemini_client.has_api_key else "offline_no_key"
             await emit(
                 OutboundMessage(
                     type=ServerMessageType.STATE_CHANGE.value,
-                    mode=runtime.state_machine.mode,
+                    mode=state_machine.mode,
                     detail="Connected",
                 )
             )
@@ -723,8 +855,9 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                 OutboundMessage(
                     type=ServerMessageType.TELEMETRY.value,
                     telemetry={
-                        "indexed_apps": runtime.bridge_hub.indexed_apps,
-                        "os_bridge": "connected" if runtime.bridge_hub.is_connected else "awaiting_local_bridge",
+                        "indexed_apps": 0,
+                        "os_bridge": "unpaired",
+                        "pair_code": "",
                         "gemini_live": initial_gemini,
                         "gemini_status": initial_gemini,
                     },
@@ -733,7 +866,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             await emit(
                 OutboundMessage(
                     type=ServerMessageType.GUARDRAILS_STATE.value,
-                    rules=runtime.permission_gate.get_custom_rules(),
+                    rules=permission_gate.get_custom_rules(),
                 )
             )
 
@@ -747,6 +880,25 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                     continue
                 if msg_type == ClientMessageType.STOP.value:
                     await handle_stop(msg.reason or "ws_stop")
+                    continue
+                if msg_type == "PAIR_SESSION":
+                    if dispatcher.pair_code:
+                        runtime.bridge_hub.remove_status_listener(dispatcher.pair_code, on_bridge_status)
+                    new_code = dispatcher.set_pair_code(msg.pair_code or "")
+                    if new_code:
+                        runtime.bridge_hub.add_status_listener(new_code, on_bridge_status)
+                    await emit_bridge_telemetry(new_code)
+                    online = runtime.bridge_hub.is_connected(new_code)
+                    if new_code:
+                        await emit(
+                            OutboundMessage(
+                                type=ServerMessageType.TRANSCRIPT.value,
+                                speaker="system",
+                                text=(
+                                    f"Paired with laptop {new_code} ({'online' if online else 'offline'})."
+                                ),
+                            )
+                        )
                     continue
                 if msg_type == "SET_API_KEY":
                     new_key = (msg.api_key or "").strip()
@@ -765,7 +917,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                     )
                     continue
                 if msg_type == "PERMISSION_RESPONSE":
-                    runtime.permission_gate.resolve(
+                    permission_gate.resolve(
                         msg.request_id,
                         bool(msg.approved),
                         source="ui",
@@ -773,24 +925,24 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                     )
                     continue
                 if msg_type == "GUARDRAILS_UPDATE":
-                    updated = runtime.permission_gate.set_custom_rules(msg.rules or [])
+                    updated = permission_gate.set_custom_rules(msg.rules or [])
                     await emit(OutboundMessage(type=ServerMessageType.GUARDRAILS_STATE.value, rules=updated))
                     continue
                 if msg_type == ClientMessageType.START_LISTENING.value:
                     mic_session_active = True
-                    runtime.interrupt_bus.reset()
-                    await runtime.state_machine.to_listening("client_start_listening")
+                    interrupt_bus.reset()
+                    await state_machine.to_listening("client_start_listening")
                     await gemini_client.start()
                     continue
                 if msg_type == ClientMessageType.STOP_LISTENING.value:
                     mic_session_active = False
                     await gemini_client.stop()
-                    await runtime.state_machine.to_idle("client_stop_listening")
+                    await state_machine.to_idle("client_stop_listening")
                     continue
                 if msg_type == ClientMessageType.AUDIO_PCM.value and msg.pcm_b64:
-                    if runtime.state_machine.mode == AgentMode.STOPPED:
-                        runtime.interrupt_bus.reset()
-                        await runtime.state_machine.to_listening("resume_on_audio")
+                    if state_machine.mode == AgentMode.STOPPED:
+                        interrupt_bus.reset()
+                        await state_machine.to_listening("resume_on_audio")
                     await gemini_client.send_audio(base64.b64decode(msg.pcm_b64))
                     continue
                 if msg_type == ClientMessageType.TEXT_COMMAND.value and msg.text:
@@ -819,21 +971,29 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                             )
                         )
                         await run_text_pipeline(msg.text)
-                    elif runtime.permission_gate.has_pending:
-                        runtime.permission_gate.try_resolve_by_voice(msg.text)
+                    elif permission_gate.has_pending:
+                        permission_gate.try_resolve_by_voice(msg.text)
                     else:
                         fm = runtime.fast_path_router.match(msg.text)
                         if fm is not None and fm.action == "stop":
                             await handle_stop("partial_stop")
         except WebSocketDisconnect:
-            logger.info("Client WebSocket disconnected")
+            logger.info("Client WebSocket disconnected (pair_code=%s)", dispatcher.pair_code or "unpaired")
         finally:
-            runtime.permission_gate.cancel_all("ws_disconnect")
-            runtime.state_machine.remove_listener(on_state_change)
-            runtime.bridge_hub.remove_status_listener(on_bridge_status)
+            permission_gate.cancel_all("ws_disconnect")
+            state_machine.remove_listener(on_state_change)
+            if dispatcher.pair_code:
+                runtime.bridge_hub.remove_status_listener(dispatcher.pair_code, on_bridge_status)
             await gemini_client.stop()
 
-    # Serve built Vite client if present (single-service Render deployment)
+    @app.websocket("/ws/client")
+    async def client_websocket_v2(websocket: WebSocket) -> None:
+        await handle_client_ws(websocket)
+
+    @app.websocket("/ws")
+    async def client_websocket_compat(websocket: WebSocket) -> None:
+        await handle_client_ws(websocket)
+
     client_dist = Path(__file__).resolve().parent.parent / "client" / "dist"
     if client_dist.is_dir():
         assets_dir = client_dist / "assets"

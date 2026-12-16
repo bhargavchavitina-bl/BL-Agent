@@ -1,9 +1,10 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { AgentStoreState } from "../state/agentStore";
 
 interface TelemetryBarProps {
   state: AgentStoreState;
   onSaveApiKey: (apiKey: string) => void;
+  onPairLaptop: (pairCode: string) => void;
 }
 
 function StatusChip({
@@ -73,9 +74,20 @@ function StatusChip({
   return <div style={baseStyle}>{inner}</div>;
 }
 
-export function TelemetryBar({ state, onSaveApiKey }: TelemetryBarProps) {
+export function TelemetryBar({
+  state,
+  onSaveApiKey,
+  onPairLaptop,
+}: TelemetryBarProps) {
   const [editingKey, setEditingKey] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
+  const [pairInput, setPairInput] = useState(state.pairCode);
+
+  useEffect(() => {
+    if (state.pairCode && !pairInput) {
+      setPairInput(state.pairCode);
+    }
+  }, [state.pairCode, pairInput]);
 
   const geminiTone =
     state.telemetry.geminiLive === "connected"
@@ -86,6 +98,22 @@ export function TelemetryBar({ state, onSaveApiKey }: TelemetryBarProps) {
           ? "amber"
           : "slate";
 
+  const bridgeState = state.telemetry.osBridge;
+  const bridgeOnline = bridgeState === "connected" || bridgeState === "ready";
+  const bridgeTone = bridgeOnline
+    ? "green"
+    : bridgeState === "offline" || bridgeState === "disconnected"
+      ? "red"
+      : "amber";
+
+  const bridgeLabel = bridgeOnline
+    ? state.pairCode
+      ? `${state.pairCode} online (${state.telemetry.indexedApps} apps)`
+      : `ready (${state.telemetry.indexedApps} apps)`
+    : state.pairCode
+      ? `${state.pairCode} (${bridgeState})`
+      : bridgeState;
+
   const handleSubmitKey = (e: FormEvent) => {
     e.preventDefault();
     const cleaned = apiKeyInput.trim();
@@ -93,6 +121,14 @@ export function TelemetryBar({ state, onSaveApiKey }: TelemetryBarProps) {
     onSaveApiKey(cleaned);
     setApiKeyInput("");
     setEditingKey(false);
+  };
+
+  const handleSubmitPair = (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = pairInput.trim().toUpperCase();
+    if (!cleaned) return;
+    setPairInput(cleaned);
+    onPairLaptop(cleaned);
   };
 
   return (
@@ -120,8 +156,58 @@ export function TelemetryBar({ state, onSaveApiKey }: TelemetryBarProps) {
           <span style={{ fontSize: 15, fontWeight: 700, letterSpacing: 0.3, color: "#f8fafc" }}>
             Voice Command Center
           </span>
-          <span style={{ fontSize: 11, color: "#64748b" }}>Local Full-Duplex Agent</span>
+          <span style={{ fontSize: 11, color: "#64748b" }}>Multi-User Paired Bridge</span>
         </div>
+
+        {/* Compact Pair Laptop Control */}
+        <form
+          onSubmit={handleSubmitPair}
+          style={{ display: "flex", alignItems: "center", gap: 6 }}
+        >
+          <label
+            htmlFor="pair-code-input"
+            style={{ fontSize: 11, color: "#94a3b8", fontWeight: 600 }}
+          >
+            Pair Laptop:
+          </label>
+          <input
+            id="pair-code-input"
+            type="text"
+            value={pairInput}
+            onChange={(e) => setPairInput(e.target.value.toUpperCase())}
+            placeholder="A7X-92K"
+            maxLength={10}
+            style={{
+              width: 88,
+              padding: "5px 8px",
+              borderRadius: 8,
+              border: "1px solid rgba(148,163,184,0.28)",
+              background: "rgba(30, 41, 59, 0.85)",
+              color: "#f8fafc",
+              fontSize: 12,
+              fontFamily: "monospace",
+              letterSpacing: 0.6,
+              textAlign: "center",
+            }}
+          />
+          <button
+            type="submit"
+            disabled={!pairInput.trim() || !state.connected}
+            style={{
+              padding: "5px 11px",
+              borderRadius: 8,
+              border: "none",
+              cursor: pairInput.trim() && state.connected ? "pointer" : "not-allowed",
+              fontWeight: 600,
+              fontSize: 12,
+              background: "#2563eb",
+              color: "#ffffff",
+              opacity: pairInput.trim() && state.connected ? 1 : 0.5,
+            }}
+          >
+            Connect
+          </button>
+        </form>
 
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
           <StatusChip
@@ -143,8 +229,8 @@ export function TelemetryBar({ state, onSaveApiKey }: TelemetryBarProps) {
           />
           <StatusChip
             label="OS Bridge"
-            value={`${state.telemetry.osBridge} (${state.telemetry.indexedApps} apps)`}
-            tone={state.connected ? "blue" : "slate"}
+            value={bridgeLabel}
+            tone={bridgeTone}
           />
           <StatusChip
             label="Guardrails"

@@ -18,7 +18,7 @@ const WS_URL =
   (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_WS_URL ??
   (window.location.port === "5173"
     ? `ws://${window.location.hostname || "127.0.0.1"}:8765/ws`
-    : `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`);
+    : `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws/client`);
 
 export function App() {
   const state = useAgentStore();
@@ -142,6 +142,10 @@ export function App() {
     wsRef.current?.sendSetApiKey(apiKey);
   };
 
+  const handlePairLaptop = (pairCode: string) => {
+    wsRef.current?.sendPairSession(pairCode);
+  };
+
   return (
     <div
       style={{
@@ -161,7 +165,11 @@ export function App() {
         }}
       >
         {/* Section 1: Telemetry Bar */}
-        <TelemetryBar state={state} onSaveApiKey={handleSaveApiKey} />
+        <TelemetryBar
+          state={state}
+          onSaveApiKey={handleSaveApiKey}
+          onPairLaptop={handlePairLaptop}
+        />
 
         {/* Section 2: Voice HUD Controller */}
         <VoiceHudController

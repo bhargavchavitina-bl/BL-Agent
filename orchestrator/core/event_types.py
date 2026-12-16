@@ -48,6 +48,7 @@ class ClientMessageType(str, Enum):
     TRANSCRIPT_FINAL = "TRANSCRIPT_FINAL"
     TEXT_COMMAND = "TEXT_COMMAND"
     SET_API_KEY = "set_api_key"
+    PAIR_SESSION = "pair_session"
     PERMISSION_RESPONSE = "permission_response"
     GUARDRAILS_UPDATE = "guardrails_update"
     PING = "PING"
@@ -89,6 +90,7 @@ class InboundMessage(BaseModel):
     allow_for_session: bool = False
     rules: list[Any] | None = None
     api_key: str | None = None
+    pair_code: str | None = None
 
 
 class OutboundMessage(BaseModel):

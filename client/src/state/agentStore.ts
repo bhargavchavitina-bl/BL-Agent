@@ -21,11 +21,20 @@ export interface AgentStoreState {
   lastAction: string;
   lastStopLatencyMs: number | null;
   error: string | null;
+  pairCode: string;
   telemetry: TelemetryState;
   transcripts: TranscriptEntry[];
   workflows: WorkflowGroup[];
   guardrailRules: GuardrailRule[];
   pendingPermission: PermissionRequest | null;
+}
+
+function readStoredPairCode(): string {
+  try {
+    return (typeof localStorage !== "undefined" ? localStorage.getItem("voiceos_pair_code") : "") ?? "";
+  } catch {
+    return "";
+  }
 }
 
 const initialState: AgentStoreState = {
@@ -37,6 +46,7 @@ const initialState: AgentStoreState = {
   lastAction: "Ready",
   lastStopLatencyMs: null,
   error: null,
+  pairCode: readStoredPairCode(),
   telemetry: {
     geminiLive: "standby",
     indexedApps: 0,

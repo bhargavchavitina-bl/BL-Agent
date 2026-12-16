@@ -40,6 +40,10 @@ export class OrchestratorWsClient {
 
     ws.onopen = () => {
       agentStore.setState({ connected: true, error: null });
+      const storedCode = agentStore.getState().pairCode.trim();
+      if (storedCode) {
+        this.sendPairSession(storedCode);
+      }
       if (agentStore.getState().micActive) {
         this.sendStartListening();
       }
@@ -94,6 +98,9 @@ export class OrchestratorWsClient {
           const geminiState =
             msg.telemetry.gemini_status ?? msg.telemetry.gemini_live ?? prev.geminiLive;
           agentStore.setState({
+            ...(msg.telemetry.pair_code !== undefined && msg.telemetry.pair_code !== ""
+              ? { pairCode: msg.telemetry.pair_code }
+              : {}),
             telemetry: {
               geminiLive: geminiState,
               indexedApps: msg.telemetry.indexed_apps ?? prev.indexedApps,
@@ -404,6 +411,24 @@ export class OrchestratorWsClient {
       type: "set_api_key",
       api_key: apiKey,
     });
+  }
+
+  sendPairSession(rawCode: string): void {
+    const cleaned = rawCode.trim().toUpperCase();
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem("voiceos_pair_code", cleaned);
+      }
+    } catch {
+      // Ignore storage failures
+    }
+    agentStore.setState({ pairCode: cleaned });
+    if (cleaned) {
+      this.sendJson({
+        type: "pair_session",
+        pair_code: cleaned,
+      });
+    }
   }
 
   private sendJson(payload: Record<string, unknown>): void {
