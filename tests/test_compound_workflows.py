@@ -455,13 +455,22 @@ def test_multi_user_paired_bridge_routing_and_isolation(
                 with client.websocket_connect("/ws/client") as user_a:
                     _ = [user_a.receive_json() for _ in range(3)]
 
-                    # 1. Unpaired user receives explicit guidance
+                    # 1. Unpaired user receives explicit Web Mode guidance for OS-only hardware actions
                     user_a.send_json({"type": "TEXT_COMMAND", "text": "Increase volume"})
                     unpaired_msgs = _recv_until(
                         user_a,
                         lambda m: m.get("type") == "TRANSCRIPT" and m.get("speaker") == "assistant",
                     )
-                    assert "No laptop paired" in unpaired_msgs[-1]["text"]
+                    assert "Web Mode active" in unpaired_msgs[-1]["text"]
+
+                    # 1b. Web-compatible intent works in Zero-Install Web Mode via client_web_action
+                    user_a.send_json({"type": "TEXT_COMMAND", "text": "Open YouTube"})
+                    web_msgs = _recv_until(
+                        user_a,
+                        lambda m: m.get("type") == "client_web_action",
+                    )
+                    assert web_msgs[-1]["url"] == "https://www.youtube.com"
+                    _recv_until(user_a, lambda m: m.get("type") == "WORKFLOW_COMPLETE")
 
                     # 2. Pair with offline code -> offline telemetry
                     user_a.send_json({"type": "pair_session", "pair_code": "ZZZ-999"})
@@ -486,6 +495,37 @@ def test_multi_user_paired_bridge_routing_and_isolation(
 
                     # Verify Bridge B received nothing (send hello check / non-blocking)
                     bridge_b.send_json({"type": "BRIDGE_HELLO", "pair_code": "BBB-222", "indexed_apps": 85})
+
+
+def test_install_ps1_bridge_zip_and_voiceos_uri() -> None:
+    """Verify /install.ps1, /download/bridge.zip, and voiceos:// URI parsing."""
+    import io
+    import zipfile
+    from local_bridge import parse_voiceos_uri
+    from orchestrator.cloud_server import create_cloud_app
+
+    sess, cloud = parse_voiceos_uri(
+        "voiceos://pair?session=a7x92k&cloud=wss%3A%2F%2Fbl-agent.onrender.com%2Fws%2Fbridge"
+    )
+    assert sess == "A7X-92K"
+    assert cloud == "wss://bl-agent.onrender.com/ws/bridge"
+
+    cloud_app = create_cloud_app()
+    with TestClient(cloud_app) as client:
+        ps_resp = client.get("/install.ps1?session=A7X-92K")
+        assert ps_resp.status_code == 200
+        assert r"HKCU:\Software\Classes\voiceos" in ps_resp.text
+        assert "local_bridge.py" in ps_resp.text
+        assert '--session "A7X-92K"' in ps_resp.text
+
+        zip_resp = client.get("/download/bridge.zip")
+        assert zip_resp.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+            names = set(zf.namelist())
+            assert "local_bridge.py" in names
+            assert "requirements-local.txt" in names
+            assert "orchestrator/executors/universal_executor.py" in names
+
 
 
     with TestClient(cloud_app) as client:

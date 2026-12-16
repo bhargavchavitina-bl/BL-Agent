@@ -1,9 +1,10 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RingBufferAudioPlayer } from "./audio/audioPlayer";
 import { MicStream } from "./audio/micStream";
 import { StopKeywordSpotter } from "./audio/stopKeywordSpotter";
 import { VadDetector } from "./audio/vadDetector";
 import { CapabilitiesDeck } from "./components/CapabilitiesDeck";
+import { ConnectLaptopModal } from "./components/ConnectLaptopModal";
 import { GuardrailPanel } from "./components/GuardrailPanel";
 import { PermissionModal } from "./components/PermissionModal";
 import { TaskTimeline } from "./components/TaskTimeline";
@@ -22,6 +23,7 @@ const WS_URL =
 
 export function App() {
   const state = useAgentStore();
+  const [connectModalOpen, setConnectModalOpen] = useState(false);
   const wsRef = useRef<OrchestratorWsClient | null>(null);
   const micRef = useRef<MicStream | null>(null);
   const spotterRef = useRef<StopKeywordSpotter | null>(null);
@@ -146,6 +148,9 @@ export function App() {
     wsRef.current?.sendPairSession(pairCode);
   };
 
+  const bridgeOnline =
+    state.telemetry.osBridge === "connected" || state.telemetry.osBridge === "ready";
+
   return (
     <div
       style={{
@@ -170,6 +175,45 @@ export function App() {
           onSaveApiKey={handleSaveApiKey}
           onPairLaptop={handlePairLaptop}
         />
+
+        {!bridgeOnline && (
+          <div
+            role="status"
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              padding: "10px 16px",
+              borderRadius: 12,
+              background: "rgba(37, 99, 235, 0.14)",
+              border: "1px solid rgba(59, 130, 246, 0.35)",
+              fontSize: 13,
+              color: "#bfdbfe",
+            }}
+          >
+            <span>
+              Web Mode active — Install Desktop Agent for full Windows app &amp; system control
+            </span>
+            <button
+              type="button"
+              onClick={() => setConnectModalOpen(true)}
+              style={{
+                padding: "6px 14px",
+                borderRadius: 999,
+                border: "none",
+                background: "#2563eb",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              Connect This Laptop
+            </button>
+          </div>
+        )}
 
         {/* Section 2: Voice HUD Controller */}
         <VoiceHudController
@@ -206,6 +250,13 @@ export function App() {
       <PermissionModal
         request={state.pendingPermission}
         onRespond={handlePermissionRespond}
+      />
+
+      <ConnectLaptopModal
+        open={connectModalOpen}
+        sessionId={state.pairCode || state.sessionId}
+        wsUrl={WS_URL}
+        onClose={() => setConnectModalOpen(false)}
       />
     </div>
   );

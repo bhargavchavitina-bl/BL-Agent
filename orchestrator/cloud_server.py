@@ -8,21 +8,23 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import logging
 import os
 import re
 import time
 import uuid
+import zipfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from orchestrator.config import Settings, get_settings, persist_api_key
@@ -36,6 +38,8 @@ from orchestrator.core.event_types import (
     TaskStep,
     ToolCallRequest,
     ToolResult,
+    build_gmail_compose_url,
+    build_navigation_url,
     normalize_stt_text,
 )
 from orchestrator.core.interrupt_bus import InterruptBus, OperationAbortedError
@@ -384,15 +388,6 @@ class CloudToolDispatcher:
             try:
                 self.interrupt_bus.raise_if_aborted(gen)
 
-                if not self.pair_code:
-                    raise RuntimeError(
-                        "No laptop paired. Enter your 6-character Pairing Code (e.g. A7X-92K) in the top bar first."
-                    )
-                if not self.bridge_hub.is_connected(self.pair_code):
-                    raise RuntimeError(
-                        f"Paired laptop '{self.pair_code}' is offline. Start VoiceOS-Bridge on that laptop."
-                    )
-
                 fg_title, _ = await self.bridge_hub.get_foreground_context(self.pair_code)
                 target_ctrl = str(
                     call.args.get("target_description")
@@ -424,7 +419,7 @@ class CloudToolDispatcher:
                         total_steps=total_steps,
                         workflow_id=workflow_id,
                     )
-                else:
+                elif self.pair_code and self.bridge_hub.is_connected(self.pair_code):
                     data = await self.bridge_hub.execute_remote_step(
                         self.pair_code,
                         call,
@@ -442,6 +437,40 @@ class CloudToolDispatcher:
                         total_steps=total_steps,
                         workflow_id=workflow_id,
                     )
+                else:
+                    # Zero-Install Browser Fallback (Web Mode) when no desktop agent is paired
+                    web_url = self._resolve_web_mode_url(call)
+                    if web_url:
+                        if emit is not None:
+                            await emit(
+                                OutboundMessage(
+                                    type=ServerMessageType.CLIENT_WEB_ACTION.value,
+                                    url=web_url,
+                                    action_preview=call.description or f"Open {web_url}",
+                                    detail=f"Opened in browser (Web Mode): {web_url}",
+                                    workflow_id=workflow_id,
+                                    step_index=step_index,
+                                    total_steps=total_steps,
+                                )
+                            )
+                        res = ToolResult(
+                            id=call.id,
+                            name=call.name,
+                            success=True,
+                            message=f"Opened in browser (Web Mode): {web_url}",
+                            data={"mode": "web_mode", "url": web_url},
+                            duration_ms=(time.perf_counter() - t0) * 1000.0,
+                            step_index=step_index,
+                            total_steps=total_steps,
+                            workflow_id=workflow_id,
+                        )
+                    else:
+                        msg_err = (
+                            f"Web Mode active: '{call.name}' requires the Desktop Agent. Click 'Connect This Laptop' above."
+                            if not self.pair_code
+                            else f"Paired laptop '{self.pair_code}' is offline. Click 'Connect This Laptop' or launch VoiceOS-Bridge."
+                        )
+                        raise RuntimeError(msg_err)
             except (OperationAbortedError, asyncio.CancelledError):
                 res = ToolResult(
                     id=call.id,
@@ -482,6 +511,26 @@ class CloudToolDispatcher:
                 )
             )
         return res
+
+    def _resolve_web_mode_url(self, call: ToolCallRequest) -> str | None:
+        """Resolve a browser-openable URL for Web Mode when no local bridge is online."""
+        if call.name == "browser_task":
+            action = str(call.args.get("action") or "navigate").lower()
+            if action in {"navigate", "search", "open_url"} or any(
+                call.args.get(k) for k in ("url", "query", "site")
+            ):
+                return build_navigation_url(
+                    url=call.args.get("url"),
+                    query=call.args.get("query"),
+                    site=call.args.get("site"),
+                )
+        if call.name == "compose_email":
+            return build_gmail_compose_url(
+                to=str(call.args.get("to") or ""),
+                subject=str(call.args.get("subject") or ""),
+                body=str(call.args.get("body") or ""),
+            )
+        return None
 
     async def execute_tool(
         self,
@@ -593,6 +642,80 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             "active_bridges": len(runtime.bridge_hub.bridges),
             "local_bridge_connected": len(runtime.bridge_hub.bridges) > 0,
         }
+
+    @app.get("/download/bridge.zip")
+    async def download_bridge_bundle() -> StreamingResponse:
+        repo_root = Path(__file__).resolve().parent.parent
+        buf = io.BytesIO()
+        skip_parts = {"__pycache__", ".pytest_cache", ".venv", "dist", "build", "node_modules"}
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname in ("local_bridge.py", "requirements-local.txt"):
+                fpath = repo_root / fname
+                if fpath.is_file():
+                    zf.write(fpath, arcname=fname)
+            orch_dir = repo_root / "orchestrator"
+            if orch_dir.is_dir():
+                for item in orch_dir.rglob("*"):
+                    if not item.is_file():
+                        continue
+                    if any(p in skip_parts or p.endswith(".egg-info") for p in item.parts):
+                        continue
+                    if item.suffix == ".pyc":
+                        continue
+                    zf.write(item, arcname=str(item.relative_to(repo_root)).replace("\\", "/"))
+        buf.seek(0)
+        return StreamingResponse(
+            buf,
+            media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="voiceos-bridge.zip"'},
+        )
+
+    @app.get("/install.ps1", response_class=PlainTextResponse)
+    async def install_powershell(request: Request, session: str = "") -> PlainTextResponse:
+        base_http = str(request.base_url).rstrip("/")
+        if "127.0.0.1" not in base_http and "localhost" not in base_http and base_http.startswith("http://"):
+            base_http = "https://" + base_http[len("http://"):]
+        ws_scheme = "wss://" if base_http.startswith("https://") else "ws://"
+        ws_host = base_http.split("://", 1)[1]
+        cloud_ws = f"{ws_scheme}{ws_host}/ws/bridge"
+        clean_session = normalize_pair_code(session)
+        session_arg = f' --session "{clean_session}"' if clean_session else ""
+
+        ps_script = f"""$ErrorActionPreference = "Stop"
+$InstallDir = Join-Path $env:LOCALAPPDATA "VoiceOS-Bridge"
+$ZipPath = Join-Path $env:TEMP "voiceos-bridge.zip"
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+Write-Host "[1/4] Downloading VoiceOS Desktop Agent from {base_http}..." -ForegroundColor Cyan
+Invoke-WebRequest -Uri "{base_http}/download/bridge.zip" -OutFile $ZipPath -UseBasicParsing
+Expand-Archive -Path $ZipPath -DestinationPath $InstallDir -Force
+Remove-Item $ZipPath -Force -ErrorAction SilentlyContinue
+
+Write-Host "[2/4] Setting up Python environment & local automation packages..." -ForegroundColor Cyan
+$VenvDir = Join-Path $InstallDir ".venv"
+$VenvPython = Join-Path $VenvDir "Scripts\\python.exe"
+if (-not (Test-Path $VenvPython)) {{
+    python -m venv $VenvDir
+}}
+& $VenvPython -m pip install --upgrade pip --quiet
+& $VenvPython -m pip install -r (Join-Path $InstallDir "requirements-local.txt") --quiet
+
+Write-Host "[3/4] Registering voiceos:// URL protocol handler..." -ForegroundColor Cyan
+$RegBase = "HKCU:\\Software\\Classes\\voiceos"
+New-Item -Path $RegBase -Force | Out-Null
+Set-ItemProperty -Path $RegBase -Name "(Default)" -Value "URL:VoiceOS Bridge Protocol"
+Set-ItemProperty -Path $RegBase -Name "URL Protocol" -Value ""
+$CmdKey = "$RegBase\\shell\\open\\command"
+New-Item -Path $CmdKey -Force | Out-Null
+$BridgeScript = Join-Path $InstallDir "local_bridge.py"
+Set-ItemProperty -Path $CmdKey -Name "(Default)" -Value "`"$VenvPython`" `"$BridgeScript`" --uri `"%1`""
+
+Write-Host "[4/4] Starting VoiceOS Desktop Agent in background..." -ForegroundColor Green
+$Args = "`"$BridgeScript`" --server `"{cloud_ws}`"{session_arg}"
+Start-Process -FilePath $VenvPython -ArgumentList $Args -WorkingDirectory $InstallDir -WindowStyle Hidden
+Write-Host "VoiceOS Desktop Agent is running and paired!" -ForegroundColor Green
+"""
+        return PlainTextResponse(ps_script, media_type="text/plain; charset=utf-8")
 
     @app.websocket("/ws/bridge")
     async def bridge_websocket(websocket: WebSocket) -> None:
@@ -751,16 +874,14 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
 
             if fast_match is not None:
                 if not dispatcher.pair_code or not runtime.bridge_hub.is_connected(dispatcher.pair_code):
-                    msg_txt = (
-                        "No laptop paired yet. Enter your 6-character Pairing Code in the top bar first."
-                        if not dispatcher.pair_code
-                        else f"Paired laptop '{dispatcher.pair_code}' is offline. Start VoiceOS-Bridge on that laptop."
-                    )
                     await emit(
                         OutboundMessage(
                             type=ServerMessageType.TRANSCRIPT.value,
                             speaker="assistant",
-                            text=msg_txt,
+                            text=(
+                                f"Web Mode active: '{fast_match.raw_text}' requires the Desktop Agent. "
+                                "Click 'Connect This Laptop' above for OS & hardware control."
+                            ),
                         )
                     )
                     return

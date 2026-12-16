@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+import urllib.parse
 from enum import Enum
 from typing import Any, Literal
 
@@ -24,6 +25,64 @@ def normalize_stt_text(text: str) -> str:
     for pattern, repl in _STT_REPLACEMENTS:
         out = pattern.sub(repl, out)
     return out
+
+
+def build_gmail_compose_url(to: str, subject: str, body: str) -> str:
+    """Build a pre-filled Gmail compose URL."""
+    q_to = urllib.parse.quote(to.strip(), safe="@.")
+    q_su = urllib.parse.quote(subject.strip(), safe="")
+    q_body = urllib.parse.quote(body.strip(), safe="")
+    return f"https://mail.google.com/mail/?view=cm&fs=1&to={q_to}&su={q_su}&body={q_body}"
+
+
+def build_navigation_url(
+    url: str | None = None,
+    query: str | None = None,
+    site: str | None = None,
+) -> str:
+    """Resolve a target URL from explicit URL, site name, and optional search query."""
+    if url:
+        cleaned = url.strip()
+        if not cleaned.startswith(("http://", "https://", "about:", "file://")):
+            return f"https://{cleaned}"
+        return cleaned
+
+    site_key = (site or "").strip().lower()
+    encoded_q = urllib.parse.quote_plus(query.strip()) if query else ""
+
+    if site_key in {"youtube", "yt"}:
+        return (
+            f"https://www.youtube.com/results?search_query={encoded_q}"
+            if encoded_q
+            else "https://www.youtube.com"
+        )
+    if site_key in {"gmail", "mail"}:
+        return (
+            f"https://mail.google.com/mail/u/0/#search/{encoded_q}"
+            if encoded_q
+            else "https://mail.google.com/mail/u/0/#inbox?compose=new"
+            if query == "compose"
+            else "https://mail.google.com"
+        )
+    if site_key == "github":
+        return (
+            f"https://github.com/search?q={encoded_q}"
+            if encoded_q
+            else "https://github.com"
+        )
+    if site_key in {"google pay", "gpay"}:
+        return "https://pay.google.com"
+    if site_key in {"google", ""}:
+        return (
+            f"https://www.google.com/search?q={encoded_q}"
+            if encoded_q
+            else "https://www.google.com"
+        )
+
+    domain = site_key if "." in site_key else f"{site_key}.com"
+    if encoded_q:
+        return f"https://www.google.com/search?q=site:{urllib.parse.quote_plus(domain)}+{encoded_q}"
+    return f"https://{domain}"
 
 
 class AgentMode(str, Enum):
@@ -69,6 +128,7 @@ class ServerMessageType(str, Enum):
     FAST_PATH_EXECUTED = "FAST_PATH_EXECUTED"
     PERMISSION_REQUIRED = "permission_required"
     PERMISSION_RESOLVED = "permission_resolved"
+    CLIENT_WEB_ACTION = "client_web_action"
     GUARDRAILS_STATE = "guardrails_state"
     ABORTED = "ABORTED"
     ERROR = "ERROR"
@@ -122,6 +182,7 @@ class OutboundMessage(BaseModel):
     approved: bool | None = None
     rules: list[Any] | None = None
     telemetry: dict[str, Any] | None = None
+    url: str | None = None
 
 
 class TaskStep(BaseModel):

@@ -98,6 +98,7 @@ export interface ServerEnvelope {
   reason?: string;
   approved?: boolean;
   rules?: Array<GuardrailRule | string>;
+  url?: string;
   telemetry?: {
     gemini_live?: string;
     gemini_status?: string;

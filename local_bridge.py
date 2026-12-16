@@ -7,10 +7,11 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import websockets
 
@@ -32,6 +33,14 @@ logger = logging.getLogger("local_bridge")
 PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DEFAULT_CONFIG_PATH = Path.home() / ".voiceos_bridge.json"
 DEFAULT_CLOUD_WS_URL = "wss://bl-agent.onrender.com/ws/bridge"
+_PAIR_CLEAN_RE = re.compile(r"[^A-Z0-9]")
+
+
+def normalize_pair_code(raw: str | None) -> str:
+    cleaned = _PAIR_CLEAN_RE.sub("", (raw or "").strip().upper())
+    if len(cleaned) == 6:
+        return f"{cleaned[:3]}-{cleaned[3:]}"
+    return cleaned
 
 
 def _resolve_default_server() -> str:
@@ -56,13 +65,22 @@ def generate_pair_code() -> str:
     return f"{chars[:3]}-{chars[3:]}"
 
 
-def load_or_create_pair_code(config_path: Path | None = None) -> str:
-    """Load persistent pairing code from ~/.voiceos_bridge.json or create one."""
+def load_or_create_pair_code(
+    config_path: Path | None = None,
+    override_code: str | None = None,
+) -> str:
+    """Load persistent pairing code from ~/.voiceos_bridge.json or save override/new code."""
     target = config_path or DEFAULT_CONFIG_PATH
+    if override_code and override_code.strip():
+        norm = normalize_pair_code(override_code)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps({"pair_code": norm}, indent=2), encoding="utf-8")
+        return norm
+
     if target.is_file():
         try:
             data = json.loads(target.read_text(encoding="utf-8"))
-            existing = str(data.get("pair_code") or "").strip().upper()
+            existing = normalize_pair_code(str(data.get("pair_code") or ""))
             if existing:
                 return existing
         except Exception:
@@ -72,6 +90,40 @@ def load_or_create_pair_code(config_path: Path | None = None) -> str:
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps({"pair_code": code}, indent=2), encoding="utf-8")
     return code
+
+
+def parse_voiceos_uri(uri: str) -> tuple[str | None, str | None]:
+    """Parse voiceos://pair?session=XXX-XXX&cloud=wss://... into (session_id, cloud_url)."""
+    parsed = urlparse(uri.strip())
+    if parsed.scheme.lower() != "voiceos":
+        return None, None
+    qs = parse_qs(parsed.query)
+    raw_session = (qs.get("session") or qs.get("pair_code") or [""])[0]
+    raw_cloud = (qs.get("cloud") or [""])[0]
+    session = normalize_pair_code(raw_session) if raw_session else None
+    cloud = raw_cloud.strip() if raw_cloud else None
+    return session, cloud
+
+
+def register_voiceos_protocol(executable_command: str | None = None) -> bool:
+    """Register HKCU\\Software\\Classes\\voiceos protocol handler on Windows."""
+    if sys.platform != "win32":
+        return False
+    import winreg
+
+    cmd = executable_command
+    if not cmd:
+        if getattr(sys, "frozen", False):
+            cmd = f'"{sys.executable}" --uri "%1"'
+        else:
+            cmd = f'"{sys.executable}" "{Path(__file__).resolve()}" --uri "%1"'
+
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\voiceos") as key:
+        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "URL:VoiceOS Bridge Protocol")
+        winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\voiceos\shell\open\command") as cmd_key:
+        winreg.SetValueEx(cmd_key, "", 0, winreg.REG_SZ, cmd)
+    return True
 
 
 def print_pairing_banner(pair_code: str, server_url: str) -> None:
@@ -87,8 +139,9 @@ async def run_bridge(
     token: str = "",
     *,
     config_path: Path | None = None,
+    session_override: str | None = None,
 ) -> None:
-    pair_code = load_or_create_pair_code(config_path)
+    pair_code = load_or_create_pair_code(config_path, override_code=session_override)
     print_pairing_banner(pair_code, server_url)
 
     settings = get_settings()
@@ -213,9 +266,39 @@ def main() -> None:
         default=_resolve_default_token(),
         help="Optional shared BRIDGE_TOKEN secret",
     )
+    parser.add_argument(
+        "--session",
+        default="",
+        help="Explicit pairing session ID (e.g. A7X-92K) to pair automatically",
+    )
+    parser.add_argument(
+        "--uri",
+        default="",
+        help="Custom voiceos://pair?session=...&cloud=... URI passed by OS protocol handler",
+    )
+    parser.add_argument(
+        "--register-protocol",
+        action="store_true",
+        help="Register voiceos:// protocol handler in Windows Registry and exit",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    asyncio.run(run_bridge(args.server, args.token))
+
+    if args.register_protocol:
+        ok = register_voiceos_protocol()
+        print("Registered voiceos:// protocol handler." if ok else "Protocol registration skipped (Windows only).")
+        return
+
+    server_url = args.server
+    session_id = args.session.strip() or None
+    if args.uri:
+        uri_session, uri_cloud = parse_voiceos_uri(args.uri)
+        if uri_session:
+            session_id = uri_session
+        if uri_cloud:
+            server_url = uri_cloud
+
+    asyncio.run(run_bridge(server_url, args.token, session_override=session_id))
 
 
 if __name__ == "__main__":

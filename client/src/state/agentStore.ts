@@ -21,6 +21,7 @@ export interface AgentStoreState {
   lastAction: string;
   lastStopLatencyMs: number | null;
   error: string | null;
+  sessionId: string;
   pairCode: string;
   telemetry: TelemetryState;
   transcripts: TranscriptEntry[];
@@ -29,13 +30,45 @@ export interface AgentStoreState {
   pendingPermission: PermissionRequest | null;
 }
 
-function readStoredPairCode(): string {
-  try {
-    return (typeof localStorage !== "undefined" ? localStorage.getItem("voiceos_pair_code") : "") ?? "";
-  } catch {
-    return "";
+const SESSION_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+function generateSessionCode(): string {
+  const bytes = new Uint8Array(6);
+  if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 6; i++) bytes[i] = Math.floor(Math.random() * 256);
   }
+  const chars = Array.from(bytes, (b) => SESSION_ALPHABET[b % SESSION_ALPHABET.length]).join("");
+  return `${chars.slice(0, 3)}-${chars.slice(3)}`;
 }
+
+function getOrCreateSessionId(): string {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      const existing = sessionStorage.getItem("voiceos_session_id");
+      if (existing && existing.trim()) return existing.trim().toUpperCase();
+      const created = generateSessionCode();
+      sessionStorage.setItem("voiceos_session_id", created);
+      return created;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return generateSessionCode();
+}
+
+function readInitialPairCode(fallbackSessionId: string): string {
+  try {
+    const saved = typeof localStorage !== "undefined" ? localStorage.getItem("voiceos_pair_code") : "";
+    if (saved && saved.trim()) return saved.trim().toUpperCase();
+  } catch {
+    // Ignore storage errors
+  }
+  return fallbackSessionId;
+}
+
+const initialSessionId = getOrCreateSessionId();
 
 const initialState: AgentStoreState = {
   mode: "IDLE",
@@ -46,11 +79,12 @@ const initialState: AgentStoreState = {
   lastAction: "Ready",
   lastStopLatencyMs: null,
   error: null,
-  pairCode: readStoredPairCode(),
+  sessionId: initialSessionId,
+  pairCode: readInitialPairCode(initialSessionId),
   telemetry: {
     geminiLive: "standby",
     indexedApps: 0,
-    osBridge: "connecting",
+    osBridge: "unpaired",
   },
   transcripts: [],
   workflows: [],

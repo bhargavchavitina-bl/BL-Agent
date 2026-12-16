@@ -301,6 +301,19 @@ export class OrchestratorWsClient {
         }
         break;
 
+      case "CLIENT_WEB_ACTION":
+        if (msg.url) {
+          try {
+            window.open(msg.url, "_blank", "noopener,noreferrer");
+          } catch {
+            // Ignore popup block in headless tests
+          }
+          agentStore.setState({
+            lastAction: msg.detail ?? `Opened ${msg.url} in browser`,
+          });
+        }
+        break;
+
       case "ABORTED": {
         this.audioPlayer.flush();
         const rttMs =
@@ -380,10 +393,34 @@ export class OrchestratorWsClient {
   }
 
   sendTextCommand(text: string): void {
-    this.sendJson({
-      type: "TEXT_COMMAND",
-      text,
-    });
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.sendJson({
+        type: "TEXT_COMMAND",
+        text,
+      });
+      return;
+    }
+
+    // Pure client-side Web Mode fallback when backend WS is unreachable
+    const low = text.trim().toLowerCase();
+    let url: string | null = null;
+    const ytMatch = /^(?:open|go to)\s+youtube(?:\s+(?:and\s+)?search(?:\s+for)?\s+(.+))?$/i.exec(low);
+    const googleMatch = /^(?:search(?:\s+google)?(?:\s+for)?)\s+(.+)$/i.exec(low);
+    if (ytMatch) {
+      url = ytMatch[1]
+        ? `https://www.youtube.com/results?search_query=${encodeURIComponent(ytMatch[1].trim())}`
+        : "https://www.youtube.com";
+    } else if (googleMatch) {
+      url = `https://www.google.com/search?q=${encodeURIComponent(googleMatch[1].trim())}`;
+    } else if (/^(?:open|go to)\s+g[\s-]?mail$/i.test(low)) {
+      url = "https://mail.google.com";
+    } else if (/^(?:open|go to)\s+google$/i.test(low)) {
+      url = "https://www.google.com";
+    }
+    if (url) {
+      window.open(url, "_blank", "noopener,noreferrer");
+      agentStore.setState({ lastAction: `Opened in Web Mode: ${url}` });
+    }
   }
 
   sendPermissionResponse(
