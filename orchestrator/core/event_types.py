@@ -1,0 +1,203 @@
+"""Pydantic v2 event, state, UI snapshot, workflow, permission, and tool schemas."""
+
+from __future__ import annotations
+
+import re
+import time
+from enum import Enum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+_STT_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bg[\s-]+mail\b", re.IGNORECASE), "gmail"),
+    (re.compile(r"\byou[\s-]+tube\b", re.IGNORECASE), "youtube"),
+    (re.compile(r"\bv\.?\s*s\.?\s+code\b", re.IGNORECASE), "vscode"),
+    (re.compile(r"\bg[\s-]+pay\b", re.IGNORECASE), "gpay"),
+    (re.compile(r"\bwhat'?s[\s-]+app\b", re.IGNORECASE), "whatsapp"),
+]
+
+
+def normalize_stt_text(text: str) -> str:
+    """Normalize common speech-to-text spacing/hyphenation artifacts before routing."""
+    out = text.strip()
+    for pattern, repl in _STT_REPLACEMENTS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+class AgentMode(str, Enum):
+    """Operational states shared between orchestrator and desktop HUD."""
+
+    IDLE = "IDLE"
+    LISTENING = "LISTENING"
+    EXECUTING = "EXECUTING"
+    AWAITING_PERMISSION = "AWAITING_PERMISSION"
+    DICTATING = "DICTATING"
+    STOPPED = "STOPPED"
+
+
+class ClientMessageType(str, Enum):
+    """Inbound WebSocket message types sent by the client HUD."""
+
+    START_LISTENING = "START_LISTENING"
+    STOP_LISTENING = "STOP_LISTENING"
+    STOP = "STOP"
+    AUDIO_PCM = "AUDIO_PCM"
+    TRANSCRIPT_PARTIAL = "TRANSCRIPT_PARTIAL"
+    TRANSCRIPT_FINAL = "TRANSCRIPT_FINAL"
+    TEXT_COMMAND = "TEXT_COMMAND"
+    SET_API_KEY = "set_api_key"
+    PERMISSION_RESPONSE = "permission_response"
+    GUARDRAILS_UPDATE = "guardrails_update"
+    PING = "PING"
+
+
+class ServerMessageType(str, Enum):
+    """Outbound WebSocket event types sent to the client HUD."""
+
+    STATE_CHANGE = "STATE_CHANGE"
+    TELEMETRY = "TELEMETRY"
+    TTS_AUDIO = "TTS_AUDIO"
+    TTS_FLUSH = "TTS_FLUSH"
+    TRANSCRIPT = "TRANSCRIPT"
+    WORKFLOW_START = "WORKFLOW_START"
+    WORKFLOW_COMPLETE = "WORKFLOW_COMPLETE"
+    TOOL_CALL = "TOOL_CALL"
+    TOOL_RESULT = "TOOL_RESULT"
+    FAST_PATH_EXECUTED = "FAST_PATH_EXECUTED"
+    PERMISSION_REQUIRED = "permission_required"
+    PERMISSION_RESOLVED = "permission_resolved"
+    GUARDRAILS_STATE = "guardrails_state"
+    ABORTED = "ABORTED"
+    ERROR = "ERROR"
+    PONG = "PONG"
+
+
+class InboundMessage(BaseModel):
+    """Typed schema for JSON messages arriving from the client."""
+
+    type: str
+    timestamp_ms: float = Field(default_factory=lambda: time.time() * 1000.0)
+    text: str | None = None
+    pcm_b64: str | None = None
+    sample_rate: int = 16000
+    seq: int | None = None
+    reason: str | None = None
+    request_id: str | None = None
+    approved: bool | None = None
+    allow_for_session: bool = False
+    rules: list[Any] | None = None
+    api_key: str | None = None
+
+
+class OutboundMessage(BaseModel):
+    """Typed schema for JSON messages pushed to the client."""
+
+    type: str
+    mode: AgentMode | None = None
+    timestamp_ms: float = Field(default_factory=lambda: time.time() * 1000.0)
+    text: str | None = None
+    speaker: Literal["user", "assistant", "system"] | None = None
+    is_final: bool = True
+    audio_b64: str | None = None
+    sample_rate: int = 24000
+    workflow_id: str | None = None
+    goal: str | None = None
+    step_index: int | None = None
+    total_steps: int | None = None
+    app_name: str | None = None
+    action_preview: str | None = None
+    tool_name: str | None = None
+    tool_args: dict[str, Any] | None = None
+    args: dict[str, Any] | None = None
+    result: dict[str, Any] | None = None
+    latency_ms: float | None = None
+    detail: str | None = None
+    request_id: str | None = None
+    category: str | None = None
+    reason: str | None = None
+    approved: bool | None = None
+    rules: list[Any] | None = None
+    telemetry: dict[str, Any] | None = None
+
+
+class TaskStep(BaseModel):
+    """Single step inside an ordered multi-step workflow."""
+
+    id: str | None = None
+    tool: str
+    args: dict[str, Any] = Field(default_factory=dict)
+    app_name: str | None = None
+    description: str | None = None
+
+
+class ToolCallRequest(BaseModel):
+    """Normalized representation of a composable tool invocation."""
+
+    id: str = ""
+    name: str
+    args: dict[str, Any] = Field(default_factory=dict)
+    app_name: str | None = None
+    description: str | None = None
+
+
+class ToolResult(BaseModel):
+    """Execution outcome returned to the orchestrator and Gemini Live session."""
+
+    id: str = ""
+    name: str
+    success: bool
+    message: str
+    data: dict[str, Any] = Field(default_factory=dict)
+    aborted: bool = False
+    denied: bool = False
+    duration_ms: float = 0.0
+    step_index: int | None = None
+    total_steps: int | None = None
+    workflow_id: str | None = None
+
+
+class AppEntry(BaseModel):
+    """Indexed desktop application entry for sub-10ms fuzzy matching."""
+
+    name: str
+    normalized_name: str
+    launch_target: str
+    launch_type: Literal["lnk", "exe", "uwp", "uri", "custom"] = "exe"
+    source: str = "start_menu"
+    aliases: list[str] = Field(default_factory=list)
+    process_hint: str | None = None
+
+
+class UINode(BaseModel):
+    """Pruned interactive accessibility node from browser DOM or Windows UIA."""
+
+    name: str
+    role: str
+    control_id: str | None = None
+    value: str | None = None
+    focused: bool = False
+    enabled: bool = True
+    bounds: tuple[int, int, int, int] | None = None
+    source: Literal["browser", "desktop"] = "desktop"
+
+
+class UITreeSnapshot(BaseModel):
+    """Compact accessibility snapshot of the currently focused window/page."""
+
+    window_title: str = ""
+    process_name: str = ""
+    is_browser: bool = False
+    nodes: list[UINode] = Field(default_factory=list)
+    captured_at_ms: float = Field(default_factory=lambda: time.time() * 1000.0)
+
+
+class FastPathMatch(BaseModel):
+    """Deterministic sub-10ms local fast-path match result."""
+
+    intent: str
+    executor: Literal["system", "browser", "control"]
+    action: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    raw_text: str = ""

@@ -1,0 +1,206 @@
+import { useEffect, useRef } from "react";
+import { RingBufferAudioPlayer } from "./audio/audioPlayer";
+import { MicStream } from "./audio/micStream";
+import { StopKeywordSpotter } from "./audio/stopKeywordSpotter";
+import { VadDetector } from "./audio/vadDetector";
+import { CapabilitiesDeck } from "./components/CapabilitiesDeck";
+import { GuardrailPanel } from "./components/GuardrailPanel";
+import { PermissionModal } from "./components/PermissionModal";
+import { TaskTimeline } from "./components/TaskTimeline";
+import { TelemetryBar } from "./components/TelemetryBar";
+import { TranscriptPanel } from "./components/TranscriptPanel";
+import { VoiceHudController } from "./components/VoiceHudController";
+import { OrchestratorWsClient } from "./network/wsClient";
+import { agentStore, useAgentStore } from "./state/agentStore";
+import type { GuardrailRule } from "./types/events";
+
+const WS_URL =
+  (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_WS_URL ??
+  (window.location.port === "5173"
+    ? `ws://${window.location.hostname || "127.0.0.1"}:8765/ws`
+    : `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`);
+
+export function App() {
+  const state = useAgentStore();
+  const wsRef = useRef<OrchestratorWsClient | null>(null);
+  const micRef = useRef<MicStream | null>(null);
+  const spotterRef = useRef<StopKeywordSpotter | null>(null);
+  const playerRef = useRef<RingBufferAudioPlayer | null>(null);
+  const micActiveRef = useRef(false);
+
+  useEffect(() => {
+    const player = new RingBufferAudioPlayer(24000);
+    const ws = new OrchestratorWsClient(WS_URL, player);
+    playerRef.current = player;
+    wsRef.current = ws;
+    ws.connect();
+
+    const vad = new VadDetector({
+      onSpeechStart: () => agentStore.setState({ vadSpeaking: true }),
+      onSpeechEnd: () => agentStore.setState({ vadSpeaking: false }),
+    });
+
+    const spotter = new StopKeywordSpotter(
+      (ev) => {
+        ws.sendStop(`keyword:${ev.keyword}`);
+      },
+      {
+        onInterimTranscript: (text, isFinal) => {
+          ws.sendTranscript(text, isFinal);
+        },
+      }
+    );
+    spotterRef.current = spotter;
+
+    const mic = new MicStream((pcm16, float32) => {
+      spotter.processAudioFrame(float32);
+      const decision = vad.processFrame(float32);
+      agentStore.setState({ audioLevel: decision.rms });
+      // Stream 16kHz PCM continuously while mic is explicitly active so Gemini Live never drops speech
+      if (micActiveRef.current) {
+        ws.sendAudioPcm(pcm16);
+      }
+    });
+    micRef.current = mic;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        ws.sendStop("hotkey_escape");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      micActiveRef.current = false;
+      spotter.stop();
+      void mic.stop();
+      ws.disconnect();
+      void player.dispose();
+    };
+  }, []);
+
+  const toggleMic = async () => {
+    if (!micRef.current || !wsRef.current || !spotterRef.current) return;
+
+    if (micActiveRef.current) {
+      micActiveRef.current = false;
+      spotterRef.current.stop();
+      await micRef.current.stop();
+      wsRef.current.sendStopListening();
+      agentStore.setState({
+        micActive: false,
+        vadSpeaking: false,
+        audioLevel: 0,
+        mode: "IDLE",
+      });
+      return;
+    }
+
+    try {
+      await micRef.current.start();
+      micActiveRef.current = true;
+      spotterRef.current.start();
+      wsRef.current.connect();
+      wsRef.current.sendStartListening();
+      agentStore.setState({
+        micActive: true,
+        error: null,
+        mode: "LISTENING",
+      });
+    } catch (err) {
+      micActiveRef.current = false;
+      agentStore.setState({
+        micActive: false,
+        error: err instanceof Error ? err.message : "Microphone access denied",
+      });
+    }
+  };
+
+  const handleStop = () => {
+    wsRef.current?.sendStop("hud_button");
+  };
+
+  const handleSendCommand = (text: string) => {
+    wsRef.current?.sendTextCommand(text);
+  };
+
+  const handlePermissionRespond = (
+    requestId: string,
+    approved: boolean,
+    allowForSession = false
+  ) => {
+    wsRef.current?.sendPermissionResponse(requestId, approved, allowForSession);
+  };
+
+  const handleUpdateGuardrails = (rules: GuardrailRule[]) => {
+    agentStore.setState({ guardrailRules: rules });
+    wsRef.current?.sendGuardrailsUpdate(rules);
+  };
+
+  const handleSaveApiKey = (apiKey: string) => {
+    wsRef.current?.sendSetApiKey(apiKey);
+  };
+
+  return (
+    <div
+      style={{
+        minHeight: "100vh",
+        background: "radial-gradient(circle at top, #131c31 0%, #090d16 70%)",
+        color: "#f8fafc",
+        padding: "18px 20px 32px",
+      }}
+    >
+      <main
+        style={{
+          maxWidth: 1220,
+          margin: "0 auto",
+          display: "flex",
+          flexDirection: "column",
+          gap: 14,
+        }}
+      >
+        {/* Section 1: Telemetry Bar */}
+        <TelemetryBar state={state} onSaveApiKey={handleSaveApiKey} />
+
+        {/* Section 2: Voice HUD Controller */}
+        <VoiceHudController
+          state={state}
+          onToggleMic={() => void toggleMic()}
+          onStop={handleStop}
+          onSendCommand={handleSendCommand}
+        />
+
+        {/* Section 3 & 4: Transcript + Execution Timeline + Guardrails */}
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+            gap: 14,
+          }}
+        >
+          <TranscriptPanel transcripts={state.transcripts} />
+          <TaskTimeline workflows={state.workflows} />
+        </div>
+
+        <GuardrailPanel
+          rules={state.guardrailRules}
+          onUpdateRules={handleUpdateGuardrails}
+        />
+
+        {/* Section 5: Capabilities Deck */}
+        <CapabilitiesDeck
+          connected={state.connected}
+          onTriggerCommand={handleSendCommand}
+        />
+      </main>
+
+      <PermissionModal
+        request={state.pendingPermission}
+        onRespond={handlePermissionRespond}
+      />
+    </div>
+  );
+}
+
+export default App;

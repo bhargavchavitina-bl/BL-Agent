@@ -1,0 +1,453 @@
+"""Ordered, interruptible multi-step workflow dispatcher bound to InterruptBus & PermissionGate."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from typing import TYPE_CHECKING, Any
+
+from pydantic import BaseModel, Field
+
+from orchestrator.core.event_types import (
+    AgentMode,
+    OutboundMessage,
+    ServerMessageType,
+    TaskStep,
+    ToolCallRequest,
+    ToolResult,
+)
+from orchestrator.core.interrupt_bus import InterruptBus, OperationAbortedError
+from orchestrator.core.state_machine import AgentStateMachine
+from orchestrator.executors.base_executor import PermissionDeniedError
+from orchestrator.security.permission_gate import EmitCallback
+
+if TYPE_CHECKING:
+    from orchestrator.executors.universal_executor import UniversalExecutor
+
+logger = logging.getLogger(__name__)
+
+
+class ExecuteTaskSequenceParams(BaseModel):
+    goal: str = Field(description="Human-readable goal of the multi-step workflow.")
+    steps: list[TaskStep] = Field(description="Ordered list of atomic steps to execute sequentially.")
+
+
+class ToolDispatcher:
+    """Executes atomic tools and multi-step workflows with per-step permission & focus barriers."""
+
+    def __init__(
+        self,
+        interrupt_bus: InterruptBus,
+        state_machine: AgentStateMachine,
+        executor: UniversalExecutor,
+        step_settle_s: float = 0.04,
+    ) -> None:
+        self.interrupt_bus = interrupt_bus
+        self.state_machine = state_machine
+        self.executor = executor
+        self.step_settle_s = step_settle_s
+
+    async def execute_sequence(
+        self,
+        goal: str,
+        steps: list[TaskStep],
+        *,
+        emit: EmitCallback | None = None,
+        workflow_id: str | None = None,
+    ) -> list[ToolResult]:
+        """Execute an ordered list of TaskStep objects with per-step permission & window barriers."""
+        if not steps:
+            return []
+
+        wf_id = workflow_id or uuid.uuid4().hex[:10]
+        total = len(steps)
+        gen = self.interrupt_bus.generation
+
+        if self.state_machine.mode != AgentMode.DICTATING:
+            await self.state_machine.to_executing(command=goal)
+
+        if emit is not None:
+            await emit(
+                OutboundMessage(
+                    type=ServerMessageType.WORKFLOW_START.value,
+                    workflow_id=wf_id,
+                    goal=goal,
+                    total_steps=total,
+                    mode=AgentMode.EXECUTING,
+                )
+            )
+
+        results: list[ToolResult] = []
+        for idx, step in enumerate(steps, start=1):
+            if self.interrupt_bus.is_aborted(gen):
+                aborted_res = ToolResult(
+                    id=f"{wf_id}-{idx}",
+                    name=step.tool,
+                    success=False,
+                    aborted=True,
+                    message=f"Step {idx}/{total} aborted",
+                    step_index=idx,
+                    total_steps=total,
+                    workflow_id=wf_id,
+                )
+                results.append(aborted_res)
+                if emit is not None:
+                    await emit(
+                        OutboundMessage(
+                            type=ServerMessageType.TOOL_RESULT.value,
+                            workflow_id=wf_id,
+                            goal=goal,
+                            step_index=idx,
+                            total_steps=total,
+                            app_name=step.app_name,
+                            tool_name=step.tool,
+                            result=aborted_res.model_dump(),
+                            detail=aborted_res.message,
+                        )
+                    )
+                break
+
+            call = ToolCallRequest(
+                id=step.id or f"{wf_id}-{idx}",
+                name=step.tool,
+                args=dict(step.args),
+                app_name=step.app_name,
+                description=step.description,
+            )
+            res = await self._execute_single_step(
+                call,
+                workflow_id=wf_id,
+                goal=goal,
+                step_index=idx,
+                total_steps=total,
+                emit=emit,
+            )
+            results.append(res)
+
+            if res.aborted or res.denied or not res.success:
+                break
+
+            # Cross-app window readiness & focus barrier before Step i+1
+            if idx < total:
+                next_step = steps[idx]  # 0-based index for step idx+1
+                barrier_hint = (
+                    str(step.args.get("app_name") or step.args.get("site") or step.app_name or "").strip()
+                    or str(next_step.app_name or next_step.args.get("app_name") or "").strip()
+                )
+                if step.tool in {"launch_or_focus_app", "browser_task", "compose_email"} and barrier_hint:
+                    await self.executor.window_manager.wait_for_window_ready(
+                        barrier_hint,
+                        timeout_s=1.2,
+                        poll_interval_s=0.06,
+                    )
+                elif self.step_settle_s > 0:
+                    ok = await self.interrupt_bus.sleep_interruptible(
+                        self.step_settle_s,
+                        expected_generation=gen,
+                    )
+                    if not ok:
+                        break
+
+        if emit is not None:
+            all_ok = len(results) == total and all(r.success for r in results)
+            await emit(
+                OutboundMessage(
+                    type=ServerMessageType.WORKFLOW_COMPLETE.value,
+                    workflow_id=wf_id,
+                    goal=goal,
+                    total_steps=total,
+                    detail="Workflow completed" if all_ok else "Workflow stopped",
+                )
+            )
+
+        if (
+            not self.interrupt_bus.is_aborted(gen)
+            and self.state_machine.mode == AgentMode.EXECUTING
+        ):
+            await self.state_machine.to_listening("workflow_complete")
+
+        return results
+
+    async def _execute_single_step(
+        self,
+        call: ToolCallRequest,
+        *,
+        workflow_id: str,
+        goal: str,
+        step_index: int,
+        total_steps: int,
+        emit: EmitCallback | None = None,
+    ) -> ToolResult:
+        t0 = time.perf_counter()
+        gen = self.interrupt_bus.generation
+        app_hint = call.app_name or str(call.args.get("app_name") or call.args.get("site") or "")
+
+        if emit is not None:
+            await emit(
+                OutboundMessage(
+                    type=ServerMessageType.TOOL_CALL.value,
+                    workflow_id=workflow_id,
+                    goal=goal,
+                    step_index=step_index,
+                    total_steps=total_steps,
+                    app_name=app_hint or None,
+                    tool_name=call.name,
+                    tool_args=call.args,
+                    args=call.args,
+                    detail=call.description,
+                    mode=AgentMode.EXECUTING,
+                )
+            )
+
+        with self.interrupt_bus.track_current_task():
+            try:
+                self.interrupt_bus.raise_if_aborted(gen)
+
+                # Per-step context-aware PermissionGate verification
+                fg_title, _ = await self.executor.window_manager.get_foreground_context()
+                target_ctrl = str(
+                    call.args.get("target_description")
+                    or call.args.get("hotkey")
+                    or call.args.get("shortcut")
+                    or ""
+                )
+                if self.executor.permission_gate is not None:
+                    approved, assessment = await self.executor.permission_gate.verify_step(
+                        tool_name=call.name,
+                        args=call.args,
+                        active_window_title=fg_title,
+                        target_control_name=target_ctrl,
+                        app_name=app_hint,
+                        step_index=step_index,
+                        total_steps=total_steps,
+                        workflow_id=workflow_id,
+                        emit=emit,
+                    )
+                    self.interrupt_bus.raise_if_aborted(gen)
+                    if not approved:
+                        raise PermissionDeniedError(
+                            assessment.reason or f"Step {step_index} ({call.name}) denied by user."
+                        )
+
+                data = await self._dispatch_atomic(call, emit=emit)
+                res = ToolResult(
+                    id=call.id,
+                    name=call.name,
+                    success=True,
+                    message=call.description or f"{call.name} completed",
+                    data=data,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    step_index=step_index,
+                    total_steps=total_steps,
+                    workflow_id=workflow_id,
+                )
+            except PermissionDeniedError as exc:
+                res = ToolResult(
+                    id=call.id,
+                    name=call.name,
+                    success=False,
+                    denied=True,
+                    message=exc.reason,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    step_index=step_index,
+                    total_steps=total_steps,
+                    workflow_id=workflow_id,
+                )
+            except (OperationAbortedError, asyncio.CancelledError):
+                res = ToolResult(
+                    id=call.id,
+                    name=call.name,
+                    success=False,
+                    aborted=True,
+                    message=f"{call.name} aborted",
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    step_index=step_index,
+                    total_steps=total_steps,
+                    workflow_id=workflow_id,
+                )
+            except Exception as exc:
+                logger.warning("Step %d (%s) failed: %s", step_index, call.name, exc)
+                res = ToolResult(
+                    id=call.id,
+                    name=call.name,
+                    success=False,
+                    message=str(exc),
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    step_index=step_index,
+                    total_steps=total_steps,
+                    workflow_id=workflow_id,
+                )
+
+        if emit is not None:
+            await emit(
+                OutboundMessage(
+                    type=ServerMessageType.TOOL_RESULT.value,
+                    workflow_id=workflow_id,
+                    goal=goal,
+                    step_index=step_index,
+                    total_steps=total_steps,
+                    app_name=app_hint or None,
+                    tool_name=res.name,
+                    result=res.model_dump(),
+                    latency_ms=res.duration_ms,
+                    detail=res.message,
+                )
+            )
+        return res
+
+    async def execute_tool(
+        self,
+        call: ToolCallRequest,
+        *,
+        emit: EmitCallback | None = None,
+    ) -> ToolResult:
+        """Execute either an atomic tool or an execute_task_sequence workflow."""
+        if call.name == "execute_task_sequence":
+            parsed = ExecuteTaskSequenceParams.model_validate(call.args)
+            step_results = await self.execute_sequence(
+                goal=parsed.goal,
+                steps=parsed.steps,
+                emit=emit,
+                workflow_id=call.id or None,
+            )
+            all_ok = len(step_results) == len(parsed.steps) and all(r.success for r in step_results)
+            any_denied = any(r.denied for r in step_results)
+            any_aborted = any(r.aborted for r in step_results)
+            total_ms = sum(r.duration_ms for r in step_results)
+            summary_msg = (
+                f"Completed workflow '{parsed.goal}' ({len(step_results)}/{len(parsed.steps)} steps)."
+                if all_ok
+                else step_results[-1].message if step_results else "Workflow empty"
+            )
+            return ToolResult(
+                id=call.id,
+                name=call.name,
+                success=all_ok,
+                denied=any_denied,
+                aborted=any_aborted,
+                message=summary_msg,
+                data={"steps": [r.model_dump() for r in step_results]},
+                duration_ms=total_ms,
+            )
+
+        wf_id = call.id or uuid.uuid4().hex[:10]
+        return await self._execute_single_step(
+            call,
+            workflow_id=wf_id,
+            goal=call.description or call.name,
+            step_index=1,
+            total_steps=1,
+            emit=emit,
+        )
+
+    async def execute_chain(
+        self,
+        calls: list[ToolCallRequest],
+        *,
+        emit: EmitCallback | None = None,
+        goal: str | None = None,
+    ) -> list[ToolResult]:
+        """Execute one or more ToolCallRequests sequentially."""
+        if not calls:
+            return []
+
+        if len(calls) == 1 and calls[0].name == "execute_task_sequence":
+            res = await self.execute_tool(calls[0], emit=emit)
+            return [res]
+
+        steps = [
+            TaskStep(
+                id=c.id or None,
+                tool=c.name,
+                args=c.args,
+                app_name=c.app_name,
+                description=c.description,
+            )
+            for c in calls
+        ]
+        return await self.execute_sequence(
+            goal=goal or " -> ".join(c.name for c in calls),
+            steps=steps,
+            emit=emit,
+        )
+
+    async def _dispatch_atomic(
+        self,
+        call: ToolCallRequest,
+        *,
+        emit: EmitCallback | None = None,
+    ) -> dict[str, Any]:
+        args = call.args
+        name = call.name
+
+        if name == "system_control":
+            return await self.executor.system_control(
+                action=str(args["action"]),
+                value=args.get("value"),
+                emit=emit,
+                skip_permission=True,
+            )
+
+        if name == "launch_or_focus_app":
+            return await self.executor.launch_or_focus_app(
+                app_name=str(args["app_name"]),
+                emit=emit,
+                skip_permission=True,
+            )
+
+        if name == "browser_task":
+            return await self.executor.browser_task(
+                action=str(args.get("action") or "navigate"),
+                url=args.get("url"),
+                query=args.get("query"),
+                site=args.get("site"),
+                target_description=args.get("target_description"),
+                text=args.get("text"),
+                new_tab=bool(args.get("new_tab", True)),
+                enter_after=bool(args.get("enter_after", False)),
+                emit=emit,
+                skip_permission=True,
+            )
+
+        if name in {"app_ui_action", "desktop_interact"}:
+            return await self.executor.app_ui_action(
+                action=str(args["action"]),
+                target_description=args.get("target_description"),
+                text=args.get("text"),
+                hotkey=args.get("hotkey") or args.get("shortcut"),
+                enter_after=bool(args.get("enter_after", False)),
+                app_name=args.get("app_name") or call.app_name,
+                emit=emit,
+                skip_permission=True,
+            )
+
+        if name == "file_task":
+            return await self.executor.file_task(
+                action=str(args["action"]),
+                path=str(args["path"]),
+                destination=args.get("destination"),
+                emit=emit,
+                skip_permission=True,
+            )
+
+        if name == "compose_email":
+            return await self.executor.compose_email(
+                to=str(args.get("to") or ""),
+                subject=str(args.get("subject") or ""),
+                body=str(args.get("body") or ""),
+                send_immediately=bool(args.get("send_immediately", False)),
+                emit=emit,
+                skip_permission=True,
+            )
+
+        if name in {"dictate_text", "start_dictation"}:
+            return await self.executor.dictate_text(
+                text=args.get("text"),
+                enter_after=bool(args.get("enter_after", False)),
+                emit=emit,
+                skip_permission=True,
+            )
+
+        raise ValueError(f"Unknown tool: {name}")

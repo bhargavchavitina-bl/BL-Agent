@@ -1,0 +1,108 @@
+export type AgentMode =
+  | "IDLE"
+  | "LISTENING"
+  | "EXECUTING"
+  | "AWAITING_PERMISSION"
+  | "DICTATING"
+  | "STOPPED";
+
+export type GuardrailPolicyTier = "ALWAYS_ASK" | "ASK_ON_COMMIT" | "AUTO_ALLOW";
+
+export interface GuardrailRule {
+  keyword: string;
+  policy: GuardrailPolicyTier;
+}
+
+export interface TranscriptEntry {
+  id: string;
+  speaker: "user" | "assistant" | "system";
+  text: string;
+  timestampMs: number;
+}
+
+export type StepStatus =
+  | "RUNNING"
+  | "AWAITING_PERMISSION"
+  | "SUCCESS"
+  | "BLOCKED"
+  | "ABORTED";
+
+export interface TimelineStep {
+  id: string;
+  workflowId: string;
+  stepIndex: number;
+  totalSteps: number;
+  appName?: string;
+  toolName: string;
+  status: StepStatus;
+  detail: string;
+  latencyMs?: number;
+  timestampMs: number;
+}
+
+export interface WorkflowGroup {
+  workflowId: string;
+  goal: string;
+  totalSteps: number;
+  status: StepStatus;
+  steps: TimelineStep[];
+  timestampMs: number;
+}
+
+export interface PermissionRequest {
+  requestId: string;
+  workflowId?: string;
+  appName: string;
+  stepIndex: number;
+  totalSteps: number;
+  category: string;
+  reason: string;
+  actionPreview: string;
+  toolName: string;
+  args: Record<string, unknown>;
+}
+
+export interface TelemetryState {
+  geminiLive: string;
+  indexedApps: number;
+  osBridge: string;
+}
+
+export interface ServerEnvelope {
+  type: string;
+  mode?: AgentMode;
+  text?: string;
+  speaker?: "user" | "assistant" | "system";
+  is_final?: boolean;
+  audio_b64?: string;
+  workflow_id?: string;
+  goal?: string;
+  step_index?: number;
+  total_steps?: number;
+  app_name?: string;
+  action_preview?: string;
+  tool_name?: string;
+  tool_args?: Record<string, unknown>;
+  args?: Record<string, unknown>;
+  result?: {
+    success?: boolean;
+    denied?: boolean;
+    aborted?: boolean;
+    message?: string;
+    data?: Record<string, unknown>;
+  };
+  latency_ms?: number;
+  detail?: string;
+  request_id?: string;
+  category?: string;
+  reason?: string;
+  approved?: boolean;
+  rules?: Array<GuardrailRule | string>;
+  telemetry?: {
+    gemini_live?: string;
+    gemini_status?: string;
+    indexed_apps?: number;
+    os_bridge?: string;
+  };
+  timestamp_ms?: number;
+}

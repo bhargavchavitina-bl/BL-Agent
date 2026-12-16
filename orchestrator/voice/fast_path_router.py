@@ -1,0 +1,519 @@
+"""Sub-10ms local fast-path router for volume, media, scroll, tab, window, and stop commands."""
+
+from __future__ import annotations
+
+import re
+import time
+from typing import TYPE_CHECKING, Any
+
+from orchestrator.core.event_types import FastPathMatch, TaskStep, ToolCallRequest, normalize_stt_text
+from orchestrator.security.permission_gate import EmitCallback
+
+if TYPE_CHECKING:
+    from orchestrator.executors.universal_executor import UniversalExecutor
+
+_PUNCT_STRIP_RE = re.compile(r"^[\s,.!?]+|[\s,.!?]+$")
+_COMPOUND_CONNECTOR_RE = re.compile(r"\b(?:and|then)\b", re.IGNORECASE)
+
+_STOP_RE = re.compile(
+    r"^(?:stop|halt|cancel|abort|freeze)(?:\s+(?:now|please|it|that|typing|dictation))?$",
+    re.IGNORECASE,
+)
+_VOL_UP_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?(?:(?:increase|raise|turn up|boost)\s+(?:the\s+)?volume(?:\s+by\s+(\d{1,3}))?|volume\s+up|louder)$",
+    re.IGNORECASE,
+)
+_VOL_DOWN_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?(?:(?:decrease|lower|turn down|reduce)\s+(?:the\s+)?volume(?:\s+by\s+(\d{1,3}))?|volume\s+down|quieter)$",
+    re.IGNORECASE,
+)
+_VOL_SET_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?(?:set\s+)?(?:the\s+)?volume\s+(?:to\s+|at\s+)?(\d{1,3})%?$",
+    re.IGNORECASE,
+)
+_MUTE_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?(?:mute(?:\s+(?:the\s+)?(?:audio|sound|volume|mic))?|silence)$",
+    re.IGNORECASE,
+)
+_UNMUTE_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?unmute(?:\s+(?:the\s+)?(?:audio|sound|volume))?$",
+    re.IGNORECASE,
+)
+_MEDIA_PLAY_PAUSE_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?(?:pause|play|resume|play\s*/?\s*pause)(?:\s+(?:the\s+)?(?:music|song|video|media|audio|playback))?$",
+    re.IGNORECASE,
+)
+_MEDIA_NEXT_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?(?:(?:next|skip)\s+(?:the\s+)?(?:song|track|video)|skip)$",
+    re.IGNORECASE,
+)
+_MEDIA_PREV_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?(?:previous|prev|last)\s+(?:the\s+)?(?:song|track|video)$",
+    re.IGNORECASE,
+)
+_BRIGHTNESS_SET_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?(?:set\s+)?(?:the\s+)?(?:screen\s+)?brightness\s+(?:to\s+|at\s+)?(\d{1,3})%?$",
+    re.IGNORECASE,
+)
+_SCROLL_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?scroll\s+(down|up)(?:\s+(?:the\s+)?page)?$",
+    re.IGNORECASE,
+)
+_TAB_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?(close|new|open\s+new|next|previous|prev)\s+tab$",
+    re.IGNORECASE,
+)
+_WINDOW_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?(minimize|maximize|close|switch)\s+(?:the\s+|this\s+)?window$",
+    re.IGNORECASE,
+)
+_SCREENSHOT_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?(?:take\s+(?:a\s+)?)?screenshot$",
+    re.IGNORECASE,
+)
+_SETTINGS_RE = re.compile(
+    r"^(?:(?:please|can you)\s+)?open\s+(?:windows\s+)?settings$",
+    re.IGNORECASE,
+)
+
+
+class FastPathRouter:
+    """Matches single-intent local commands in <10ms without invoking an LLM."""
+
+    def match(self, transcript: str) -> FastPathMatch | None:
+        cleaned = _PUNCT_STRIP_RE.sub("", normalize_stt_text(transcript)).strip()
+        if not cleaned:
+            return None
+
+        if _STOP_RE.match(cleaned):
+            return FastPathMatch(intent="stop", executor="control", action="stop", raw_text=cleaned)
+
+        if _COMPOUND_CONNECTOR_RE.search(cleaned):
+            return None
+
+        if m := _VOL_UP_RE.match(cleaned):
+            step = int(m.group(1)) if m.group(1) else 10
+            return FastPathMatch(
+                intent="volume_up",
+                executor="system",
+                action="volume_up",
+                params={"value": step},
+                raw_text=cleaned,
+            )
+
+        if m := _VOL_DOWN_RE.match(cleaned):
+            step = int(m.group(1)) if m.group(1) else 10
+            return FastPathMatch(
+                intent="volume_down",
+                executor="system",
+                action="volume_down",
+                params={"value": step},
+                raw_text=cleaned,
+            )
+
+        if m := _VOL_SET_RE.match(cleaned):
+            level = max(0, min(100, int(m.group(1))))
+            return FastPathMatch(
+                intent="volume_set",
+                executor="system",
+                action="volume_set",
+                params={"value": level},
+                raw_text=cleaned,
+            )
+
+        if _MUTE_RE.match(cleaned):
+            return FastPathMatch(intent="mute", executor="system", action="mute", raw_text=cleaned)
+
+        if _UNMUTE_RE.match(cleaned):
+            return FastPathMatch(intent="unmute", executor="system", action="unmute", raw_text=cleaned)
+
+        if _MEDIA_PLAY_PAUSE_RE.match(cleaned):
+            return FastPathMatch(
+                intent="media_play_pause",
+                executor="system",
+                action="media_play_pause",
+                raw_text=cleaned,
+            )
+
+        if _MEDIA_NEXT_RE.match(cleaned):
+            return FastPathMatch(intent="media_next", executor="system", action="media_next", raw_text=cleaned)
+
+        if _MEDIA_PREV_RE.match(cleaned):
+            return FastPathMatch(intent="media_prev", executor="system", action="media_prev", raw_text=cleaned)
+
+        if m := _BRIGHTNESS_SET_RE.match(cleaned):
+            level = max(0, min(100, int(m.group(1))))
+            return FastPathMatch(
+                intent="brightness_set",
+                executor="system",
+                action="brightness_set",
+                params={"value": level},
+                raw_text=cleaned,
+            )
+
+        if m := _SCROLL_RE.match(cleaned):
+            action = "scroll_down" if m.group(1).lower() == "down" else "scroll_up"
+            return FastPathMatch(intent=action, executor="browser", action=action, raw_text=cleaned)
+
+        if m := _TAB_RE.match(cleaned):
+            verb = m.group(1).lower()
+            action = (
+                "close_tab"
+                if "close" in verb
+                else "new_tab"
+                if "new" in verb
+                else "next_tab"
+                if "next" in verb
+                else "prev_tab"
+            )
+            return FastPathMatch(intent=action, executor="browser", action=action, raw_text=cleaned)
+
+        if m := _WINDOW_RE.match(cleaned):
+            verb = m.group(1).lower()
+            return FastPathMatch(
+                intent=f"{verb}_window",
+                executor="system",
+                action=f"{verb}_window",
+                raw_text=cleaned,
+            )
+
+        if _SCREENSHOT_RE.match(cleaned):
+            return FastPathMatch(
+                intent="take_screenshot",
+                executor="system",
+                action="take_screenshot",
+                raw_text=cleaned,
+            )
+
+        if _SETTINGS_RE.match(cleaned):
+            return FastPathMatch(
+                intent="open_settings",
+                executor="system",
+                action="open_settings",
+                raw_text=cleaned,
+            )
+
+        return None
+
+    async def execute_match(
+        self,
+        match: FastPathMatch,
+        executor: UniversalExecutor,
+        *,
+        emit: EmitCallback | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        if match.executor == "system":
+            res = await executor.system_control(
+                match.action,
+                value=match.params.get("value"),
+                emit=emit,
+            )
+            return {**res, "fast_path": True, "latency_ms": (time.perf_counter() - t0) * 1000.0}
+
+        if match.executor == "browser":
+            res = await executor.browser_task(action=match.action, emit=emit)
+            return {**res, "fast_path": True, "latency_ms": (time.perf_counter() - t0) * 1000.0}
+
+        raise ValueError(f"Unsupported fast-path executor: {match.executor}")
+
+
+def _build_leave_letter(recipient: str, topic: str) -> tuple[str, str]:
+    subject = "Leave Application" if "leave" in topic.lower() else f"Regarding: {topic.strip().capitalize()}"
+    if "leave" in topic.lower():
+        body = (
+            "Dear Sir/Madam,\n\n"
+            "I am writing to request leave due to personal reasons. "
+            "I will ensure all pending tasks are updated and will remain reachable for urgent matters.\n\n"
+            "Thank you for your understanding.\n\n"
+            "Best regards,"
+        )
+    else:
+        body = (
+            "Hello,\n\n"
+            f"I am writing regarding {topic.strip()}.\n\n"
+            "Best regards,"
+        )
+    return subject, body
+
+
+def fallback_plan_from_text(text: str) -> list[ToolCallRequest]:
+    """Deterministic multi-step local planner when Gemini API is offline or unavailable."""
+    cleaned = normalize_stt_text(text)
+    low = cleaned.lower()
+
+    m_email = re.search(
+        r"(?:write|draft|compose|send)\s+(?:an?\s+)?(.+?)\s+to\s+([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_email:
+        topic = m_email.group(1).strip()
+        recipient = m_email.group(2).strip()
+        subject, body = _build_leave_letter(recipient, topic)
+        and_send = bool(re.search(r"\band\s+send(?:\s+it)?\b", low))
+        steps = [
+            TaskStep(
+                tool="compose_email",
+                app_name="Gmail",
+                description=f"Draft email to {recipient}",
+                args={
+                    "to": recipient,
+                    "subject": subject,
+                    "body": body,
+                    "send_immediately": False,
+                },
+            ).model_dump(),
+        ]
+        if and_send or low.startswith("send "):
+            steps.append(
+                TaskStep(
+                    tool="app_ui_action",
+                    app_name="Gmail",
+                    description="Send email",
+                    args={
+                        "action": "hotkey",
+                        "hotkey": "ctrl+enter",
+                        "target_description": "Send",
+                        "app_name": "Gmail",
+                    },
+                ).model_dump()
+            )
+        return [
+            ToolCallRequest(
+                id="seq-email",
+                name="execute_task_sequence",
+                args={"goal": cleaned, "steps": steps},
+            )
+        ]
+
+    m_yt = re.match(
+        r"^(?:open|go to)\s+(youtube|google|github)\s*,?\s*(?:and\s+)?search(?:\s+for)?\s+(.+)$",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_yt:
+        site = m_yt.group(1).strip().lower()
+        rest = m_yt.group(2).strip()
+        clauses = [c.strip() for c in re.split(r",?\s+and\s+", rest, flags=re.IGNORECASE) if c.strip()]
+        query = clauses[0]
+        steps: list[dict[str, Any]] = [
+            TaskStep(
+                tool="browser_task",
+                app_name=site.capitalize(),
+                description=f"Search {site} for '{query}'",
+                args={"action": "search", "site": site, "query": query, "new_tab": True},
+            ).model_dump()
+        ]
+        for extra in clauses[1:]:
+            ex_low = extra.lower()
+            if "play" in ex_low and "first" in ex_low:
+                steps.append(
+                    TaskStep(
+                        tool="browser_task",
+                        app_name=site.capitalize(),
+                        description="Play first video",
+                        args={"action": "play_first_video", "site": site},
+                    ).model_dump()
+                )
+            elif "mute" in ex_low:
+                steps.append(
+                    TaskStep(
+                        tool="system_control",
+                        app_name="System",
+                        description="Mute audio",
+                        args={"action": "mute"},
+                    ).model_dump()
+                )
+        return [
+            ToolCallRequest(
+                id="seq-web",
+                name="execute_task_sequence",
+                args={"goal": cleaned, "steps": steps},
+            )
+        ]
+
+    m_vscode = re.match(
+        r"^(?:open|launch)\s+(?:vs\s*code|vscode|visual studio code)\s*,?\s*(?:and\s+)?open\s+(?:the\s+)?terminal\s*,?\s*(?:and\s+)?run\s+(.+)$",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_vscode:
+        cmd_text = m_vscode.group(1).strip()
+        steps = [
+            TaskStep(
+                tool="launch_or_focus_app",
+                app_name="Visual Studio Code",
+                description="Open VS Code",
+                args={"app_name": "VS Code"},
+            ).model_dump(),
+            TaskStep(
+                tool="app_ui_action",
+                app_name="Visual Studio Code",
+                description="Open integrated terminal",
+                args={"action": "hotkey", "hotkey": "ctrl+`", "app_name": "VS Code"},
+            ).model_dump(),
+            TaskStep(
+                tool="app_ui_action",
+                app_name="Visual Studio Code",
+                description=f"Run '{cmd_text}'",
+                args={"action": "type", "text": cmd_text, "enter_after": True, "app_name": "VS Code"},
+            ).model_dump(),
+        ]
+        return [
+            ToolCallRequest(
+                id="seq-vscode",
+                name="execute_task_sequence",
+                args={"goal": cleaned, "steps": steps},
+            )
+        ]
+
+    m_gpay = re.match(
+        r"^(?:open|launch)\s+(google pay|gpay|phonepe|paytm|paypal|bitwarden)\s*,?\s+and\s+(.+)$",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_gpay:
+        app_target = m_gpay.group(1).strip()
+        follow = m_gpay.group(2).strip()
+        steps = [
+            TaskStep(
+                tool="launch_or_focus_app",
+                app_name=app_target,
+                description=f"Open {app_target}",
+                args={"app_name": app_target},
+            ).model_dump(),
+            TaskStep(
+                tool="app_ui_action",
+                app_name=app_target,
+                description=follow,
+                args={"action": "click", "target_description": follow, "app_name": app_target},
+            ).model_dump(),
+        ]
+        return [
+            ToolCallRequest(
+                id="seq-restricted",
+                name="execute_task_sequence",
+                args={"goal": cleaned, "steps": steps},
+            )
+        ]
+
+    if low in {"send it", "send email", "send the email", "send mail", "send the mail"}:
+        return [
+            ToolCallRequest(
+                id="local-send-1",
+                name="app_ui_action",
+                app_name="Gmail",
+                description="Send active email",
+                args={"action": "hotkey", "hotkey": "ctrl+enter", "target_description": "Send", "app_name": "Gmail"},
+            )
+        ]
+
+    m_search = re.match(
+        r"^search(?:\s+(?:on\s+)?(youtube|google|github|gmail))?\s+(?:for\s+)?(.+)$",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_search:
+        site = (m_search.group(1) or "google").strip()
+        query = m_search.group(2).strip()
+        return [
+            ToolCallRequest(
+                id="local-1",
+                name="browser_task",
+                app_name=site.capitalize(),
+                args={"action": "search", "site": site, "query": query, "new_tab": True},
+            )
+        ]
+
+    m_folder_open = re.match(
+        r"^open\s+(downloads|documents|desktop|pictures|music|videos)(?:\s+folder)?$",
+        low,
+    )
+    if m_folder_open:
+        return [
+            ToolCallRequest(
+                id="local-1",
+                name="file_task",
+                app_name="File Explorer",
+                args={"action": "open", "path": m_folder_open.group(1)},
+            )
+        ]
+
+    m_mkdir = re.match(r"^(?:create|make)\s+(?:a\s+)?folder\s+(?:named\s+|called\s+)?(.+)$", cleaned, re.IGNORECASE)
+    if m_mkdir:
+        return [
+            ToolCallRequest(
+                id="local-1",
+                name="file_task",
+                app_name="File Explorer",
+                args={"action": "create_folder", "path": f"desktop/{m_mkdir.group(1).strip()}"},
+            )
+        ]
+
+    m_delete = re.match(r"^(?:delete|remove)\s+(?:files?\s+(?:in\s+)?)?(.+)$", cleaned, re.IGNORECASE)
+    if m_delete:
+        return [
+            ToolCallRequest(
+                id="local-1",
+                name="file_task",
+                app_name="File Explorer",
+                args={"action": "delete", "path": m_delete.group(1).strip()},
+            )
+        ]
+
+    if re.search(r"\bstart\s+dictation\b|\bdictate\b", low):
+        return [ToolCallRequest(id="local-1", name="dictate_text", args={})]
+
+    shortcut_aliases = {
+        "copy": "ctrl+c",
+        "paste": "ctrl+v",
+        "save": "ctrl+s",
+        "undo": "ctrl+z",
+        "select all": "ctrl+a",
+    }
+    if low in shortcut_aliases:
+        return [
+            ToolCallRequest(
+                id="local-1",
+                name="app_ui_action",
+                args={"action": "hotkey", "hotkey": shortcut_aliases[low]},
+            )
+        ]
+
+    if low in {"lock screen", "lock computer", "lock pc"}:
+        return [ToolCallRequest(id="local-1", name="system_control", args={"action": "lock_screen"})]
+
+    m_open = re.match(r"^(?:open|launch|focus|switch to|start)\s+(.+)$", cleaned, re.IGNORECASE)
+    if m_open:
+        target = m_open.group(1).strip()
+        low_target = target.lower()
+        if low_target in {"youtube", "google", "gmail", "github", "reddit", "wikipedia"} or "." in low_target:
+            return [
+                ToolCallRequest(
+                    id="local-1",
+                    name="browser_task",
+                    app_name=target.capitalize(),
+                    args={"action": "navigate", "site": target, "new_tab": True},
+                )
+            ]
+        return [
+            ToolCallRequest(
+                id="local-1",
+                name="launch_or_focus_app",
+                app_name=target,
+                args={"app_name": target},
+            )
+        ]
+
+    m_type = re.match(r"^type\s+(.+)$", cleaned, re.IGNORECASE)
+    if m_type:
+        return [
+            ToolCallRequest(
+                id="local-1",
+                name="dictate_text",
+                args={"text": m_type.group(1)},
+            )
+        ]
+
+    return []

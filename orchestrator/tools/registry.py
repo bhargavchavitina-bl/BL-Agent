@@ -1,0 +1,221 @@
+"""Clean Gemini tool declarations for single-step and multi-step universal PC control."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from orchestrator.tools.dispatcher import ToolDispatcher
+
+ToolRegistryPipeline = ToolDispatcher
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "name": "execute_task_sequence",
+        "description": (
+            "Execute an ordered multi-step workflow across any combination of desktop apps, browsers, files, and system controls. "
+            "Use this whenever a command involves 2 or more steps (e.g., 'Open YouTube, search for lofi beats, and play the first video', "
+            "'Open VS Code, open the terminal, and run git status', or 'Open Gmail, write a leave letter to Rahul, and send it')."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "Short summary of the overall workflow goal."},
+                "steps": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tool": {
+                                "type": "string",
+                                "enum": [
+                                    "launch_or_focus_app",
+                                    "browser_task",
+                                    "app_ui_action",
+                                    "system_control",
+                                    "file_task",
+                                    "compose_email",
+                                    "dictate_text",
+                                ],
+                            },
+                            "args": {"type": "object"},
+                            "app_name": {"type": "string", "nullable": True},
+                            "description": {"type": "string", "nullable": True},
+                        },
+                        "required": ["tool", "args"],
+                    },
+                },
+            },
+            "required": ["goal", "steps"],
+        },
+    },
+    {
+        "name": "system_control",
+        "description": (
+            "Control system volume, mute, media playback, brightness, active window state, lock screen, screenshots, or Windows Settings."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "volume_up",
+                        "volume_down",
+                        "volume_set",
+                        "mute",
+                        "unmute",
+                        "media_play_pause",
+                        "media_next",
+                        "media_prev",
+                        "brightness_set",
+                        "minimize_window",
+                        "maximize_window",
+                        "close_window",
+                        "switch_window",
+                        "lock_screen",
+                        "take_screenshot",
+                        "open_settings",
+                    ],
+                },
+                "value": {"type": "integer", "nullable": True},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "launch_or_focus_app",
+        "description": (
+            "Focus an already-open desktop window or launch any installed Windows app, shortcut, or URI handler."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "app_name": {"type": "string"},
+            },
+            "required": ["app_name"],
+        },
+    },
+    {
+        "name": "browser_task",
+        "description": (
+            "Open any website or URL, run searches on YouTube/Google/GitHub/Gmail, play_first_video, manage tabs, scroll, or click page controls."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "navigate",
+                        "search",
+                        "open_url",
+                        "play_first_video",
+                        "new_tab",
+                        "close_tab",
+                        "next_tab",
+                        "prev_tab",
+                        "scroll_down",
+                        "scroll_up",
+                        "click",
+                        "type",
+                        "focus",
+                    ],
+                },
+                "url": {"type": "string", "nullable": True},
+                "query": {"type": "string", "nullable": True},
+                "site": {"type": "string", "nullable": True},
+                "target_description": {"type": "string", "nullable": True},
+                "text": {"type": "string", "nullable": True},
+                "new_tab": {"type": "boolean"},
+                "enter_after": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "app_ui_action",
+        "description": (
+            "Inspect native Windows UI Automation controls by semantic Name/AutomationId, click controls, trigger hotkeys (e.g., ctrl+`, ctrl+enter, ctrl+c), or type chunked text into the active app."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["click", "type", "focus", "scroll", "hotkey", "shortcut"],
+                },
+                "target_description": {"type": "string", "nullable": True},
+                "text": {"type": "string", "nullable": True},
+                "hotkey": {"type": "string", "nullable": True},
+                "enter_after": {"type": "boolean"},
+                "app_name": {"type": "string", "nullable": True},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "file_task",
+        "description": (
+            "Open Downloads/Documents/Desktop/custom paths in File Explorer, create folders or files, list directory contents, move, or delete files."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["open", "create_folder", "create_file", "move", "delete", "list"],
+                },
+                "path": {"type": "string"},
+                "destination": {"type": "string", "nullable": True},
+            },
+            "required": ["action", "path"],
+        },
+    },
+    {
+        "name": "compose_email",
+        "description": (
+            "Open Gmail compose pre-filled with recipient `to`, `subject`, and complete formatted `body`. Keep `send_immediately=false` when drafting so a subsequent Send step can trigger permission confirmation."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string"},
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
+                "send_immediately": {"type": "boolean"},
+            },
+            "required": ["to", "subject", "body"],
+        },
+    },
+    {
+        "name": "dictate_text",
+        "description": (
+            "Inject chunked text into the active cursor immediately (if `text` is provided) or switch into live DICTATING mode."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "nullable": True},
+                "enter_after": {"type": "boolean"},
+            },
+        },
+    },
+]
+
+
+def get_tool_names() -> list[str]:
+    return [schema["name"] for schema in TOOL_SCHEMAS]
+
+
+def build_gemini_tools() -> list[Any]:
+    """Convert TOOL_SCHEMAS into google.genai.types.Tool objects."""
+    from google.genai import types
+
+    declarations = [
+        types.FunctionDeclaration(
+            name=item["name"],
+            description=item["description"],
+            parameters_json_schema=item["parameters"],
+        )
+        for item in TOOL_SCHEMAS
+    ]
+    return [types.Tool(function_declarations=declarations)]
