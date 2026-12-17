@@ -26,9 +26,11 @@ orchestrator_submodules = [
     for m in collect_submodules("orchestrator")
     if not m.startswith(("orchestrator.tests", "orchestrator.cloud_server"))
 ]
+adapter_submodules = list(collect_submodules("adapters"))
 
 hidden_imports = [
     *orchestrator_submodules,
+    *adapter_submodules,
     "pystray",
     "PIL",
     "PIL.Image",

@@ -12,7 +12,7 @@ from typing import Any, Awaitable, Callable
 from orchestrator.core.event_types import AgentMode, OutboundMessage, ServerMessageType
 from orchestrator.core.interrupt_bus import InterruptBus
 from orchestrator.core.state_machine import AgentStateMachine
-from orchestrator.security.policies import AppPolicyTier, PolicyEngine
+from orchestrator.security.policies import ActionClass, AppPolicyTier, PolicyEngine
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,9 @@ class RiskAssessment:
     app_name: str = ""
     action_preview: str = ""
     tier: AppPolicyTier = AppPolicyTier.ASK_ON_COMMIT
+    action_class: ActionClass = ActionClass.AUTO_ALLOW
+    script_preview: str | None = None
+    risk_summary: str | None = None
 
 
 @dataclass
@@ -52,6 +55,9 @@ class PendingPermission:
     args: dict[str, Any]
     future: asyncio.Future[bool]
     workflow_id: str | None = None
+    action_class: str = ActionClass.ASK_ON_COMMIT.value
+    script_preview: str | None = None
+    risk_summary: str | None = None
 
 
 def _flatten_strings(value: Any) -> list[str]:
@@ -205,6 +211,14 @@ class PermissionGate:
             step_text=step_text,
             is_commit_flag=is_commit_flag,
         )
+        script_preview: str | None = None
+        if tool_name in {"run_approved_script", "run_script"}:
+            code = str(args.get("code") or "")
+            lang = str(args.get("language") or "python")
+            if code:
+                script_preview = f"[{lang}]\n{code[:1500]}"
+        risk_summary = str(args.get("risk_summary") or decision.reason or "") or None
+
         return RiskAssessment(
             requires_permission=decision.requires_permission,
             category=decision.category,
@@ -213,6 +227,55 @@ class PermissionGate:
             app_name=resolved_app,
             action_preview=preview,
             tier=decision.tier,
+            action_class=decision.action_class,
+            script_preview=script_preview,
+            risk_summary=risk_summary,
+        )
+
+    async def verify_screenshot(
+        self,
+        active_window_title: str,
+        *,
+        workflow_id: str | None = None,
+        step_index: int = 1,
+        total_steps: int = 1,
+        emit: EmitCallback | None = None,
+        timeout_s: float = 120.0,
+    ) -> tuple[bool, RiskAssessment]:
+        """Sensitive Screen Protection: block cloud-vision screenshots on Tier 1 apps unless single-approved."""
+        needs_approval, matched = self.policy_engine.requires_screenshot_approval(active_window_title)
+        if not needs_approval:
+            return True, RiskAssessment(
+                requires_permission=False,
+                app_name=active_window_title or "Desktop",
+                action_preview="Capture planning screenshot",
+                tier=AppPolicyTier.AUTO_ALLOW,
+                action_class=ActionClass.AUTO_ALLOW,
+            )
+
+        # Tier 1 sensitive window: require explicit approval unless currently interactively approved
+        if emit is None or self.interrupt_bus.is_aborted():
+            return False, RiskAssessment(
+                requires_permission=True,
+                category="Sensitive Screen Protection",
+                matched_keyword=matched,
+                reason=f"Blocked automatic vision screenshot while Tier 1 app '{matched}' is focused.",
+                app_name=active_window_title or matched or "Restricted App",
+                action_preview=f"Single-capture screenshot of {matched or active_window_title}",
+                tier=AppPolicyTier.ALWAYS_ASK,
+                action_class=ActionClass.ALWAYS_ASK,
+            )
+
+        return await self.verify_step(
+            "vision_screenshot",
+            {"window_title": active_window_title, "matched": matched or ""},
+            active_window_title=active_window_title,
+            app_name=matched or active_window_title,
+            step_index=step_index,
+            total_steps=total_steps,
+            workflow_id=workflow_id,
+            emit=emit,
+            timeout_s=timeout_s,
         )
 
     async def verify_step(
@@ -258,6 +321,9 @@ class PermissionGate:
             args=args,
             future=future,
             workflow_id=workflow_id,
+            action_class=assessment.action_class.value,
+            script_preview=assessment.script_preview,
+            risk_summary=assessment.risk_summary,
         )
         self._pending[request_id] = pending
         self._latest_request_id = request_id
@@ -283,6 +349,9 @@ class PermissionGate:
                     tool_name=tool_name,
                     args=args,
                     tool_args=args,
+                    action_class=pending.action_class,
+                    script_preview=pending.script_preview,
+                    risk_summary=pending.risk_summary,
                 )
             )
             await emit(

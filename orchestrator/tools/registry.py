@@ -35,6 +35,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                                     "file_task",
                                     "compose_email",
                                     "dictate_text",
+                                    "get_ui_tree",
+                                    "clipboard_task",
+                                    "run_vision_task",
+                                    "run_approved_script",
                                 ],
                             },
                             "args": {"type": "object"},
@@ -197,6 +201,62 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "text": {"type": "string", "nullable": True},
                 "enter_after": {"type": "boolean"},
             },
+        },
+    },
+    {
+        "name": "get_ui_tree",
+        "description": (
+            "Layer 2 Semantic Accessibility snapshot: inspect interactive elements (id, role, name, value, bounds, enabled, focused) in the currently focused app or browser."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "max_nodes": {"type": "integer", "nullable": True},
+            },
+        },
+    },
+    {
+        "name": "clipboard_task",
+        "description": (
+            "Layer 1 OS API clipboard helper: read current clipboard text or write text cleanly."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["read", "write"]},
+                "text": {"type": "string", "nullable": True},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "run_vision_task",
+        "description": (
+            "Layer 3 Multimodal Vision Observe -> Plan -> Act -> Verify loop: use when native APIs or UI trees cannot resolve an unfamiliar interface."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string"},
+                "max_steps": {"type": "integer", "nullable": True},
+            },
+            "required": ["goal"],
+        },
+    },
+    {
+        "name": "run_approved_script",
+        "description": (
+            "Layer 4 Approval-Gated Script Runner: execute batch file renaming, CSV/Excel/PDF processing, image conversion, or data extraction via a concise local script after explicit user approval."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string"},
+                "language": {"type": "string", "enum": ["python", "powershell", "sh"]},
+                "code": {"type": "string"},
+                "risk_summary": {"type": "string"},
+            },
+            "required": ["goal", "language", "code", "risk_summary"],
         },
     },
 ]

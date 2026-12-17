@@ -105,6 +105,10 @@ export class OrchestratorWsClient {
               geminiLive: geminiState,
               indexedApps: msg.telemetry.indexed_apps ?? prev.indexedApps,
               osBridge: msg.telemetry.os_bridge ?? prev.osBridge,
+              capabilities:
+                msg.telemetry.capabilities !== undefined
+                  ? msg.telemetry.capabilities
+                  : prev.capabilities,
             },
           });
         }
@@ -177,6 +181,8 @@ export class OrchestratorWsClient {
           totalSteps: 1,
           appName: "System",
           toolName,
+          layer: msg.layer ?? "API",
+          verified: true,
           status: "SUCCESS",
           detail: "Executed locally in <10 ms",
           latencyMs: msg.latency_ms,
@@ -199,6 +205,7 @@ export class OrchestratorWsClient {
           totalSteps,
           appName: msg.app_name,
           toolName,
+          layer: msg.layer,
           status: "RUNNING",
           detail: msg.detail ?? JSON.stringify(msg.tool_args ?? msg.args ?? {}),
           timestampMs: Date.now(),
@@ -228,6 +235,8 @@ export class OrchestratorWsClient {
           totalSteps,
           appName: msg.app_name,
           toolName,
+          layer: msg.layer,
+          verified: msg.verified,
           status,
           detail: msg.detail ?? r?.message ?? status,
           latencyMs: msg.latency_ms,
@@ -255,6 +264,9 @@ export class OrchestratorWsClient {
               actionPreview: msg.action_preview ?? msg.tool_name ?? "Action",
               toolName: msg.tool_name ?? "action",
               args: msg.args ?? msg.tool_args ?? {},
+              actionClass: msg.action_class,
+              scriptPreview: msg.script_preview,
+              riskSummary: msg.risk_summary,
             },
             lastAction: `Permission required: Step ${stepIndex}/${totalSteps} in ${appName}`,
           });

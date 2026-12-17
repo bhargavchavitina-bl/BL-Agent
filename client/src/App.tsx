@@ -158,10 +158,6 @@ export function App() {
     wsRef.current?.sendSetApiKey(apiKey);
   };
 
-  const handlePairLaptop = (pairCode: string) => {
-    wsRef.current?.sendPairSession(pairCode);
-  };
-
   const bridgeOnline =
     state.telemetry.osBridge === "connected" || state.telemetry.osBridge === "ready";
 
@@ -234,6 +230,10 @@ export function App() {
     [requestBootstrapSession],
   );
 
+  useEffect(() => {
+    void requestBootstrapSession(false);
+  }, [requestBootstrapSession]);
+
   const handleStartupFinish = useCallback(() => {
     setStartupDone(true);
   }, []);
@@ -292,7 +292,6 @@ export function App() {
         <TelemetryBar
           state={state}
           onSaveApiKey={handleSaveApiKey}
-          onPairLaptop={handlePairLaptop}
           onOpenLocalSetup={() => setConnectModalOpen(true)}
         />
 
@@ -314,7 +313,7 @@ export function App() {
             }}
           >
             <span>
-              Web Mode active — Install the BeamLeap Desktop App for full OS &amp; system control
+              Web Mode active — Install the Beam Leap Desktop App for full OS &amp; system control
             </span>
             <button
               type="button"
@@ -352,7 +351,11 @@ export function App() {
           }}
         >
           <TranscriptPanel transcripts={state.transcripts} />
-          <TaskTimeline workflows={state.workflows} />
+          <TaskTimeline
+            workflows={state.workflows}
+            pendingPermission={state.pendingPermission}
+            onPermissionRespond={handlePermissionRespond}
+          />
         </div>
 
         <GuardrailPanel
@@ -376,6 +379,7 @@ export function App() {
         open={connectModalOpen}
         wsUrl={WS_URL}
         bridgeOnline={bridgeOnline}
+        capabilities={state.telemetry.capabilities}
         bootstrapSession={bootstrapSession}
         loadingBootstrap={loadingBootstrap}
         bootstrapError={bootstrapError}

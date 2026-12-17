@@ -34,7 +34,7 @@ export function PermissionModal({ request, onRespond }: PermissionModalProps) {
       <div
         style={{
           width: "100%",
-          maxWidth: 520,
+          maxWidth: 540,
           borderRadius: 18,
           background: "#0f172a",
           border: "1px solid rgba(245, 158, 11, 0.55)",
@@ -46,7 +46,7 @@ export function PermissionModal({ request, onRespond }: PermissionModalProps) {
         }}
       >
         <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <span
               style={{
                 fontSize: 11,
@@ -60,6 +60,20 @@ export function PermissionModal({ request, onRespond }: PermissionModalProps) {
             >
               {request.category}
             </span>
+            {request.actionClass && (
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 700,
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "rgba(168, 85, 247, 0.2)",
+                  color: "#d8b4fe",
+                }}
+              >
+                {request.actionClass}
+              </span>
+            )}
             <span
               style={{
                 fontSize: 11,
@@ -81,41 +95,70 @@ export function PermissionModal({ request, onRespond }: PermissionModalProps) {
         </h3>
 
         <p style={{ margin: 0, fontSize: 13, color: "#cbd5e1", lineHeight: 1.5 }}>
-          {request.reason}
+          {request.riskSummary ?? request.reason}
         </p>
 
-        <div
-          style={{
-            padding: 10,
-            borderRadius: 10,
-            background: "rgba(30, 41, 59, 0.85)",
-            border: "1px solid rgba(148,163,184,0.18)",
-            fontSize: 12,
-            color: "#e2e8f0",
-          }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between" }}>
-            <span>
-              <strong>Target App:</strong> {request.appName}
-            </span>
-            <span>
-              <strong>Tool:</strong> <code>{request.toolName}</code>
-            </span>
-          </div>
-          <pre
+        {request.scriptPreview ? (
+          <div
             style={{
-              margin: "6px 0 0",
-              whiteSpace: "pre-wrap",
-              wordBreak: "break-word",
-              color: "#94a3b8",
-              fontSize: 11,
-              maxHeight: 120,
-              overflowY: "auto",
+              padding: 10,
+              borderRadius: 10,
+              background: "#020617",
+              border: "1px solid rgba(56,189,248,0.28)",
+              fontSize: 12,
             }}
           >
-            {JSON.stringify(request.args, null, 2)}
-          </pre>
-        </div>
+            <div style={{ fontSize: 11, fontWeight: 700, color: "#38bdf8", marginBottom: 6 }}>
+              Generated Script Preview
+            </div>
+            <pre
+              style={{
+                margin: 0,
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+                color: "#e2e8f0",
+                fontSize: 11,
+                maxHeight: 160,
+                overflowY: "auto",
+              }}
+            >
+              {request.scriptPreview}
+            </pre>
+          </div>
+        ) : (
+          <div
+            style={{
+              padding: 10,
+              borderRadius: 10,
+              background: "rgba(30, 41, 59, 0.85)",
+              border: "1px solid rgba(148,163,184,0.18)",
+              fontSize: 12,
+              color: "#e2e8f0",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <span>
+                <strong>Target App:</strong> {request.appName}
+              </span>
+              <span>
+                <strong>Tool:</strong> <code>{request.toolName}</code>
+              </span>
+            </div>
+            <pre
+              style={{
+                margin: "6px 0 0",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+                color: "#94a3b8",
+                fontSize: 11,
+                maxHeight: 120,
+                overflowY: "auto",
+              }}
+            >
+              {JSON.stringify(request.args, null, 2)}
+            </pre>
+          </div>
+        )}
 
         <div style={{ fontSize: 12, color: "#93c5fd" }}>
           Voice confirmation: say <strong>“Approve”</strong> to continue or{" "}
@@ -153,7 +196,7 @@ export function PermissionModal({ request, onRespond }: PermissionModalProps) {
               cursor: "pointer",
             }}
           >
-            Always Allow for {request.appName} (Session)
+            Approve for This Task / Session
           </button>
           <button
             type="button"
@@ -169,7 +212,7 @@ export function PermissionModal({ request, onRespond }: PermissionModalProps) {
               cursor: "pointer",
             }}
           >
-            Allow Once
+            Approve Once
           </button>
         </div>
       </div>

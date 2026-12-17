@@ -24,12 +24,13 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import websockets
 
+from adapters import create_os_adapter, get_beamleap_paths
 from orchestrator.config import get_settings
 from orchestrator.core.app_indexer import AppIndexer
 from orchestrator.core.event_types import AgentMode, ToolCallRequest
 from orchestrator.core.interrupt_bus import InterruptBus
 from orchestrator.core.state_machine import AgentStateMachine
-from orchestrator.executors.platform_adapters import detect_platform_capabilities
+from orchestrator.core.workflow_memory import WorkflowMemory
 from orchestrator.executors.universal_executor import UniversalExecutor
 from orchestrator.tools.dispatcher import ToolDispatcher
 
@@ -685,13 +686,16 @@ async def run_bridge_with_controller(controller: BridgeRuntimeController) -> Non
         match_threshold=settings.app_match_threshold,
     )
     count = await app_indexer.build_index(include_system_scan=(sys.platform == "win32"))
-    capabilities = detect_platform_capabilities()
+    os_adapter = create_os_adapter()
+    capabilities = os_adapter.discover_environment(indexed_apps=count).to_dict()
     logger.info(
-        "Indexed %d local apps (pair_code=%s, os=%s, display=%s)",
+        "Indexed %d local apps (pair_code=%s, os=%s, arch=%s, display=%s, layers=%s)",
         count,
         controller.pair_code,
         capabilities.get("os"),
+        capabilities.get("arch"),
         capabilities.get("display_server"),
+        capabilities.get("available_layers"),
     )
     if capabilities.get("guidance"):
         logger.warning("Platform notice: %s", capabilities["guidance"])
@@ -705,7 +709,14 @@ async def run_bridge_with_controller(controller: BridgeRuntimeController) -> Non
         typing_chunk_size=settings.typing_chunk_size,
         typing_interval_ms=settings.typing_interval_ms,
     )
-    dispatcher = ToolDispatcher(interrupt_bus, state_machine, executor)
+    workflow_memory = WorkflowMemory(get_beamleap_paths().workflows_file)
+    dispatcher = ToolDispatcher(
+        interrupt_bus,
+        state_machine,
+        executor,
+        os_adapter=os_adapter,
+        workflow_memory=workflow_memory,
+    )
 
     ipc_server, ipc_file = await _start_single_instance_ipc(controller)
     backoff_s = 2.0
@@ -815,6 +826,34 @@ async def run_bridge_with_controller(controller: BridgeRuntimeController) -> Non
                             )
                             continue
 
+                        if mtype == "BRIDGE_CAPTURE_SCREEN":
+                            exec_id = str(msg.get("exec_id") or "")
+                            try:
+                                shot = await asyncio.to_thread(os_adapter.capture_screen, int(msg.get("max_width") or 1280))
+                                tree = await asyncio.to_thread(os_adapter.get_ui_tree, 40)
+                                await ws.send(
+                                    json.dumps(
+                                        {
+                                            "type": "BRIDGE_STEP_RESULT",
+                                            "exec_id": exec_id,
+                                            "success": True,
+                                            "data": {"capture": shot.to_dict(), "ui_tree": tree},
+                                        }
+                                    )
+                                )
+                            except Exception as exc:
+                                await ws.send(
+                                    json.dumps(
+                                        {
+                                            "type": "BRIDGE_STEP_RESULT",
+                                            "exec_id": exec_id,
+                                            "success": False,
+                                            "error": str(exc),
+                                        }
+                                    )
+                                )
+                            continue
+
                         if mtype == "BRIDGE_EXECUTE_STEP":
                             interrupt_bus.register_task(asyncio.create_task(_handle_step(msg)))
             except (OSError, websockets.WebSocketException) as exc:
@@ -891,6 +930,33 @@ def run_with_system_tray(controller: BridgeRuntimeController) -> None:
             controller.request_quit()
             icon.stop()
 
+    def on_view_workflows(_icon: Any, _item: Any) -> None:
+        wf_path = get_beamleap_paths().workflows_file
+        wf_mem = WorkflowMemory(wf_path)
+        items = wf_mem.list_workflows()
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+
+            root = tk.Tk()
+            root.withdraw()
+            summary = (
+                "\n".join(f"• {w.get('goal', '')} ({w.get('run_count', 1)}x)" for w in items[:15])
+                if items
+                else "No saved workflows cached yet."
+            )
+            messagebox.showinfo(
+                "BeamLeap — Saved Workflows",
+                f"Cached Workflows ({len(items)}):\n\n{summary}\n\nFile: {wf_path}",
+            )
+            root.destroy()
+        except Exception:
+            logger.info("Saved workflows (%d): %s", len(items), wf_path)
+
+    def on_clear_workflows(_icon: Any, _item: Any) -> None:
+        WorkflowMemory(get_beamleap_paths().workflows_file).clear_workflows()
+        logger.info("Cleared saved workflows from local cache.")
+
     def on_quit(icon: Any, _item: Any) -> None:
         controller.request_quit()
         icon.stop()
@@ -906,6 +972,13 @@ def run_with_system_tray(controller: BridgeRuntimeController) -> None:
         pystray.MenuItem(
             lambda _item: "Resume Desktop Control" if controller.paused else "Pause Desktop Control",
             on_toggle_pause,
+        ),
+        pystray.MenuItem(
+            "Saved Workflows",
+            pystray.Menu(
+                pystray.MenuItem("Inspect Saved Workflows", on_view_workflows),
+                pystray.MenuItem("Clear Saved Workflows", on_clear_workflows),
+            ),
         ),
         pystray.MenuItem("Reset Consent", on_reset_consent),
         pystray.Menu.SEPARATOR,

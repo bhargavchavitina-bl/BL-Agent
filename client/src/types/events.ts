@@ -34,6 +34,8 @@ export interface TimelineStep {
   totalSteps: number;
   appName?: string;
   toolName: string;
+  layer?: string;
+  verified?: boolean;
   status: StepStatus;
   detail: string;
   latencyMs?: number;
@@ -60,12 +62,25 @@ export interface PermissionRequest {
   actionPreview: string;
   toolName: string;
   args: Record<string, unknown>;
+  actionClass?: string;
+  scriptPreview?: string;
+  riskSummary?: string;
+}
+
+export interface CapabilitiesState {
+  os?: string;
+  arch?: string;
+  display_server?: string;
+  available_layers?: string[];
+  missing_permissions?: string[];
+  guidance?: string;
 }
 
 export interface TelemetryState {
   geminiLive: string;
   indexedApps: number;
   osBridge: string;
+  capabilities?: CapabilitiesState | null;
 }
 
 export interface ServerEnvelope {
@@ -99,12 +114,18 @@ export interface ServerEnvelope {
   approved?: boolean;
   rules?: Array<GuardrailRule | string>;
   url?: string;
+  layer?: string;
+  verified?: boolean;
+  action_class?: string;
+  script_preview?: string;
+  risk_summary?: string;
   telemetry?: {
     gemini_live?: string;
     gemini_status?: string;
     indexed_apps?: number;
     os_bridge?: string;
     pair_code?: string;
+    capabilities?: CapabilitiesState | null;
   };
   timestamp_ms?: number;
 }

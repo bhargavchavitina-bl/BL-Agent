@@ -10,7 +10,6 @@ import asyncio
 import base64
 import hashlib
 import hmac
-import io
 import json
 import logging
 import os
@@ -18,7 +17,8 @@ import re
 import secrets
 import time
 import uuid
-import zipfile
+import urllib.error
+import urllib.request
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -28,7 +28,7 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from orchestrator.config import Settings, get_settings, persist_api_key
@@ -48,6 +48,7 @@ from orchestrator.core.event_types import (
 )
 from orchestrator.core.interrupt_bus import InterruptBus, OperationAbortedError
 from orchestrator.core.state_machine import AgentStateMachine
+from orchestrator.engine.four_layer_engine import choose_execution_layer
 from orchestrator.security.permission_gate import EmitCallback, PermissionGate
 from orchestrator.tools.dispatcher import ExecuteTaskSequenceParams
 from orchestrator.voice.fast_path_router import FastPathRouter, fallback_plan_from_text
@@ -61,6 +62,30 @@ _PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 BOOTSTRAP_TTL_SECONDS = 600
 BOOTSTRAP_MAX_PENDING = 200
 DEFAULT_PUBLIC_BASE_URL = "https://bl-agent.onrender.com"
+DEFAULT_RELEASE_BASE_URL = "https://github.com/bhargavchavitina-bl/BL-Agent/releases/latest/download"
+RELEASE_STATUS_CACHE_TTL_SECONDS = 300
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _check_release_asset_head(url: str, timeout_s: float = 4.0) -> bool:
+    """Return True iff HTTP HEAD responds with 200 or 302 (never sending users to a 404)."""
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    req = urllib.request.Request(
+        url,
+        method="HEAD",
+        headers={"User-Agent": "BeamLeap-ReleaseCheck/1.0"},
+    )
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            return getattr(resp, "status", 0) in {200, 302}
+    except urllib.error.HTTPError as exc:
+        return exc.code == 302
+    except Exception:
+        return False
 
 
 def normalize_pair_code(raw: str | None) -> str:
@@ -113,35 +138,6 @@ def http_to_ws_bridge_url(api_base_url: str) -> str:
     return f"wss://{clean}/ws/bridge"
 
 
-def build_bootstrap_commands(api_base_url: str, bootstrap_id: str) -> dict[str, str]:
-    base = api_base_url.rstrip("/")
-    ps_cmd = f"irm {base}/c/{bootstrap_id} | iex"
-    return {
-        "windows_cmd_oneline": (
-            f'powershell -NoProfile -ExecutionPolicy Bypass -Command "{ps_cmd}"'
-        ),
-        "windows_cmd_direct": (
-            'if not exist "%LOCALAPPDATA%\\VoiceOS" mkdir "%LOCALAPPDATA%\\VoiceOS" && '
-            f'curl.exe -fsSL {base}/download/bridge.zip -o "%LOCALAPPDATA%\\VoiceOS\\bridge.zip" && '
-            'tar -xf "%LOCALAPPDATA%\\VoiceOS\\bridge.zip" -C "%LOCALAPPDATA%\\VoiceOS" && '
-            'python -m pip install -q -r "%LOCALAPPDATA%\\VoiceOS\\requirements-local.txt" && '
-            f'python "%LOCALAPPDATA%\\VoiceOS\\local_bridge.py" --bootstrap {bootstrap_id} --server {base}'
-        ),
-        "windows_cmd_reconnect": 'python "%LOCALAPPDATA%\\VoiceOS\\local_bridge.py"',
-        "windows_powershell": ps_cmd,
-        "windows_powershell_reconnect": 'python "$env:LOCALAPPDATA\\VoiceOS\\local_bridge.py"',
-        "unix_oneline": f"curl -fsSL {base}/c/{bootstrap_id}.sh | sh",
-        "unix_direct": (
-            f"mkdir -p ~/.voiceos && curl -fsSL {base}/download/bridge.zip -o ~/.voiceos/bridge.zip && "
-            "unzip -oq ~/.voiceos/bridge.zip -d ~/.voiceos && "
-            "python3 -m pip install -q -r ~/.voiceos/requirements-local.txt && "
-            f"python3 ~/.voiceos/local_bridge.py --bootstrap {bootstrap_id} --server {base}"
-        ),
-        "unix_reconnect": "python3 ~/.voiceos/local_bridge.py",
-        "manual_cloned": f"python local_bridge.py --bootstrap {bootstrap_id} --server {base}",
-    }
-
-
 @dataclass
 class BootstrapSession:
     bootstrap_id: str
@@ -160,6 +156,7 @@ class BridgeSession:
     pending: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     indexed_apps: int = 0
     client_platform: str = "win32"
+    capabilities: dict[str, Any] = field(default_factory=dict)
 
 
 class RemoteBridgeHub:
@@ -546,6 +543,8 @@ class CloudToolDispatcher:
         t0 = time.perf_counter()
         gen = self.interrupt_bus.generation
         app_hint = call.app_name or str(call.args.get("app_name") or call.args.get("site") or "")
+        session = self.bridge_hub.get_session(self.pair_code) if self.pair_code else None
+        used_layer, _ = choose_execution_layer(call, session.capabilities if session else None)
 
         if emit is not None:
             await emit(
@@ -561,6 +560,7 @@ class CloudToolDispatcher:
                     args=call.args,
                     detail=call.description,
                     mode=AgentMode.EXECUTING,
+                    layer=used_layer,
                 )
             )
 
@@ -598,6 +598,8 @@ class CloudToolDispatcher:
                         step_index=step_index,
                         total_steps=total_steps,
                         workflow_id=workflow_id,
+                        layer=used_layer,
+                        verified=False,
                     )
                 elif self.pair_code and self.bridge_hub.is_connected(self.pair_code):
                     data = await self.bridge_hub.execute_remote_step(
@@ -616,6 +618,8 @@ class CloudToolDispatcher:
                         step_index=step_index,
                         total_steps=total_steps,
                         workflow_id=workflow_id,
+                        layer=used_layer,
+                        verified=True,
                     )
                 else:
                     # Zero-Install Browser Fallback (Web Mode) when no desktop agent is paired
@@ -631,6 +635,7 @@ class CloudToolDispatcher:
                                     workflow_id=workflow_id,
                                     step_index=step_index,
                                     total_steps=total_steps,
+                                    layer="Browser DOM",
                                 )
                             )
                         res = ToolResult(
@@ -643,12 +648,14 @@ class CloudToolDispatcher:
                             step_index=step_index,
                             total_steps=total_steps,
                             workflow_id=workflow_id,
+                            layer="Browser DOM",
+                            verified=True,
                         )
                     else:
                         msg_err = (
-                            f"Web Mode active: '{call.name}' requires the Desktop Agent. Click 'Connect This Laptop' above."
+                            f"Web Mode active: '{call.name}' requires the Beam Leap Desktop App. Click 'Connect This Laptop' above."
                             if not self.pair_code
-                            else f"Paired laptop '{self.pair_code}' is offline. Click 'Connect This Laptop' or launch VoiceOS-Bridge."
+                            else f"Paired laptop '{self.pair_code}' is offline. Click 'Connect This Laptop' or launch Beam Leap Desktop App."
                         )
                         raise RuntimeError(msg_err)
             except (OperationAbortedError, asyncio.CancelledError):
@@ -662,6 +669,8 @@ class CloudToolDispatcher:
                     step_index=step_index,
                     total_steps=total_steps,
                     workflow_id=workflow_id,
+                    layer=used_layer,
+                    verified=False,
                 )
             except Exception as exc:
                 res = ToolResult(
@@ -673,6 +682,8 @@ class CloudToolDispatcher:
                     step_index=step_index,
                     total_steps=total_steps,
                     workflow_id=workflow_id,
+                    layer=used_layer,
+                    verified=False,
                 )
 
         if emit is not None:
@@ -688,6 +699,8 @@ class CloudToolDispatcher:
                     result=res.model_dump(),
                     latency_ms=res.duration_ms,
                     detail=res.message,
+                    layer=res.layer or used_layer,
+                    verified=res.verified,
                 )
             )
         return res
@@ -823,69 +836,6 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             "local_bridge_connected": len(runtime.bridge_hub.bridges) > 0,
         }
 
-    @app.get("/download/local_bridge.py", response_class=PlainTextResponse)
-    async def download_local_bridge_script() -> PlainTextResponse:
-        repo_root = Path(__file__).resolve().parent.parent
-        bridge_path = repo_root / "local_bridge.py"
-        if not bridge_path.is_file():
-            return PlainTextResponse("# local_bridge.py not found", status_code=404)
-        return PlainTextResponse(
-            bridge_path.read_text(encoding="utf-8"),
-            media_type="text/x-python; charset=utf-8",
-            headers={"Content-Disposition": 'attachment; filename="local_bridge.py"'},
-        )
-
-    _zip_cache: dict[str, Any] = {"key": None, "bytes": b""}
-
-    def _build_bridge_zip_bytes() -> bytes:
-        repo_root = Path(__file__).resolve().parent.parent
-        skip_parts = {
-            "__pycache__",
-            ".pytest_cache",
-            ".venv",
-            "dist",
-            "build",
-            "node_modules",
-            ".git",
-            "client",
-            "tests",
-        }
-        skip_names = {".env", ".env.local", ".env.production", "credentials.json"}
-        skip_suffixes = {".pyc", ".pyo", ".pem", ".key", ".sqlite", ".db"}
-
-        files: list[tuple[str, Path]] = []
-        for fname in ("local_bridge.py", "requirements-local.txt"):
-            fpath = repo_root / fname
-            if fpath.is_file():
-                files.append((fname, fpath))
-
-        orch_dir = repo_root / "orchestrator"
-        if orch_dir.is_dir():
-            for item in sorted(orch_dir.rglob("*.py")):
-                if not item.is_file():
-                    continue
-                if any(p in skip_parts or p.endswith(".egg-info") or p.startswith(".env") for p in item.parts):
-                    continue
-                if item.name in skip_names or item.suffix in skip_suffixes:
-                    continue
-                rel = str(item.relative_to(repo_root)).replace("\\", "/")
-                files.append((rel, item))
-
-        cache_key = tuple(
-            (rel, path.stat().st_mtime_ns, path.stat().st_size) for rel, path in files
-        )
-        if _zip_cache["key"] == cache_key and _zip_cache["bytes"]:
-            return _zip_cache["bytes"]
-
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for rel, path in files:
-                zf.write(path, arcname=rel)
-        raw = buf.getvalue()
-        _zip_cache["key"] = cache_key
-        _zip_cache["bytes"] = raw
-        return raw
-
     @app.post("/api/bootstrap-session")
     async def create_bootstrap_session(request: Request) -> JSONResponse:
         entry = runtime.bridge_hub.create_bootstrap_session()
@@ -896,7 +846,6 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                 "pair_code": entry.pair_code,
                 "expires_in_seconds": BOOTSTRAP_TTL_SECONDS,
                 "api_base_url": api_base_url,
-                "commands": build_bootstrap_commands(api_base_url, entry.bootstrap_id),
             }
         )
 
@@ -921,130 +870,41 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             }
         )
 
-    @app.get("/download/bridge.zip")
-    async def download_bridge_bundle() -> StreamingResponse:
-        payload = _build_bridge_zip_bytes()
-        return StreamingResponse(
-            io.BytesIO(payload),
-            media_type="application/zip",
-            headers={"Content-Disposition": 'attachment; filename="voiceos-bridge.zip"'},
+    _release_cache: dict[str, Any] = {"base": "", "checked_at": 0.0, "payload": None}
+
+    @app.get("/api/release-status")
+    async def release_status() -> JSONResponse:
+        release_base = (
+            os.environ.get("RELEASE_BASE_URL", "").strip() or DEFAULT_RELEASE_BASE_URL
+        ).rstrip("/")
+        now = time.time()
+        cached = _release_cache.get("payload")
+        if (
+            cached is not None
+            and _release_cache.get("base") == release_base
+            and (now - float(_release_cache.get("checked_at") or 0.0)) < RELEASE_STATUS_CACHE_TTL_SECONDS
+        ):
+            return JSONResponse(cached)
+
+        windows_url = f"{release_base}/BeamLeap-Setup-Windows.exe"
+        macos_url = f"{release_base}/BeamLeap-macOS-arm64.dmg"
+        linux_url = f"{release_base}/BeamLeap-Linux-x86_64.AppImage"
+
+        win_ok, mac_ok, lin_ok = await asyncio.gather(
+            asyncio.to_thread(_check_release_asset_head, windows_url),
+            asyncio.to_thread(_check_release_asset_head, macos_url),
+            asyncio.to_thread(_check_release_asset_head, linux_url),
         )
-
-    @app.get("/c/{bootstrap_id}.sh", response_class=PlainTextResponse)
-    async def bootstrap_shell_script(bootstrap_id: str, request: Request) -> PlainTextResponse:
-        entry, status = runtime.bridge_hub.get_valid_bootstrap(bootstrap_id)
-        if entry is None:
-            raise HTTPException(
-                status_code=status,
-                detail="Invalid, expired, or already claimed bootstrap session",
-            )
-        api_base_url = resolve_api_base_url(request)
-        sh_script = f"""#!/usr/bin/env sh
-set -eu
-
-if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1; then
-  echo "Error: Python 3.10+ is required. Install Python 3.10 or newer and re-run." >&2
-  exit 1
-fi
-
-DIR="$HOME/.voiceos"
-mkdir -p "$DIR"
-echo "Downloading VoiceOS local bridge..."
-curl -fsSL "{api_base_url}/download/bridge.zip" -o "$DIR/bridge.zip"
-unzip -oq "$DIR/bridge.zip" -d "$DIR"
-python3 -m pip install -q -r "$DIR/requirements-local.txt"
-echo "Connecting to Voice Command Center..."
-exec python3 "$DIR/local_bridge.py" --bootstrap "{entry.bootstrap_id}" --server "{api_base_url}"
-"""
-        return PlainTextResponse(sh_script, media_type="text/plain; charset=utf-8")
-
-    @app.get("/c/{bootstrap_id}", response_class=PlainTextResponse)
-    async def bootstrap_powershell_script(bootstrap_id: str, request: Request) -> PlainTextResponse:
-        entry, status = runtime.bridge_hub.get_valid_bootstrap(bootstrap_id)
-        if entry is None:
-            raise HTTPException(
-                status_code=status,
-                detail="Invalid, expired, or already claimed bootstrap session",
-            )
-        api_base_url = resolve_api_base_url(request)
-        ps_script = f"""$ErrorActionPreference = "Stop"
-
-$PyExe = $null
-$PyPrefix = @()
-if (Get-Command python -ErrorAction SilentlyContinue) {{
-    & python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
-    if ($LASTEXITCODE -eq 0) {{ $PyExe = "python" }}
-}}
-if (-not $PyExe -and (Get-Command py -ErrorAction SilentlyContinue)) {{
-    & py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
-    if ($LASTEXITCODE -eq 0) {{
-        $PyExe = "py"
-        $PyPrefix = @("-3")
-    }}
-}}
-if (-not $PyExe) {{
-    Write-Host "Python 3.10+ is required. Install it from https://www.python.org/downloads/ (check 'Add python.exe to PATH') and re-run." -ForegroundColor Red
-    exit 1
-}}
-
-$InstallDir = Join-Path $env:LOCALAPPDATA "VoiceOS"
-$ZipPath = Join-Path $InstallDir "bridge.zip"
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-
-Write-Host "Downloading VoiceOS local bridge from {api_base_url}..." -ForegroundColor Cyan
-Invoke-WebRequest -Uri "{api_base_url}/download/bridge.zip" -OutFile $ZipPath -UseBasicParsing
-Expand-Archive -Path $ZipPath -DestinationPath $InstallDir -Force
-
-Write-Host "Installing dependencies..." -ForegroundColor Cyan
-& $PyExe @PyPrefix -m pip install -q -r (Join-Path $InstallDir "requirements-local.txt")
-
-Write-Host "Connecting your laptop (pair code: {entry.pair_code})..." -ForegroundColor Green
-& $PyExe @PyPrefix (Join-Path $InstallDir "local_bridge.py") --bootstrap "{entry.bootstrap_id}" --server "{api_base_url}"
-"""
-        return PlainTextResponse(ps_script, media_type="text/plain; charset=utf-8")
-
-    @app.get("/install.ps1", response_class=PlainTextResponse)
-    async def install_powershell(request: Request, session: str = "") -> PlainTextResponse:
-        base_http = resolve_api_base_url(request)
-        cloud_ws = http_to_ws_bridge_url(base_http)
-        clean_session = normalize_pair_code(session)
-        session_arg = f' --session "{clean_session}"' if clean_session else ""
-
-        ps_script = f"""$ErrorActionPreference = "Stop"
-$InstallDir = Join-Path $env:LOCALAPPDATA "VoiceOS-Bridge"
-$ZipPath = Join-Path $env:TEMP "voiceos-bridge.zip"
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-
-Write-Host "[1/4] Downloading VoiceOS Desktop Agent from {base_http}..." -ForegroundColor Cyan
-Invoke-WebRequest -Uri "{base_http}/download/bridge.zip" -OutFile $ZipPath -UseBasicParsing
-Expand-Archive -Path $ZipPath -DestinationPath $InstallDir -Force
-Remove-Item $ZipPath -Force -ErrorAction SilentlyContinue
-
-Write-Host "[2/4] Setting up Python environment & local automation packages..." -ForegroundColor Cyan
-$VenvDir = Join-Path $InstallDir ".venv"
-$VenvPython = Join-Path $VenvDir "Scripts\\python.exe"
-if (-not (Test-Path $VenvPython)) {{
-    python -m venv $VenvDir
-}}
-& $VenvPython -m pip install --upgrade pip --quiet
-& $VenvPython -m pip install -r (Join-Path $InstallDir "requirements-local.txt") --quiet
-
-Write-Host "[3/4] Registering voiceos:// URL protocol handler..." -ForegroundColor Cyan
-$RegBase = "HKCU:\\Software\\Classes\\voiceos"
-New-Item -Path $RegBase -Force | Out-Null
-Set-ItemProperty -Path $RegBase -Name "(Default)" -Value "URL:VoiceOS Bridge Protocol"
-Set-ItemProperty -Path $RegBase -Name "URL Protocol" -Value ""
-$CmdKey = "$RegBase\\shell\\open\\command"
-New-Item -Path $CmdKey -Force | Out-Null
-$BridgeScript = Join-Path $InstallDir "local_bridge.py"
-Set-ItemProperty -Path $CmdKey -Name "(Default)" -Value "`"$VenvPython`" `"$BridgeScript`" --uri `"%1`""
-
-Write-Host "[4/4] Starting VoiceOS Desktop Agent in background..." -ForegroundColor Green
-$Args = "`"$BridgeScript`" --server `"{cloud_ws}`"{session_arg}"
-Start-Process -FilePath $VenvPython -ArgumentList $Args -WorkingDirectory $InstallDir -WindowStyle Hidden
-Write-Host "VoiceOS Desktop Agent is running and paired!" -ForegroundColor Green
-"""
-        return PlainTextResponse(ps_script, media_type="text/plain; charset=utf-8")
+        payload = {
+            "available": bool(win_ok or mac_ok or lin_ok),
+            "windows": {"url": windows_url, "available": bool(win_ok)},
+            "macos": {"url": macos_url, "available": bool(mac_ok)},
+            "linux": {"url": linux_url, "available": bool(lin_ok)},
+        }
+        _release_cache["base"] = release_base
+        _release_cache["checked_at"] = now
+        _release_cache["payload"] = payload
+        return JSONResponse(payload)
 
     @app.websocket("/ws/bridge")
     async def bridge_websocket(websocket: WebSocket) -> None:
@@ -1072,6 +932,9 @@ Write-Host "VoiceOS Desktop Agent is running and paired!" -ForegroundColor Green
                     session = await runtime.bridge_hub.attach(pair_code, websocket)
                     session.indexed_apps = int(data.get("indexed_apps") or 0)
                     session.client_platform = str(data.get("platform") or "win32")
+                    caps = data.get("capabilities")
+                    if isinstance(caps, dict):
+                        session.capabilities = caps
                     await runtime.bridge_hub._notify_status(pair_code)
                     logger.info("Bridge attached for pair_code=%s (%d apps)", pair_code, session.indexed_apps)
                 elif not authenticated:
@@ -1117,7 +980,7 @@ Write-Host "VoiceOS Desktop Agent is running and paired!" -ForegroundColor Green
                 await emit(
                     OutboundMessage(
                         type=ServerMessageType.TELEMETRY.value,
-                        telemetry={"os_bridge": "unpaired", "indexed_apps": 0, "pair_code": ""},
+                        telemetry={"os_bridge": "unpaired", "indexed_apps": 0, "pair_code": "", "capabilities": None},
                     )
                 )
                 return
@@ -1130,6 +993,7 @@ Write-Host "VoiceOS Desktop Agent is running and paired!" -ForegroundColor Green
                         "os_bridge": "connected" if online else "offline",
                         "indexed_apps": sess.indexed_apps if sess else 0,
                         "pair_code": active_code,
+                        "capabilities": sess.capabilities if sess else None,
                     },
                 )
             )

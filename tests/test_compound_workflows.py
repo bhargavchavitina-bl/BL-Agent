@@ -497,43 +497,28 @@ def test_multi_user_paired_bridge_routing_and_isolation(
                     bridge_b.send_json({"type": "BRIDGE_HELLO", "pair_code": "BBB-222", "indexed_apps": 85})
 
 
-def test_install_ps1_bridge_zip_and_voiceos_uri() -> None:
-    """Verify /install.ps1, /download/bridge.zip, and voiceos:// URI parsing."""
-    import io
-    import zipfile
+def test_zero_clickfix_endpoints_removed_and_health() -> None:
+    """Verify public ClickFix/script endpoints return 404 and /health succeeds."""
     from local_bridge import parse_voiceos_uri
     from orchestrator.cloud_server import create_cloud_app
 
     sess, cloud = parse_voiceos_uri(
-        "voiceos://pair?session=a7x92k&cloud=wss%3A%2F%2Fbl-agent.onrender.com%2Fws%2Fbridge"
+        "beamleap://pair?session=a7x92k&cloud=wss%3A%2F%2Fbl-agent.onrender.com%2Fws%2Fbridge"
     )
     assert sess == "A7X-92K"
     assert cloud == "wss://bl-agent.onrender.com/ws/bridge"
 
     cloud_app = create_cloud_app()
     with TestClient(cloud_app) as client:
-        ps_resp = client.get("/install.ps1?session=A7X-92K")
-        assert ps_resp.status_code == 200
-        assert r"HKCU:\Software\Classes\voiceos" in ps_resp.text
-        assert "local_bridge.py" in ps_resp.text
-        assert '--session "A7X-92K"' in ps_resp.text
-        assert "dev-local-bridge-token" not in ps_resp.text
+        for removed in (
+            "/install.ps1?session=A7X-92K",
+            "/download/local_bridge.py",
+            "/download/bridge.zip",
+            "/c/testBoot123",
+            "/c/testBoot123.sh",
+        ):
+            assert client.get(removed).status_code == 404
 
-        py_resp = client.get("/download/local_bridge.py")
-        assert py_resp.status_code == 200
-        assert "run_bridge" in py_resp.text
-
-        zip_resp = client.get("/download/bridge.zip")
-        assert zip_resp.status_code == 200
-        with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
-            names = set(zf.namelist())
-            assert "local_bridge.py" in names
-            assert "requirements-local.txt" in names
-            assert "orchestrator/executors/universal_executor.py" in names
-
-
-
-    with TestClient(cloud_app) as client:
         resp = client.get("/health")
         assert resp.status_code == 200
         body = resp.json()
@@ -542,7 +527,7 @@ def test_install_ps1_bridge_zip_and_voiceos_uri() -> None:
 
 
 def test_per_visitor_bootstrap_lifecycle_and_ws_auth(monkeypatch: Any) -> None:
-    """Verify bootstrap creation, single-use claim, dynamic scripts, and /ws/bridge per-code token enforcement."""
+    """Verify bootstrap creation, single-use claim, and /ws/bridge per-code token enforcement."""
     from starlette.websockets import WebSocketDisconnect as StarletteWsDisconnect
     from orchestrator.cloud_server import create_cloud_app
 
@@ -551,7 +536,7 @@ def test_per_visitor_bootstrap_lifecycle_and_ws_auth(monkeypatch: Any) -> None:
     cloud_app = create_cloud_app()
 
     with TestClient(cloud_app) as client:
-        # 1. Two calls return distinct bootstrap_id + pair_code and never expose master secret
+        # 1. Two calls return distinct bootstrap_id + pair_code and never expose master secret or shell commands
         r1 = client.post("/api/bootstrap-session")
         r2 = client.post("/api/bootstrap-session")
         assert r1.status_code == 200 and r2.status_code == 200
@@ -562,25 +547,13 @@ def test_per_visitor_bootstrap_lifecycle_and_ws_auth(monkeypatch: Any) -> None:
         assert b1["expires_in_seconds"] == 600
         assert b1["api_base_url"] == "https://bl-agent.onrender.com"
         assert "bridge_token" not in b1
+        assert "commands" not in b1
         assert "master-admin-secret-999" not in r1.text
 
-        # 2. Dynamic /c/{id} and /c/{id}.sh return scripts without raw secrets and validate IDs
-        ps1 = client.get(f"/c/{b1['bootstrap_id']}")
-        sh1 = client.get(f"/c/{b1['bootstrap_id']}.sh")
-        assert ps1.status_code == 200
-        assert sh1.status_code == 200
-        assert f"--bootstrap \"{b1['bootstrap_id']}\"" in ps1.text
-        assert f"--bootstrap \"{b1['bootstrap_id']}\"" in sh1.text
-        assert "master-admin-secret-999" not in ps1.text
-        assert "master-admin-secret-999" not in sh1.text
-
-        assert client.get("/c/bad!id").status_code == 400
-        assert client.get("/c/bad!id.sh").status_code == 400
-        assert client.get("/c/unknownBootstrap99").status_code == 404
         assert client.post("/api/bootstrap-claim/bad!id").status_code == 400
         assert client.post("/api/bootstrap-claim/unknownBootstrap99").status_code == 404
 
-        # 3. First claim succeeds (200) and mints per-bridge token; second claim & scripts return 410
+        # 2. First claim succeeds (200) and mints per-bridge token; second claim returns 410
         claim1 = client.post(f"/api/bootstrap-claim/{b1['bootstrap_id']}")
         assert claim1.status_code == 200
         c1 = claim1.json()
@@ -588,20 +561,15 @@ def test_per_visitor_bootstrap_lifecycle_and_ws_auth(monkeypatch: Any) -> None:
         assert c1["cloud_ws_url"] == "wss://bl-agent.onrender.com/ws/bridge"
         assert c1["bridge_token"]
         assert c1["bridge_token"] != "master-admin-secret-999"
-        assert c1["bridge_token"] not in ps1.text
-        assert c1["bridge_token"] not in sh1.text
 
         assert client.post(f"/api/bootstrap-claim/{b1['bootstrap_id']}").status_code == 410
-        assert client.get(f"/c/{b1['bootstrap_id']}").status_code == 410
-        assert client.get(f"/c/{b1['bootstrap_id']}.sh").status_code == 410
 
-        # Expired entry also yields 410 on claim & script
+        # Expired entry also yields 410 on claim
         entry2 = cloud_app.state.runtime.bridge_hub.pending_bootstraps[b2["bootstrap_id"]]
         entry2.expires_at = entry2.created_at - 5
-        assert client.get(f"/c/{b2['bootstrap_id']}").status_code == 410
         assert client.post(f"/api/bootstrap-claim/{b2['bootstrap_id']}").status_code == 410
 
-        # 4. /ws/bridge accepts claimed token ONLY for matching pair_code; rejects cross-code reuse
+        # 3. /ws/bridge accepts claimed token ONLY for matching pair_code; rejects cross-code reuse
         with pytest.raises(StarletteWsDisconnect):
             with client.websocket_connect("/ws/bridge") as bad_ws:
                 bad_ws.send_json(
@@ -613,7 +581,7 @@ def test_per_visitor_bootstrap_lifecycle_and_ws_auth(monkeypatch: Any) -> None:
                 )
                 bad_ws.receive_text()
 
-        # Matching pair_code with claimed token connects cleanly
+        # Matching pair_code with claimed token connects cleanly and stores capabilities
         with client.websocket_connect("/ws/bridge") as ok_ws:
             ok_ws.send_json(
                 {
@@ -621,6 +589,7 @@ def test_per_visitor_bootstrap_lifecycle_and_ws_auth(monkeypatch: Any) -> None:
                     "pair_code": c1["pair_code"],
                     "token": c1["bridge_token"],
                     "indexed_apps": 42,
+                    "capabilities": {"os": "Windows", "available_layers": ["api", "ui_tree", "vision_gui", "script_runner"]},
                 }
             )
             assert client.get("/health").json()["active_bridges"] == 1
@@ -637,44 +606,9 @@ def test_per_visitor_bootstrap_lifecycle_and_ws_auth(monkeypatch: Any) -> None:
             assert client.get("/health").json()["active_bridges"] == 1
 
 
-def test_bridge_zip_isolated_import_and_exclusions(tmp_path: Path) -> None:
-    """Verify /download/bridge.zip excludes secrets/frontend and imports cleanly in isolation."""
-    import io
-    import subprocess
-    import sys
-    import zipfile
-    from orchestrator.cloud_server import create_cloud_app
-
-    cloud_app = create_cloud_app()
-    with TestClient(cloud_app) as client:
-        zip_resp = client.get("/download/bridge.zip")
-        assert zip_resp.status_code == 200
-        extract_dir = tmp_path / "extracted"
-        extract_dir.mkdir()
-        with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
-            names = set(zf.namelist())
-            assert "local_bridge.py" in names
-            assert "requirements-local.txt" in names
-            assert not any(
-                n.startswith(("client/", "tests/", ".git/")) or ".env" in n
-                for n in names
-            )
-            zf.extractall(extract_dir)
-
-    proc = subprocess.run(
-        [sys.executable, "-c", "import local_bridge; assert hasattr(local_bridge, 'claim_bootstrap_session')"],
-        cwd=str(extract_dir),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-
-
 def test_local_bridge_bootstrap_claim_and_config_precedence(monkeypatch: Any, tmp_path: Path) -> None:
     """Verify local_bridge URI parsing, env vs saved config precedence, and 410 claim error."""
     import io
-    import json
     import urllib.error
     from local_bridge import (
         claim_bootstrap_session,
@@ -704,7 +638,7 @@ def test_local_bridge_bootstrap_claim_and_config_precedence(monkeypatch: Any, tm
     assert tok == "saved-tok-123"
     assert code == "SAV-123"
 
-    # Explicit env vars take precedence over ~/.voiceos_bridge.json
+    # Explicit env vars take precedence over saved config
     monkeypatch.setenv("CLOUD_WS_URL", "wss://env.example/ws/bridge")
     monkeypatch.setenv("BRIDGE_TOKEN", "env-tok-999")
     monkeypatch.setenv("PAIR_CODE", "ENV-777")
@@ -732,6 +666,7 @@ def test_local_bridge_bootstrap_claim_and_config_precedence(monkeypatch: Any, tm
 async def test_beamleap_desktop_packaging_consent_ipc_and_capabilities(tmp_path: Path) -> None:
     """Verify beamleap:// URI, consent persistence, single-instance IPC, icons, and OS capabilities."""
     import yaml
+    from adapters import create_os_adapter
     from local_bridge import (
         BridgeRuntimeController,
         _start_single_instance_ipc,
@@ -742,7 +677,6 @@ async def test_beamleap_desktop_packaging_consent_ipc_and_capabilities(tmp_path:
         reset_desktop_consent,
         try_forward_to_running_instance,
     )
-    from orchestrator.executors.platform_adapters import detect_platform_capabilities
 
     bid, srv, sess, cloud = parse_voiceos_bootstrap_uri(
         "beamleap://pair?bootstrap=bootXYZ987654&server=https%3A%2F%2Fbl-agent.onrender.com"
@@ -786,8 +720,8 @@ async def test_beamleap_desktop_packaging_consent_ipc_and_capabilities(tmp_path:
     # Tray icon generation and cross-platform capabilities report
     tray_img = create_tray_icon_image(connected=True)
     assert tray_img.size == (64, 64)
-    caps = detect_platform_capabilities()
-    assert {"os", "display_server", "app_launch", "url_open", "volume_control", "input_automation", "guidance"} <= set(caps.keys())
+    caps = create_os_adapter().discover_environment(indexed_apps=5).to_dict()
+    assert {"os", "arch", "display_server", "monitors", "available_layers", "missing_permissions"} <= set(caps.keys())
 
     # Validate PyInstaller spec syntax & GitHub Actions workflow YAML without embedded secrets
     repo_root = Path(__file__).resolve().parent.parent
@@ -797,6 +731,220 @@ async def test_beamleap_desktop_packaging_consent_ipc_and_capabilities(tmp_path:
     wf_data = yaml.safe_load(wf_text)
     assert "jobs" in wf_data and {"build-windows", "build-macos", "build-linux", "release"} <= set(wf_data["jobs"].keys())
     assert "BRIDGE_TOKEN" not in spec_text and "BRIDGE_TOKEN" not in wf_text
+
+
+def test_release_status_head_check_and_5min_cache(monkeypatch: Any) -> None:
+    """Verify /api/release-status per-OS availability and 5-minute cache."""
+    from orchestrator import cloud_server as cs
+
+    head_calls: list[str] = []
+    fake_now = {"t": 1000.0}
+    mode = {"state": "none"}
+
+    def fake_head(url: str, timeout_s: float = 4.0) -> bool:
+        head_calls.append(url)
+        if mode["state"] == "none":
+            return False
+        if mode["state"] == "partial":
+            return url.endswith(".exe") or url.endswith(".AppImage")
+        return True
+
+    monkeypatch.setattr(cs, "_check_release_asset_head", fake_head)
+    monkeypatch.setattr(cs.time, "time", lambda: fake_now["t"])
+    monkeypatch.setenv("RELEASE_BASE_URL", "https://example.com/releases/latest/download")
+
+    app = cs.create_cloud_app()
+    with TestClient(app) as client:
+        r1 = client.get("/api/release-status")
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["available"] is False
+        assert d1["windows"] == {"url": "https://example.com/releases/latest/download/BeamLeap-Setup-Windows.exe", "available": False}
+        assert d1["macos"] == {"url": "https://example.com/releases/latest/download/BeamLeap-macOS-arm64.dmg", "available": False}
+        assert d1["linux"] == {"url": "https://example.com/releases/latest/download/BeamLeap-Linux-x86_64.AppImage", "available": False}
+        assert len(head_calls) == 3
+
+        # Cached within 5 minutes even if upstream state changes
+        mode["state"] = "partial"
+        fake_now["t"] = 1200.0
+        r2 = client.get("/api/release-status")
+        assert r2.status_code == 200
+        assert r2.json()["available"] is False
+        assert len(head_calls) == 3
+
+        # Re-checks once 5-minute TTL (300s) expires
+        fake_now["t"] = 1301.0
+        r3 = client.get("/api/release-status")
+        assert r3.status_code == 200
+        d3 = r3.json()
+        assert d3["available"] is True
+        assert d3["windows"]["available"] is True
+        assert d3["macos"]["available"] is False
+        assert d3["linux"]["available"] is True
+        assert len(head_calls) == 6
+
+
+@pytest.mark.asyncio
+async def test_four_layer_engine_routing_vision_loop_and_guardrails(tmp_path: Path) -> None:
+    """Verify Layer routing/fallback, Vision loop (done/budget/abort), Layer 4 approval, and Tier 1 screen protection."""
+    from adapters import create_os_adapter, get_beamleap_paths
+    from orchestrator.core.event_types import ServerMessageType, ToolResult
+    from orchestrator.core.workflow_memory import WorkflowMemory
+    from orchestrator.engine import FourLayerExecutionEngine, VisionAction, VisionObservation, choose_execution_layer
+
+    # 1. Layer routing order (API -> UI Tree / Browser DOM -> Vision -> Script)
+    assert choose_execution_layer(ToolCallRequest(name="system_control", args={"action": "mute"}))[0] == "API"
+    layer2, fb2 = choose_execution_layer(
+        ToolCallRequest(name="app_ui_action", args={"action": "click", "target_description": "Save"}),
+        capabilities={"available_layers": ["api", "ui_tree", "vision_gui"]},
+    )
+    assert layer2 == "UI Tree" and fb2 == ["Vision"]
+    assert choose_execution_layer(ToolCallRequest(name="browser_task", args={"action": "click"}), capabilities={"available_layers": ["browser_dom"]})[0] == "Browser DOM"
+    assert choose_execution_layer(ToolCallRequest(name="run_vision_task", args={"goal": "open settings"}))[0] == "Vision"
+    assert choose_execution_layer(ToolCallRequest(name="run_approved_script", args={"goal": "rename"}))[0] == "Script"
+
+    # 2. Cross-platform adapters import & instantiate cleanly on any OS
+    for os_name in ("Windows", "Darwin", "Linux"):
+        adapter = create_os_adapter(os_name)
+        assert adapter.os_name == os_name
+        paths = get_beamleap_paths(os_name)
+        assert "BeamLeap" in str(paths.data_dir)
+    assert callable(create_os_adapter("Linux").discover_environment)
+
+    # 3. Observe -> Plan -> Act -> Verify loop (done + coordinate scaling + WorkflowMemory)
+    bus = InterruptBus()
+    sm = AgentStateMachine(AgentMode.LISTENING)
+    gate = PermissionGate(bus, sm)
+    wf_mem = WorkflowMemory(tmp_path / "workflows.json")
+    engine = FourLayerExecutionEngine(bus, sm, gate, workflow_memory=wf_mem, max_steps=5)
+    mapped_coords: list[tuple[int, int]] = []
+    step_calls = {"n": 0}
+
+    async def observe_ok(idx: int) -> VisionObservation:
+        return VisionObservation(
+            window_title="Notepad",
+            width=1000,
+            height=500,
+            logical_width=2000,
+            logical_height=1000,
+            scale_x=2.0,
+            scale_y=2.0,
+            screen_digest=f"frame-{step_calls['n']}",
+        )
+
+    async def plan_ok(_goal: str, idx: int, _obs: VisionObservation, _hist: list[dict[str, Any]]) -> VisionAction:
+        if idx == 1:
+            return VisionAction(action="click", x=250, y=100, reason="Click File menu")
+        return VisionAction(action="done", reason="Completed cleanly")
+
+    async def act_ok(act: VisionAction, obs: VisionObservation) -> dict[str, Any]:
+        step_calls["n"] += 1
+        mapped_coords.append(obs.map_point(act.x or 0, act.y or 0))
+        return {"clicked": True}
+
+    vis_res = await engine.execute_vision_loop(
+        "Click File menu in Notepad",
+        observe_fn=observe_ok,
+        plan_fn=plan_ok,
+        act_fn=act_ok,
+    )
+    assert vis_res.success is True
+    assert vis_res.layer == "Vision"
+    assert mapped_coords == [(500, 200)]
+    assert wf_mem.find_matching("Click File menu in Notepad") is not None
+    wf_mem.clear_workflows()
+    assert wf_mem.list_workflows() == []
+
+    # 4. Sensitive Screen Protection blocks unapproved Tier 1 vision screenshot
+    async def observe_tier1(_idx: int) -> VisionObservation:
+        return VisionObservation(window_title="Google Pay — Checkout", screen_digest="secret")
+
+    blocked_vis = await engine.execute_vision_loop(
+        "Inspect payment screen",
+        observe_fn=observe_tier1,
+        plan_fn=plan_ok,
+        act_fn=act_ok,
+        emit=None,
+    )
+    assert blocked_vis.success is False and blocked_vis.denied is True
+    assert "Sensitive Screen Protection" in blocked_vis.message or "Tier 1" in blocked_vis.message
+
+    # 5. Vision loop stops cleanly at step budget & aborts immediately on STOP
+    async def plan_forever(_goal: str, _idx: int, _obs: VisionObservation, _hist: list[dict[str, Any]]) -> VisionAction:
+        return VisionAction(action="wait", reason="Still waiting")
+
+    budget_res = await engine.execute_vision_loop(
+        "Wait forever",
+        observe_fn=observe_ok,
+        plan_fn=plan_forever,
+        act_fn=act_ok,
+        max_steps=3,
+    )
+    assert budget_res.success is False
+    assert budget_res.data["steps_executed"] == 3
+
+    await bus.abort("user_stop")
+    abort_res = await engine.execute_vision_loop(
+        "Should abort immediately",
+        observe_fn=observe_ok,
+        plan_fn=plan_ok,
+        act_fn=act_ok,
+    )
+    assert abort_res.aborted is True
+    bus.reset()
+
+    # 6. Layer 4 Approval-Gated Script Runner + UI Tree -> Vision fallback
+    emitted: list[OutboundMessage] = []
+
+    async def emit_collect(msg: OutboundMessage) -> None:
+        emitted.append(msg)
+
+    indexer = AppIndexer(include_builtins=True)
+    indexer.build_index_sync(include_system_scan=False)
+    executor = UniversalExecutor(bus, sm, indexer, permission_gate=gate, platform=FakeOSPlatform())
+    dispatcher = ToolDispatcher(bus, sm, executor, workflow_memory=wf_mem)
+
+    script_call = ToolCallRequest(
+        id="scr-1",
+        name="run_approved_script",
+        args={
+            "goal": "Write sample CSV report",
+            "language": "python",
+            "code": "from pathlib import Path\nPath('report.csv').write_text('a,b\\n1,2\\n')\nprint('ok_csv')",
+            "risk_summary": "Creates report.csv inside temp dir",
+        },
+    )
+    script_task = asyncio.create_task(dispatcher.execute_tool(script_call, emit=emit_collect))
+    await asyncio.sleep(0.02)
+    req_ev = [m for m in emitted if m.type == ServerMessageType.PERMISSION_REQUIRED.value]
+    assert len(req_ev) == 1
+    assert req_ev[0].script_preview and "report.csv" in req_ev[0].script_preview
+    gate.resolve(req_ev[0].request_id, True, source="ui")
+    script_res = await script_task
+    assert script_res.success is True
+    assert script_res.layer == "Script"
+    assert "ok_csv" in script_res.data["stdout"]
+    assert "report.csv" in script_res.data["created_files"]
+
+    # UI Tree failure automatically falls back to Vision runner
+    async def fallback_vision_runner(goal: str, **_kwargs: Any) -> ToolResult:
+        return ToolResult(name="run_vision_task", success=True, message=f"Vision recovered: {goal}", data={"vision_fallback": True}, layer="Vision")
+
+    dispatcher.vision_runner = fallback_vision_runner
+    fb_res = await dispatcher.execute_tool(
+        ToolCallRequest(
+            id="ui-fb-1",
+            name="app_ui_action",
+            args={"action": "click", "target_description": "NonExistentButton"},
+            description="Click missing control",
+        ),
+        emit=emit_collect,
+    )
+    assert fb_res.success is True
+    assert fb_res.layer == "Vision"
+    assert fb_res.data.get("vision_fallback") is True
+
+
 
 
 

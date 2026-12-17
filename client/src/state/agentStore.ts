@@ -85,6 +85,7 @@ const initialState: AgentStoreState = {
     geminiLive: "standby",
     indexedApps: 0,
     osBridge: "unpaired",
+    capabilities: null,
   },
   transcripts: [],
   workflows: [],

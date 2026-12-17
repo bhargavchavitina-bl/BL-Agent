@@ -8,6 +8,18 @@ export interface BootstrapSessionData {
   expiresAtMs: number;
 }
 
+export interface PlatformReleaseStatus {
+  url: string;
+  available: boolean;
+}
+
+export interface ReleaseStatusData {
+  available: boolean;
+  windows: PlatformReleaseStatus;
+  macos: PlatformReleaseStatus;
+  linux: PlatformReleaseStatus;
+}
+
 const DEFAULT_RELEASE_BASE_URL =
   "https://github.com/bhargavchavitina-bl/BL-Agent/releases/latest/download";
 

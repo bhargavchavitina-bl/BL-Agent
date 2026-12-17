@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
+from adapters.base import OSAdapter, execute_script_isolated
+from adapters.factory import create_os_adapter
 from orchestrator.core.event_types import (
     AgentMode,
     OutboundMessage,
@@ -20,6 +22,8 @@ from orchestrator.core.event_types import (
 )
 from orchestrator.core.interrupt_bus import InterruptBus, OperationAbortedError
 from orchestrator.core.state_machine import AgentStateMachine
+from orchestrator.core.workflow_memory import WorkflowMemory
+from orchestrator.engine.four_layer_engine import choose_execution_layer
 from orchestrator.executors.base_executor import PermissionDeniedError
 from orchestrator.security.permission_gate import EmitCallback
 
@@ -43,11 +47,18 @@ class ToolDispatcher:
         state_machine: AgentStateMachine,
         executor: UniversalExecutor,
         step_settle_s: float = 0.04,
+        *,
+        os_adapter: OSAdapter | None = None,
+        workflow_memory: WorkflowMemory | None = None,
     ) -> None:
         self.interrupt_bus = interrupt_bus
         self.state_machine = state_machine
         self.executor = executor
         self.step_settle_s = step_settle_s
+        self.os_adapter = os_adapter or create_os_adapter()
+        self.workflow_memory = workflow_memory or WorkflowMemory()
+        self.execution_log: list[dict[str, Any]] = []
+        self.vision_runner: Any = None
 
     async def execute_sequence(
         self,
@@ -152,6 +163,12 @@ class ToolDispatcher:
 
         if emit is not None:
             all_ok = len(results) == total and all(r.success for r in results)
+            if all_ok and self.workflow_memory is not None and len(steps) >= 2:
+                self.workflow_memory.save_workflow(
+                    goal,
+                    [s.model_dump() for s in steps],
+                    layers_used=[r.layer or "API" for r in results],
+                )
             await emit(
                 OutboundMessage(
                     type=ServerMessageType.WORKFLOW_COMPLETE.value,
@@ -183,6 +200,7 @@ class ToolDispatcher:
         t0 = time.perf_counter()
         gen = self.interrupt_bus.generation
         app_hint = call.app_name or str(call.args.get("app_name") or call.args.get("site") or "")
+        used_layer, fallbacks = choose_execution_layer(call)
 
         if emit is not None:
             await emit(
@@ -198,6 +216,7 @@ class ToolDispatcher:
                     args=call.args,
                     detail=call.description,
                     mode=AgentMode.EXECUTING,
+                    layer=used_layer,
                 )
             )
 
@@ -231,7 +250,22 @@ class ToolDispatcher:
                             assessment.reason or f"Step {step_index} ({call.name}) denied by user."
                         )
 
-                data = await self._dispatch_atomic(call, emit=emit)
+                try:
+                    data = await self._dispatch_atomic(call, emit=emit)
+                except Exception as primary_exc:
+                    if "Vision" in fallbacks and self.vision_runner is not None:
+                        used_layer = "Vision"
+                        vis_res = await self.vision_runner(
+                            call.description or f"{call.name}: {call.args}",
+                            emit=emit,
+                            workflow_id=workflow_id,
+                        )
+                        if not vis_res.success:
+                            raise RuntimeError(vis_res.message) from primary_exc
+                        data = vis_res.data
+                    else:
+                        raise
+
                 res = ToolResult(
                     id=call.id,
                     name=call.name,
@@ -242,6 +276,8 @@ class ToolDispatcher:
                     step_index=step_index,
                     total_steps=total_steps,
                     workflow_id=workflow_id,
+                    layer=used_layer,
+                    verified=True,
                 )
             except PermissionDeniedError as exc:
                 res = ToolResult(
@@ -254,6 +290,8 @@ class ToolDispatcher:
                     step_index=step_index,
                     total_steps=total_steps,
                     workflow_id=workflow_id,
+                    layer=used_layer,
+                    verified=False,
                 )
             except (OperationAbortedError, asyncio.CancelledError):
                 res = ToolResult(
@@ -266,6 +304,8 @@ class ToolDispatcher:
                     step_index=step_index,
                     total_steps=total_steps,
                     workflow_id=workflow_id,
+                    layer=used_layer,
+                    verified=False,
                 )
             except Exception as exc:
                 logger.warning("Step %d (%s) failed: %s", step_index, call.name, exc)
@@ -278,7 +318,24 @@ class ToolDispatcher:
                     step_index=step_index,
                     total_steps=total_steps,
                     workflow_id=workflow_id,
+                    layer=used_layer,
+                    verified=False,
                 )
+
+        self.execution_log.append(
+            {
+                "workflow_id": workflow_id,
+                "step_index": step_index,
+                "tool": res.name,
+                "layer": used_layer,
+                "verified": bool(res.verified),
+                "duration_ms": round(res.duration_ms, 2),
+                "outcome": res.message,
+                "success": res.success,
+            }
+        )
+        if len(self.execution_log) > 200:
+            self.execution_log = self.execution_log[-200:]
 
         if emit is not None:
             await emit(
@@ -293,6 +350,8 @@ class ToolDispatcher:
                     result=res.model_dump(),
                     latency_ms=res.duration_ms,
                     detail=res.message,
+                    layer=used_layer,
+                    verified=res.verified,
                 )
             )
         return res
@@ -449,5 +508,38 @@ class ToolDispatcher:
                 emit=emit,
                 skip_permission=True,
             )
+
+        if name == "get_ui_tree":
+            max_nodes = int(args.get("max_nodes") or 80)
+            return await asyncio.to_thread(self.os_adapter.get_ui_tree, max_nodes)
+
+        if name == "clipboard_task":
+            act = str(args.get("action") or "read").lower()
+            if act == "write":
+                ok = await asyncio.to_thread(self.os_adapter.write_clipboard, str(args.get("text") or ""))
+                return {"action": "write", "ok": ok}
+            val = await asyncio.to_thread(self.os_adapter.read_clipboard)
+            return {"action": "read", "text": val}
+
+        if name in {"run_approved_script", "run_script"}:
+            lang = str(args.get("language") or "python")
+            code = str(args.get("code") or "")
+            res = await asyncio.to_thread(execute_script_isolated, lang, code)
+            if not res.success:
+                raise RuntimeError(res.stderr or f"Script failed (code={res.returncode})")
+            return res.to_dict()
+
+        if name == "run_vision_task":
+            if self.vision_runner is None:
+                raise RuntimeError("Vision loop runner is not attached in this runtime.")
+            vis_res = await self.vision_runner(
+                str(args.get("goal") or ""),
+                max_steps=int(args.get("max_steps") or 20),
+                emit=emit,
+                workflow_id=call.id or None,
+            )
+            if not vis_res.success:
+                raise RuntimeError(vis_res.message)
+            return vis_res.data
 
         raise ValueError(f"Unknown tool: {name}")

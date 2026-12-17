@@ -110,6 +110,8 @@ class ClientMessageType(str, Enum):
     PAIR_SESSION = "pair_session"
     PERMISSION_RESPONSE = "permission_response"
     GUARDRAILS_UPDATE = "guardrails_update"
+    WORKFLOW_MEMORY_LIST = "workflows_list"
+    WORKFLOW_MEMORY_CLEAR = "workflows_clear"
     PING = "PING"
 
 
@@ -130,6 +132,7 @@ class ServerMessageType(str, Enum):
     PERMISSION_RESOLVED = "permission_resolved"
     CLIENT_WEB_ACTION = "client_web_action"
     GUARDRAILS_STATE = "guardrails_state"
+    WORKFLOW_MEMORY = "workflows_state"
     ABORTED = "ABORTED"
     ERROR = "ERROR"
     PONG = "PONG"
@@ -183,6 +186,13 @@ class OutboundMessage(BaseModel):
     rules: list[Any] | None = None
     telemetry: dict[str, Any] | None = None
     url: str | None = None
+    layer: str | None = None
+    verified: bool | None = None
+    action_class: str | None = None
+    script_preview: str | None = None
+    risk_summary: str | None = None
+    execution_history: list[dict[str, Any]] | None = None
+    saved_workflows: list[dict[str, Any]] | None = None
 
 
 class TaskStep(BaseModel):
@@ -219,6 +229,8 @@ class ToolResult(BaseModel):
     step_index: int | None = None
     total_steps: int | None = None
     workflow_id: str | None = None
+    layer: str | None = None
+    verified: bool | None = None
 
 
 class AppEntry(BaseModel):
