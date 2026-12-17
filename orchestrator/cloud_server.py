@@ -643,6 +643,18 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             "local_bridge_connected": len(runtime.bridge_hub.bridges) > 0,
         }
 
+    @app.get("/download/local_bridge.py", response_class=PlainTextResponse)
+    async def download_local_bridge_script() -> PlainTextResponse:
+        repo_root = Path(__file__).resolve().parent.parent
+        bridge_path = repo_root / "local_bridge.py"
+        if not bridge_path.is_file():
+            return PlainTextResponse("# local_bridge.py not found", status_code=404)
+        return PlainTextResponse(
+            bridge_path.read_text(encoding="utf-8"),
+            media_type="text/x-python; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="local_bridge.py"'},
+        )
+
     @app.get("/download/bridge.zip")
     async def download_bridge_bundle() -> StreamingResponse:
         repo_root = Path(__file__).resolve().parent.parent

@@ -517,6 +517,11 @@ def test_install_ps1_bridge_zip_and_voiceos_uri() -> None:
         assert r"HKCU:\Software\Classes\voiceos" in ps_resp.text
         assert "local_bridge.py" in ps_resp.text
         assert '--session "A7X-92K"' in ps_resp.text
+        assert "dev-local-bridge-token" not in ps_resp.text
+
+        py_resp = client.get("/download/local_bridge.py")
+        assert py_resp.status_code == 200
+        assert "run_bridge" in py_resp.text
 
         zip_resp = client.get("/download/bridge.zip")
         assert zip_resp.status_code == 200

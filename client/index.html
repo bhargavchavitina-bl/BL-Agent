@@ -4,9 +4,85 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Voice Computer Agent HUD</title>
+    <style>
+      @keyframes vca-spin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+      }
+      @keyframes vca-wave {
+        0%, 100% { transform: scaleY(0.35); opacity: 0.55; }
+        50% { transform: scaleY(1); opacity: 1; }
+      }
+      .vca-boot-splash {
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 16px;
+        background: radial-gradient(circle at top, #131c2e 0%, #0b0f17 65%);
+        color: #f8fafc;
+        text-align: center;
+        padding: 24px;
+        box-sizing: border-box;
+      }
+      .vca-boot-ring-wrap {
+        position: relative;
+        width: 72px;
+        height: 72px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .vca-boot-ring {
+        position: absolute;
+        inset: 0;
+        border-radius: 9999px;
+        border: 3px solid rgba(56, 189, 248, 0.18);
+        border-top-color: #38bdf8;
+        border-right-color: #818cf8;
+        animation: vca-spin 0.95s linear infinite;
+      }
+      .vca-boot-bars {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        height: 24px;
+      }
+      .vca-boot-bar {
+        width: 4px;
+        height: 22px;
+        border-radius: 9999px;
+        background: linear-gradient(180deg, #38bdf8, #818cf8);
+        animation: vca-wave 1s ease-in-out infinite;
+      }
+      .vca-boot-bar:nth-child(2) { animation-delay: 0.15s; }
+      .vca-boot-bar:nth-child(3) { animation-delay: 0.3s; }
+      .vca-boot-bar:nth-child(4) { animation-delay: 0.45s; }
+    </style>
   </head>
   <body style="margin:0;background:#0b0f17;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;">
-    <div id="root"></div>
+    <div id="root">
+      <div class="vca-boot-splash" role="status" aria-live="polite">
+        <div class="vca-boot-ring-wrap">
+          <div class="vca-boot-ring"></div>
+          <div class="vca-boot-bars" aria-hidden="true">
+            <span class="vca-boot-bar"></span>
+            <span class="vca-boot-bar"></span>
+            <span class="vca-boot-bar"></span>
+            <span class="vca-boot-bar"></span>
+          </div>
+        </div>
+        <div>
+          <h1 style="margin:0;font-size:20px;font-weight:700;letter-spacing:-0.01em;">
+            Voice Command Center
+          </h1>
+          <p style="margin:6px 0 0;font-size:13px;color:#94a3b8;">
+            Connecting to cloud orchestrator...
+          </p>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

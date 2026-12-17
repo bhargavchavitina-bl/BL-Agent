@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { RingBufferAudioPlayer } from "./audio/audioPlayer";
 import { MicStream } from "./audio/micStream";
 import { StopKeywordSpotter } from "./audio/stopKeywordSpotter";
@@ -6,7 +6,9 @@ import { VadDetector } from "./audio/vadDetector";
 import { CapabilitiesDeck } from "./components/CapabilitiesDeck";
 import { ConnectLaptopModal } from "./components/ConnectLaptopModal";
 import { GuardrailPanel } from "./components/GuardrailPanel";
+import { OpenNotificationToast } from "./components/OpenNotificationToast";
 import { PermissionModal } from "./components/PermissionModal";
+import { StartupLoader } from "./components/StartupLoader";
 import { TaskTimeline } from "./components/TaskTimeline";
 import { TelemetryBar } from "./components/TelemetryBar";
 import { TranscriptPanel } from "./components/TranscriptPanel";
@@ -24,11 +26,14 @@ const WS_URL =
 export function App() {
   const state = useAgentStore();
   const [connectModalOpen, setConnectModalOpen] = useState(false);
+  const [startupDone, setStartupDone] = useState(false);
+  const [openToastVisible, setOpenToastVisible] = useState(false);
   const wsRef = useRef<OrchestratorWsClient | null>(null);
   const micRef = useRef<MicStream | null>(null);
   const spotterRef = useRef<StopKeywordSpotter | null>(null);
   const playerRef = useRef<RingBufferAudioPlayer | null>(null);
   const micActiveRef = useRef(false);
+  const autoPromptedRef = useRef(false);
 
   useEffect(() => {
     const player = new RingBufferAudioPlayer(24000);
@@ -151,6 +156,28 @@ export function App() {
   const bridgeOnline =
     state.telemetry.osBridge === "connected" || state.telemetry.osBridge === "ready";
 
+  const handleStartupFinish = useCallback(() => {
+    setStartupDone(true);
+  }, []);
+
+  useEffect(() => {
+    if (!startupDone || autoPromptedRef.current) {
+      return;
+    }
+    autoPromptedRef.current = true;
+    setOpenToastVisible(true);
+    try {
+      const hidden = localStorage.getItem("voiceos_hide_connect_modal") === "true";
+      if (!hidden && !bridgeOnline) {
+        setConnectModalOpen(true);
+      }
+    } catch {
+      if (!bridgeOnline) {
+        setConnectModalOpen(true);
+      }
+    }
+  }, [startupDone, bridgeOnline]);
+
   return (
     <div
       style={{
@@ -160,6 +187,17 @@ export function App() {
         padding: "18px 20px 32px",
       }}
     >
+      {!startupDone && (
+        <StartupLoader connected={state.connected} onFinish={handleStartupFinish} />
+      )}
+
+      <OpenNotificationToast
+        visible={openToastVisible}
+        connected={state.connected}
+        bridgeOnline={bridgeOnline}
+        onDismiss={() => setOpenToastVisible(false)}
+      />
+
       <main
         style={{
           maxWidth: 1220,
@@ -174,6 +212,7 @@ export function App() {
           state={state}
           onSaveApiKey={handleSaveApiKey}
           onPairLaptop={handlePairLaptop}
+          onOpenLocalSetup={() => setConnectModalOpen(true)}
         />
 
         {!bridgeOnline && (
@@ -256,6 +295,7 @@ export function App() {
         open={connectModalOpen}
         sessionId={state.pairCode || state.sessionId}
         wsUrl={WS_URL}
+        bridgeOnline={bridgeOnline}
         onClose={() => setConnectModalOpen(false)}
       />
     </div>

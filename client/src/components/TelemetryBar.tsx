@@ -5,6 +5,7 @@ interface TelemetryBarProps {
   state: AgentStoreState;
   onSaveApiKey: (apiKey: string) => void;
   onPairLaptop: (pairCode: string) => void;
+  onOpenLocalSetup: () => void;
 }
 
 function StatusChip({
@@ -78,6 +79,7 @@ export function TelemetryBar({
   state,
   onSaveApiKey,
   onPairLaptop,
+  onOpenLocalSetup,
 }: TelemetryBarProps) {
   const [editingKey, setEditingKey] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
@@ -237,6 +239,22 @@ export function TelemetryBar({
             value={`${state.guardrailRules.length} custom + 4 built-in`}
             tone="amber"
           />
+          <button
+            type="button"
+            onClick={onOpenLocalSetup}
+            style={{
+              background: "#0f172a",
+              color: "#38bdf8",
+              border: "1px solid #0284c7",
+              borderRadius: 9999,
+              padding: "4px 12px",
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            Local Setup
+          </button>
         </div>
       </div>
 

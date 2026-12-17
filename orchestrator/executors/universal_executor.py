@@ -12,10 +12,14 @@ import sys
 import time
 import urllib.parse
 import webbrowser
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from rapidfuzz import fuzz
+try:
+    from rapidfuzz import fuzz
+except ImportError:
+    fuzz = None  # type: ignore[assignment]
 
 from orchestrator.core.app_indexer import AppIndexer, normalize_app_name
 from orchestrator.core.event_types import (
@@ -864,7 +868,10 @@ class UniversalExecutor(BaseExecutor):
         best: UINode | None = None
         best_score = 0.0
         for node in nodes:
-            score = float(fuzz.WRatio(query, node.name.lower()))
+            if fuzz is not None:
+                score = float(fuzz.WRatio(query, node.name.lower()))
+            else:
+                score = SequenceMatcher(None, query, node.name.lower()).ratio() * 100.0
             if query in node.name.lower():
                 score = min(100.0, score + 8.0)
             if score > best_score:
