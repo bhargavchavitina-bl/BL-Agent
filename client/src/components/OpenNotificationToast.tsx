@@ -1,9 +1,16 @@
 import { useEffect } from "react";
 
+export interface ToastNotice {
+  id: number;
+  title: string;
+  subtitle?: string;
+}
+
 interface OpenNotificationToastProps {
   visible: boolean;
   connected: boolean;
   bridgeOnline: boolean;
+  customNotice?: ToastNotice | null;
   onDismiss: () => void;
 }
 
@@ -11,6 +18,7 @@ export function OpenNotificationToast({
   visible,
   connected,
   bridgeOnline,
+  customNotice,
   onDismiss,
 }: OpenNotificationToastProps) {
   useEffect(() => {
@@ -21,7 +29,7 @@ export function OpenNotificationToast({
       onDismiss();
     }, 6000);
     return () => window.clearTimeout(timer);
-  }, [visible, onDismiss]);
+  }, [visible, customNotice?.id, onDismiss]);
 
   if (!visible) {
     return null;
@@ -37,7 +45,7 @@ export function OpenNotificationToast({
         top: 18,
         right: 18,
         zIndex: 110,
-        maxWidth: 360,
+        maxWidth: 380,
         cursor: "pointer",
         background: "rgba(15, 23, 42, 0.96)",
         border: "1px solid rgba(56, 189, 248, 0.45)",
@@ -50,22 +58,30 @@ export function OpenNotificationToast({
       <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
         <div>
           <div style={{ fontSize: 13, fontWeight: 700, color: "#38bdf8" }}>
-            Application Open — Voice Command Center is ready
+            {customNotice ? customNotice.title : "Application Open — Voice Command Center is ready"}
           </div>
-          <div style={{ marginTop: 4, fontSize: 12, color: "#cbd5e1", display: "flex", gap: 10, flexWrap: "wrap" }}>
-            <span>
-              WS:{" "}
-              <strong style={{ color: connected ? "#4ade80" : "#f87171" }}>
-                {connected ? "Connected" : "Offline"}
-              </strong>
-            </span>
-            <span>
-              OS Bridge:{" "}
-              <strong style={{ color: bridgeOnline ? "#4ade80" : "#fbbf24" }}>
-                {bridgeOnline ? "Connected" : "Web Mode"}
-              </strong>
-            </span>
-          </div>
+          {customNotice ? (
+            customNotice.subtitle && (
+              <div style={{ marginTop: 4, fontSize: 12, color: "#cbd5e1" }}>
+                {customNotice.subtitle}
+              </div>
+            )
+          ) : (
+            <div style={{ marginTop: 4, fontSize: 12, color: "#cbd5e1", display: "flex", gap: 10, flexWrap: "wrap" }}>
+              <span>
+                WS:{" "}
+                <strong style={{ color: connected ? "#4ade80" : "#f87171" }}>
+                  {connected ? "Connected" : "Offline"}
+                </strong>
+              </span>
+              <span>
+                OS Bridge:{" "}
+                <strong style={{ color: bridgeOnline ? "#4ade80" : "#fbbf24" }}>
+                  {bridgeOnline ? "Connected" : "Web Mode"}
+                </strong>
+              </span>
+            </div>
+          )}
         </div>
         <button
           type="button"

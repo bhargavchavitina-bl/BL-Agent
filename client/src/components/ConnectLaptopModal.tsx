@@ -1,45 +1,115 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
+import {
+  copyTextToClipboard,
+  deriveWsBridgeUrl,
+  resolveApiBaseUrl,
+  type BootstrapSessionData,
+} from "../network/apiBase";
 
 interface ConnectLaptopModalProps {
   open: boolean;
-  sessionId: string;
   wsUrl: string;
   bridgeOnline: boolean;
+  bootstrapSession: BootstrapSessionData | null;
+  loadingBootstrap: boolean;
+  bootstrapError: string | null;
+  onEnsureBootstrap: () => Promise<BootstrapSessionData | null>;
+  onGenerateFresh: () => Promise<BootstrapSessionData | null>;
   onClose: () => void;
 }
 
-type OsTab = "cmd" | "powershell" | "unix";
+type CommandTab = "cmd" | "powershell" | "unix" | "manual";
 
 const HIDE_MODAL_STORAGE_KEY = "voiceos_hide_connect_modal";
 
-function deriveCloudOrigins(wsUrl: string): { httpOrigin: string; bridgeWsUrl: string } {
-  const fallbackOrigin =
-    typeof window !== "undefined" ? window.location.origin : "https://bl-agent.onrender.com";
-  try {
-    const parsed = new URL(wsUrl);
-    const httpScheme = parsed.protocol === "wss:" ? "https:" : "http:";
-    const httpOrigin = `${httpScheme}//${parsed.host}`;
-    const bridgeWsUrl = `${parsed.protocol}//${parsed.host}/ws/bridge`;
-    return { httpOrigin, bridgeWsUrl };
-  } catch {
-    const wsScheme = fallbackOrigin.startsWith("https") ? "wss:" : "ws:";
-    const host = fallbackOrigin.replace(/^https?:\/\//, "");
-    return {
-      httpOrigin: fallbackOrigin,
-      bridgeWsUrl: `${wsScheme}//${host}/ws/bridge`,
-    };
-  }
+function formatCountdown(remainingSeconds: number): string {
+  const clamped = Math.max(0, remainingSeconds);
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function CommandBlock({
+  id,
+  title,
+  command,
+  multiline = false,
+  copiedKey,
+  onCopy,
+}: {
+  id: string;
+  title: string;
+  command: string;
+  multiline?: boolean;
+  copiedKey: string | null;
+  onCopy: (key: string, text: string) => void;
+}) {
+  const isCopied = copiedKey === id;
+  return (
+    <div style={{ marginTop: 10 }}>
+      <div style={{ fontSize: 12, fontWeight: 600, color: "#cbd5e1", marginBottom: 6 }}>
+        {title}
+      </div>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "flex-start",
+          gap: 8,
+          background: "#020617",
+          border: "1px solid #1e293b",
+          borderRadius: 8,
+          padding: "10px 12px",
+        }}
+      >
+        <code
+          style={{
+            flex: 1,
+            fontSize: 11.5,
+            color: "#38bdf8",
+            wordBreak: multiline ? "normal" : "break-all",
+            whiteSpace: multiline ? "pre-wrap" : "normal",
+            fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+            lineHeight: 1.5,
+          }}
+        >
+          {command}
+        </code>
+        <button
+          type="button"
+          onClick={() => onCopy(id, command)}
+          style={{
+            background: isCopied ? "#16a34a" : "#1e293b",
+            color: "#f8fafc",
+            border: "none",
+            borderRadius: 6,
+            padding: "6px 12px",
+            fontSize: 12,
+            fontWeight: 600,
+            cursor: "pointer",
+            flexShrink: 0,
+          }}
+        >
+          {isCopied ? "Copied!" : "Copy"}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export function ConnectLaptopModal({
   open,
-  sessionId,
   wsUrl,
   bridgeOnline,
+  bootstrapSession,
+  loadingBootstrap,
+  bootstrapError,
+  onEnsureBootstrap,
+  onGenerateFresh,
   onClose,
 }: ConnectLaptopModalProps) {
-  const [activeTab, setActiveTab] = useState<OsTab>("cmd");
-  const [copiedTab, setCopiedTab] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<CommandTab>("cmd");
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [remainingSeconds, setRemainingSeconds] = useState<number>(600);
   const [dontShowAgain, setDontShowAgain] = useState<boolean>(() => {
     try {
       return localStorage.getItem(HIDE_MODAL_STORAGE_KEY) === "true";
@@ -49,56 +119,67 @@ export function ConnectLaptopModal({
   });
 
   useEffect(() => {
-    setCopiedTab(null);
-  }, [activeTab, open]);
+    if (!open) {
+      return;
+    }
+    setCopiedKey(null);
+    void onEnsureBootstrap();
+  }, [open, onEnsureBootstrap]);
 
-  const { httpOrigin, bridgeWsUrl } = useMemo(() => deriveCloudOrigins(wsUrl), [wsUrl]);
-  const effectiveSession = sessionId || "default";
-  const zipUrl = `${httpOrigin}/download/bridge.zip`;
-  const singleFileUrl = `${httpOrigin}/download/local_bridge.py`;
-  const installPs1Url = `${httpOrigin}/install.ps1?session=${encodeURIComponent(effectiveSession)}`;
-  const launchUri = `voiceos://pair?session=${encodeURIComponent(
-    effectiveSession,
-  )}&cloud=${encodeURIComponent(bridgeWsUrl)}`;
-
-  const commands: Record<OsTab, { label: string; cmd: string; note: string }> = {
-    cmd: {
-      label: "Windows CMD",
-      cmd: `mkdir "%USERPROFILE%\\voiceos-bridge" 2>nul & cd /d "%USERPROFILE%\\voiceos-bridge" & curl -sSL "${zipUrl}" -o bridge.zip && tar -xf bridge.zip && pip install -r requirements-local.txt && set CLOUD_WS_URL=${bridgeWsUrl} && set BRIDGE_TOKEN=<YOUR_TOKEN> && python local_bridge.py --session ${effectiveSession}`,
-      note: `Zero-clone bundle from /download/bridge.zip (standalone script also at ${singleFileUrl}).`,
-    },
-    powershell: {
-      label: "Windows PowerShell",
-      cmd: `$d="$env:USERPROFILE\\voiceos-bridge"; New-Item -ItemType Directory -Force $d | Out-Null; Set-Location $d; Invoke-WebRequest "${zipUrl}" -OutFile bridge.zip; Expand-Archive bridge.zip -DestinationPath . -Force; pip install -r requirements-local.txt; $env:CLOUD_WS_URL="${bridgeWsUrl}"; $env:BRIDGE_TOKEN="<YOUR_TOKEN>"; python local_bridge.py --session ${effectiveSession}`,
-      note: `Or register voiceos:// auto-launch via: $env:BRIDGE_TOKEN="<YOUR_TOKEN>"; irm "${installPs1Url}" | iex`,
-    },
-    unix: {
-      label: "macOS / Linux",
-      cmd: `mkdir -p ~/voiceos-bridge && cd ~/voiceos-bridge && curl -sSL "${zipUrl}" -o bridge.zip && unzip -o bridge.zip && pip install websockets pydantic python-dotenv && CLOUD_WS_URL="${bridgeWsUrl}" BRIDGE_TOKEN="<YOUR_TOKEN>" python3 local_bridge.py --session ${effectiveSession}`,
-      note: "Uses pure-Python packages only (skips Windows-only Win32/UIA dependencies).",
-    },
-  };
+  useEffect(() => {
+    if (!open || !bootstrapSession) {
+      return;
+    }
+    const updateRemaining = () => {
+      const secs = Math.max(0, Math.floor((bootstrapSession.expiresAtMs - Date.now()) / 1000));
+      setRemainingSeconds(secs);
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 1000);
+    return () => window.clearInterval(timer);
+  }, [open, bootstrapSession]);
 
   if (!open) {
     return null;
   }
 
+  const fallbackApi = resolveApiBaseUrl(wsUrl);
+  const apiBase = bootstrapSession?.apiBaseUrl ?? fallbackApi;
+  const bootstrapId = bootstrapSession?.bootstrapId ?? "<generating...>";
+  const wsBridgeUrl = deriveWsBridgeUrl(apiBase);
+  const cmds = bootstrapSession?.commands;
+
+  const cmdOneLine =
+    cmds?.windows_cmd_oneline ??
+    `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm ${apiBase}/c/${bootstrapId} | iex"`;
+  const cmdDirect =
+    cmds?.windows_cmd_direct ??
+    `if not exist "%LOCALAPPDATA%\\VoiceOS" mkdir "%LOCALAPPDATA%\\VoiceOS" && curl.exe -fsSL ${apiBase}/download/bridge.zip -o "%LOCALAPPDATA%\\VoiceOS\\bridge.zip" && tar -xf "%LOCALAPPDATA%\\VoiceOS\\bridge.zip" -C "%LOCALAPPDATA%\\VoiceOS" && python -m pip install -q -r "%LOCALAPPDATA%\\VoiceOS\\requirements-local.txt" && python "%LOCALAPPDATA%\\VoiceOS\\local_bridge.py" --bootstrap ${bootstrapId} --server ${apiBase}`;
+  const cmdReconnect =
+    cmds?.windows_cmd_reconnect ?? 'python "%LOCALAPPDATA%\\VoiceOS\\local_bridge.py"';
+
+  const psOneLine = cmds?.windows_powershell ?? `irm ${apiBase}/c/${bootstrapId} | iex`;
+  const psReconnect =
+    cmds?.windows_powershell_reconnect ?? 'python "$env:LOCALAPPDATA\\VoiceOS\\local_bridge.py"';
+
+  const unixOneLine = cmds?.unix_oneline ?? `curl -fsSL ${apiBase}/c/${bootstrapId}.sh | sh`;
+  const unixDirect =
+    cmds?.unix_direct ??
+    `mkdir -p ~/.voiceos && curl -fsSL ${apiBase}/download/bridge.zip -o ~/.voiceos/bridge.zip && unzip -oq ~/.voiceos/bridge.zip -d ~/.voiceos && python3 -m pip install -q -r ~/.voiceos/requirements-local.txt && python3 ~/.voiceos/local_bridge.py --bootstrap ${bootstrapId} --server ${apiBase}`;
+  const unixReconnect = cmds?.unix_reconnect ?? "python3 ~/.voiceos/local_bridge.py";
+
+  const manualCloned =
+    cmds?.manual_cloned ?? `python local_bridge.py --bootstrap ${bootstrapId} --server ${apiBase}`;
+  const manualEnvFallback = `set CLOUD_WS_URL=${wsBridgeUrl}\nset BRIDGE_TOKEN=<YOUR_ADMIN_BRIDGE_TOKEN>\npython local_bridge.py`;
+  const launchUri = `voiceos://pair?bootstrap=${encodeURIComponent(
+    bootstrapId,
+  )}&server=${encodeURIComponent(apiBase)}`;
+
   const handleCopy = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      const textarea = document.createElement("textarea");
-      textarea.value = text;
-      textarea.style.position = "fixed";
-      textarea.style.opacity = "0";
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand("copy");
-      document.body.removeChild(textarea);
-    }
-    setCopiedTab(key);
+    await copyTextToClipboard(text);
+    setCopiedKey(key);
     window.setTimeout(() => {
-      setCopiedTab((prev) => (prev === key ? null : prev));
+      setCopiedKey((prev) => (prev === key ? null : prev));
     }, 2000);
   };
 
@@ -107,11 +188,18 @@ export function ConnectLaptopModal({
     try {
       localStorage.setItem(HIDE_MODAL_STORAGE_KEY, checked ? "true" : "false");
     } catch {
-      // ignore storage failure
+      // ignore storage errors
     }
   };
 
-  const currentCommand = commands[activeTab];
+  const tabItems: Array<{ key: CommandTab; label: string }> = [
+    { key: "cmd", label: "Windows CMD" },
+    { key: "powershell", label: "Windows PowerShell" },
+    { key: "unix", label: "macOS / Linux" },
+    { key: "manual", label: "Already Cloned / Manual" },
+  ];
+
+  const isExpired = Boolean(bootstrapSession && remainingSeconds <= 0);
 
   return (
     <div
@@ -133,7 +221,7 @@ export function ConnectLaptopModal({
         aria-labelledby="connect-local-system-title"
         style={{
           width: "100%",
-          maxWidth: 640,
+          maxWidth: 700,
           background: "#0f172a",
           border: "1px solid #334155",
           borderRadius: 16,
@@ -160,9 +248,11 @@ export function ConnectLaptopModal({
               Connect Local System
             </h2>
             <p style={{ margin: "6px 0 0", fontSize: 13, color: "#94a3b8", lineHeight: 1.45 }}>
-              Run the local bridge on your computer to unlock volume/media keys, app launching, and
-              desktop UI automation for browser session{" "}
-              <code style={{ color: "#e2e8f0" }}>{effectiveSession}</code>.
+              Your browser is automatically paired to{" "}
+              <code style={{ color: "#e2e8f0" }}>
+                {bootstrapSession?.pairCode ?? "initializing..."}
+              </code>
+              . Paste one command below on your computer to connect without manual tokens or pairing codes.
             </p>
           </div>
           <button
@@ -182,11 +272,11 @@ export function ConnectLaptopModal({
           </button>
         </div>
 
-        {/* Live Bridge Status Banner */}
+        {/* Live Bridge Status + Expiry Countdown + Generate Fresh Command */}
         <div
           style={{
             marginTop: 14,
-            padding: "9px 12px",
+            padding: "10px 12px",
             borderRadius: 10,
             border: `1px solid ${bridgeOnline ? "#14532d" : "#78350f"}`,
             background: bridgeOnline ? "rgba(20, 83, 45, 0.35)" : "rgba(120, 53, 15, 0.25)",
@@ -208,60 +298,79 @@ export function ConnectLaptopModal({
               }}
             />
             <span style={{ color: bridgeOnline ? "#86efac" : "#fde68a" }}>
-              {bridgeOnline ? "Local Bridge Connected" : "Waiting for local bridge..."}
+              {bridgeOnline ? "Connected" : "Waiting for your laptop..."}
             </span>
           </div>
-          <span style={{ fontSize: 11, color: "#94a3b8" }}>
-            Requires Python 3.10+ · Relay: <code>{bridgeWsUrl}</code>
-          </span>
-        </div>
 
-        {/* Option 1: Already Installed */}
-        <div
-          style={{
-            marginTop: 14,
-            background: "#111827",
-            border: "1px solid #1e293b",
-            borderRadius: 12,
-            padding: 14,
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 12,
-              flexWrap: "wrap",
-            }}
-          >
-            <div>
-              <div style={{ fontSize: 13, fontWeight: 700, color: "#e2e8f0" }}>
-                Already installed the protocol handler?
-              </div>
-              <div style={{ marginTop: 2, fontSize: 12, color: "#94a3b8" }}>
-                Launch the local bridge silently via <code>voiceos://</code>.
-              </div>
-            </div>
-            <a
-              href={launchUri}
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 12, color: isExpired ? "#fca5a5" : "#cbd5e1", fontVariantNumeric: "tabular-nums" }}>
+              {loadingBootstrap
+                ? "Generating session..."
+                : bootstrapSession
+                  ? isExpired
+                    ? "Expired (00:00)"
+                    : `Expires in ${formatCountdown(remainingSeconds)}`
+                  : "Session pending"}
+            </span>
+            <button
+              type="button"
+              disabled={loadingBootstrap}
+              onClick={() => void onGenerateFresh()}
               style={{
-                display: "inline-block",
-                background: "#2563eb",
+                background: "#1d4ed8",
                 color: "#ffffff",
-                textDecoration: "none",
-                borderRadius: 8,
-                padding: "8px 14px",
+                border: "1px solid #3b82f6",
+                borderRadius: 7,
+                padding: "5px 11px",
                 fontSize: 12,
                 fontWeight: 600,
+                cursor: loadingBootstrap ? "wait" : "pointer",
+                opacity: loadingBootstrap ? 0.7 : 1,
               }}
             >
-              Launch Installed Agent
-            </a>
+              Generate Fresh Command
+            </button>
           </div>
         </div>
 
-        {/* Option 2: Zero-Clone Copy-Pasteable Terminal Commands */}
+        {/* Single-use Warning & Prerequisite */}
+        <div
+          style={{
+            marginTop: 10,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 8,
+            fontSize: 12,
+            color: "#fcd34d",
+            background: "rgba(251, 191, 36, 0.08)",
+            border: "1px solid rgba(251, 191, 36, 0.22)",
+            borderRadius: 8,
+            padding: "7px 10px",
+          }}
+        >
+          <span>This command is unique to your session, expires in 10 minutes, and works once.</span>
+          <span style={{ color: "#94a3b8" }}>Requires Python 3.10+</span>
+        </div>
+
+        {bootstrapError && (
+          <div
+            style={{
+              marginTop: 10,
+              fontSize: 12,
+              color: "#fecaca",
+              background: "rgba(239, 68, 68, 0.14)",
+              border: "1px solid rgba(239, 68, 68, 0.35)",
+              borderRadius: 8,
+              padding: "8px 10px",
+            }}
+          >
+            {bootstrapError}
+          </div>
+        )}
+
+        {/* Tabbed Local Connection Commands Section */}
         <div
           style={{
             marginTop: 14,
@@ -271,28 +380,18 @@ export function ConnectLaptopModal({
             padding: 14,
           }}
         >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <div style={{ fontSize: 13, fontWeight: 700, color: "#e2e8f0" }}>
-              Run From Any Machine (No git clone required)
-            </div>
-            <a
-              href={singleFileUrl}
-              download="local_bridge.py"
-              style={{ fontSize: 12, color: "#38bdf8", textDecoration: "none" }}
-            >
-              Download local_bridge.py
-            </a>
+          <div style={{ fontSize: 13, fontWeight: 700, color: "#e2e8f0" }}>
+            Local Connection Commands
           </div>
 
-          {/* OS Tabs */}
           <div style={{ display: "flex", gap: 6, marginTop: 10, flexWrap: "wrap" }}>
-            {(["cmd", "powershell", "unix"] as OsTab[]).map((tab) => {
-              const selected = activeTab === tab;
+            {tabItems.map((tab) => {
+              const selected = activeTab === tab.key;
               return (
                 <button
-                  key={tab}
+                  key={tab.key}
                   type="button"
-                  onClick={() => setActiveTab(tab)}
+                  onClick={() => setActiveTab(tab.key)}
                   style={{
                     background: selected ? "#1d4ed8" : "#0b1120",
                     color: selected ? "#ffffff" : "#cbd5e1",
@@ -304,80 +403,150 @@ export function ConnectLaptopModal({
                     cursor: "pointer",
                   }}
                 >
-                  {commands[tab].label}
+                  {tab.label}
                 </button>
               );
             })}
           </div>
 
-          {/* Command Block + Copy */}
-          <div
-            style={{
-              marginTop: 10,
-              display: "flex",
-              alignItems: "flex-start",
-              gap: 8,
-              background: "#020617",
-              border: "1px solid #1e293b",
-              borderRadius: 8,
-              padding: "10px 12px",
-            }}
-          >
-            <code
-              style={{
-                flex: 1,
-                fontSize: 11.5,
-                color: "#38bdf8",
-                wordBreak: "break-all",
-                fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-                lineHeight: 1.5,
-              }}
-            >
-              {currentCommand.cmd}
-            </code>
-            <button
-              type="button"
-              onClick={() => void handleCopy(activeTab, currentCommand.cmd)}
-              style={{
-                background: copiedTab === activeTab ? "#16a34a" : "#1e293b",
-                color: "#f8fafc",
-                border: "none",
-                borderRadius: 6,
-                padding: "6px 12px",
-                fontSize: 12,
-                fontWeight: 600,
-                cursor: "pointer",
-                flexShrink: 0,
-              }}
-            >
-              {copiedTab === activeTab ? "Copied!" : "Copy"}
-            </button>
-          </div>
+          {activeTab === "cmd" && (
+            <div>
+              <CommandBlock
+                id="cmd-oneline"
+                title="Option A — One-line auto-connect"
+                command={cmdOneLine}
+                copiedKey={copiedKey}
+                onCopy={handleCopy}
+              />
+              <CommandBlock
+                id="cmd-direct"
+                title="Option B — Direct CMD (no iex)"
+                command={cmdDirect}
+                copiedKey={copiedKey}
+                onCopy={handleCopy}
+              />
+              <CommandBlock
+                id="cmd-reconnect"
+                title="Reconnect later (after first setup)"
+                command={cmdReconnect}
+                copiedKey={copiedKey}
+                onCopy={handleCopy}
+              />
+            </div>
+          )}
 
-          <div style={{ marginTop: 8, fontSize: 11.5, color: "#94a3b8", lineHeight: 1.45 }}>
-            {currentCommand.note} Replace <code style={{ color: "#e2e8f0" }}>&lt;YOUR_TOKEN&gt;</code>{" "}
-            with your server&apos;s <code style={{ color: "#e2e8f0" }}>BRIDGE_TOKEN</code> if authentication
-            is enabled.
-          </div>
-        </div>
+          {activeTab === "powershell" && (
+            <div>
+              <CommandBlock
+                id="ps-oneline"
+                title="One-line auto-connect"
+                command={psOneLine}
+                copiedKey={copiedKey}
+                onCopy={handleCopy}
+              />
+              <CommandBlock
+                id="ps-reconnect"
+                title="Reconnect later (after first setup)"
+                command={psReconnect}
+                copiedKey={copiedKey}
+                onCopy={handleCopy}
+              />
+            </div>
+          )}
 
-        {/* Compatibility Note */}
-        <div
-          style={{
-            marginTop: 12,
-            fontSize: 11.5,
-            color: "#94a3b8",
-            background: "#0b1120",
-            border: "1px solid #1e293b",
-            borderRadius: 8,
-            padding: "8px 10px",
-            lineHeight: 1.45,
-          }}
-        >
-          <strong style={{ color: "#cbd5e1" }}>Platform Note:</strong> Requires Python 3.10+. Full
-          desktop control (Win32 volume/media hotkeys, Start Menu indexing, UI Automation) is built
-          for Windows; macOS/Linux clients connect to the relay with web/browser fallback while
-          skipping Windows-only calls.
+          {activeTab === "unix" && (
+            <div>
+              <CommandBlock
+                id="unix-oneline"
+                title="One-line auto-connect"
+                command={unixOneLine}
+                copiedKey={copiedKey}
+                onCopy={handleCopy}
+              />
+              <CommandBlock
+                id="unix-direct"
+                title="Direct download (no curl | sh)"
+                command={unixDirect}
+                copiedKey={copiedKey}
+                onCopy={handleCopy}
+              />
+              <CommandBlock
+                id="unix-reconnect"
+                title="Reconnect later"
+                command={unixReconnect}
+                copiedKey={copiedKey}
+                onCopy={handleCopy}
+              />
+              <div
+                style={{
+                  marginTop: 10,
+                  fontSize: 11.5,
+                  color: "#94a3b8",
+                  background: "#0b1120",
+                  border: "1px solid #1e293b",
+                  borderRadius: 8,
+                  padding: "8px 10px",
+                  lineHeight: 1.45,
+                }}
+              >
+                Full desktop app/window automation currently targets Windows; macOS/Linux connects
+                the bridge relay for supported cross-platform tasks.
+              </div>
+            </div>
+          )}
+
+          {activeTab === "manual" && (
+            <div>
+              <CommandBlock
+                id="manual-cloned"
+                title="If you already cloned the repo"
+                command={manualCloned}
+                copiedKey={copiedKey}
+                onCopy={handleCopy}
+              />
+              <CommandBlock
+                id="manual-env"
+                title="Admin / Self-Hosted env-var fallback"
+                command={manualEnvFallback}
+                multiline
+                copiedKey={copiedKey}
+                onCopy={handleCopy}
+              />
+              <div
+                style={{
+                  marginTop: 12,
+                  padding: "10px 12px",
+                  borderRadius: 8,
+                  background: "#0b1120",
+                  border: "1px solid #1e293b",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <span style={{ fontSize: 12, color: "#94a3b8" }}>
+                  Already registered the <code>voiceos://</code> protocol handler?
+                </span>
+                <a
+                  href={launchUri}
+                  style={{
+                    display: "inline-block",
+                    background: "#2563eb",
+                    color: "#ffffff",
+                    textDecoration: "none",
+                    borderRadius: 8,
+                    padding: "7px 13px",
+                    fontSize: 12,
+                    fontWeight: 600,
+                  }}
+                >
+                  Launch Installed Agent
+                </a>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Footer */}

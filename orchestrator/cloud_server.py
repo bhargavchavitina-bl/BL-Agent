@@ -8,23 +8,27 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import io
 import json
 import logging
 import os
 import re
+import secrets
 import time
 import uuid
 import zipfile
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from orchestrator.config import Settings, get_settings, persist_api_key
@@ -52,6 +56,11 @@ from orchestrator.voice.gemini_live_client import GeminiLiveSessionManager
 logger = logging.getLogger(__name__)
 
 _PAIR_CLEAN_RE = re.compile(r"[^A-Z0-9]")
+_BOOTSTRAP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+BOOTSTRAP_TTL_SECONDS = 600
+BOOTSTRAP_MAX_PENDING = 200
+DEFAULT_PUBLIC_BASE_URL = "https://bl-agent.onrender.com"
 
 
 def normalize_pair_code(raw: str | None) -> str:
@@ -60,6 +69,87 @@ def normalize_pair_code(raw: str | None) -> str:
     if len(cleaned) == 6:
         return f"{cleaned[:3]}-{cleaned[3:]}"
     return cleaned
+
+
+def _hash_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def resolve_api_base_url(request: Request) -> str:
+    """Resolve external HTTP(S) base URL from PUBLIC_BASE_URL or forwarded/host headers."""
+    configured = os.environ.get("PUBLIC_BASE_URL", "").strip()
+    if configured:
+        return configured.rstrip("/")
+
+    host = (
+        request.headers.get("x-forwarded-host")
+        or request.headers.get("host")
+        or ""
+    ).split(",")[0].strip()
+    if not host:
+        return DEFAULT_PUBLIC_BASE_URL
+
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if proto not in {"http", "https"}:
+        lowered_host = host.lower()
+        if (
+            lowered_host.startswith("127.0.0.1")
+            or lowered_host.startswith("localhost")
+            or lowered_host.startswith("testserver")
+            or request.url.scheme == "http"
+        ):
+            proto = "http"
+        else:
+            proto = "https"
+    return f"{proto}://{host}".rstrip("/")
+
+
+def http_to_ws_bridge_url(api_base_url: str) -> str:
+    clean = api_base_url.rstrip("/")
+    if clean.startswith("https://"):
+        return f"wss://{clean[len('https://'):]}/ws/bridge"
+    if clean.startswith("http://"):
+        return f"ws://{clean[len('http://'):]}/ws/bridge"
+    return f"wss://{clean}/ws/bridge"
+
+
+def build_bootstrap_commands(api_base_url: str, bootstrap_id: str) -> dict[str, str]:
+    base = api_base_url.rstrip("/")
+    ps_cmd = f"irm {base}/c/{bootstrap_id} | iex"
+    return {
+        "windows_cmd_oneline": (
+            f'powershell -NoProfile -ExecutionPolicy Bypass -Command "{ps_cmd}"'
+        ),
+        "windows_cmd_direct": (
+            'if not exist "%LOCALAPPDATA%\\VoiceOS" mkdir "%LOCALAPPDATA%\\VoiceOS" && '
+            f'curl.exe -fsSL {base}/download/bridge.zip -o "%LOCALAPPDATA%\\VoiceOS\\bridge.zip" && '
+            'tar -xf "%LOCALAPPDATA%\\VoiceOS\\bridge.zip" -C "%LOCALAPPDATA%\\VoiceOS" && '
+            'python -m pip install -q -r "%LOCALAPPDATA%\\VoiceOS\\requirements-local.txt" && '
+            f'python "%LOCALAPPDATA%\\VoiceOS\\local_bridge.py" --bootstrap {bootstrap_id} --server {base}'
+        ),
+        "windows_cmd_reconnect": 'python "%LOCALAPPDATA%\\VoiceOS\\local_bridge.py"',
+        "windows_powershell": ps_cmd,
+        "windows_powershell_reconnect": 'python "$env:LOCALAPPDATA\\VoiceOS\\local_bridge.py"',
+        "unix_oneline": f"curl -fsSL {base}/c/{bootstrap_id}.sh | sh",
+        "unix_direct": (
+            f"mkdir -p ~/.voiceos && curl -fsSL {base}/download/bridge.zip -o ~/.voiceos/bridge.zip && "
+            "unzip -oq ~/.voiceos/bridge.zip -d ~/.voiceos && "
+            "python3 -m pip install -q -r ~/.voiceos/requirements-local.txt && "
+            f"python3 ~/.voiceos/local_bridge.py --bootstrap {bootstrap_id} --server {base}"
+        ),
+        "unix_reconnect": "python3 ~/.voiceos/local_bridge.py",
+        "manual_cloned": f"python local_bridge.py --bootstrap {bootstrap_id} --server {base}",
+    }
+
+
+@dataclass
+class BootstrapSession:
+    bootstrap_id: str
+    pair_code: str
+    bridge_token: str
+    created_at: float
+    expires_at: float
+    claimed: bool = False
 
 
 @dataclass
@@ -80,6 +170,96 @@ class RemoteBridgeHub:
         self.bridges: dict[str, WebSocket] = {}
         self._sessions: dict[str, BridgeSession] = {}
         self._status_listeners: dict[str, list[Any]] = {}
+        self.pending_bootstraps: dict[str, BootstrapSession] = {}
+        self._retired_bootstrap_ids: deque[str] = deque(maxlen=500)
+        self.active_bridge_tokens: dict[str, str] = {}
+
+    def _retire_bootstrap(self, bootstrap_id: str) -> None:
+        self.pending_bootstraps.pop(bootstrap_id, None)
+        if bootstrap_id not in self._retired_bootstrap_ids:
+            self._retired_bootstrap_ids.append(bootstrap_id)
+
+    def _prune_bootstraps(self, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        for bid, entry in list(self.pending_bootstraps.items()):
+            if entry.claimed or ts >= entry.expires_at:
+                self._retire_bootstrap(bid)
+        while len(self.pending_bootstraps) >= BOOTSTRAP_MAX_PENDING:
+            oldest_id = next(iter(self.pending_bootstraps))
+            self._retire_bootstrap(oldest_id)
+
+    def _unique_pair_code(self) -> str:
+        active_pending_codes = {e.pair_code for e in self.pending_bootstraps.values()}
+        taken = set(self.bridges.keys()) | set(self.active_bridge_tokens.keys()) | active_pending_codes
+        for _ in range(64):
+            chars = "".join(secrets.choice(_PAIR_ALPHABET) for _ in range(6))
+            candidate = f"{chars[:3]}-{chars[3:]}"
+            if candidate not in taken:
+                return candidate
+        raise RuntimeError("Unable to allocate unique pair_code")
+
+    def create_bootstrap_session(self) -> BootstrapSession:
+        now = time.time()
+        self._prune_bootstraps(now)
+        bootstrap_id = secrets.token_urlsafe(12)
+        while bootstrap_id in self.pending_bootstraps or not _BOOTSTRAP_ID_RE.match(bootstrap_id):
+            bootstrap_id = secrets.token_urlsafe(12)
+        pair_code = self._unique_pair_code()
+        bridge_token = secrets.token_urlsafe(32)
+        entry = BootstrapSession(
+            bootstrap_id=bootstrap_id,
+            pair_code=pair_code,
+            bridge_token=bridge_token,
+            created_at=now,
+            expires_at=now + BOOTSTRAP_TTL_SECONDS,
+        )
+        self.pending_bootstraps[bootstrap_id] = entry
+        return entry
+
+    def get_valid_bootstrap(self, bootstrap_id: str) -> tuple[BootstrapSession | None, int]:
+        """Return (entry, 200) if active & unconsumed, else (None, 400|404|410)."""
+        if not _BOOTSTRAP_ID_RE.match(bootstrap_id):
+            return None, 400
+        entry = self.pending_bootstraps.get(bootstrap_id)
+        if entry is None:
+            if bootstrap_id in self._retired_bootstrap_ids:
+                return None, 410
+            return None, 404
+        if entry.claimed or time.time() >= entry.expires_at:
+            self._retire_bootstrap(bootstrap_id)
+            return None, 410
+        return entry, 200
+
+    def claim_bootstrap(self, bootstrap_id: str) -> tuple[BootstrapSession | None, int]:
+        """Atomically consume a bootstrap session and register SHA-256 of its bridge_token."""
+        entry, status = self.get_valid_bootstrap(bootstrap_id)
+        if entry is None:
+            return None, status
+        entry.claimed = True
+        self.active_bridge_tokens[entry.pair_code] = _hash_token(entry.bridge_token)
+        self._retire_bootstrap(bootstrap_id)
+        return entry, 200
+
+    def verify_bridge_auth(self, pair_code: str, provided_token: str) -> bool:
+        """Accept server admin BRIDGE_TOKEN OR claimed SHA-256 token matching pair_code."""
+        norm = normalize_pair_code(pair_code)
+        if not norm:
+            return False
+        token = provided_token.strip()
+        if self.bridge_token and token and hmac.compare_digest(token, self.bridge_token):
+            return True
+        expected_hash = self.active_bridge_tokens.get(norm)
+        if expected_hash is not None:
+            if not token:
+                return False
+            return hmac.compare_digest(_hash_token(token), expected_hash)
+        # Prevent cross-code token reuse even when server admin BRIDGE_TOKEN is unset
+        if token:
+            return False
+        pending_codes = {e.pair_code for e in self.pending_bootstraps.values()}
+        if norm in pending_codes:
+            return False
+        return not bool(self.bridge_token)
 
     def is_connected(self, pair_code: str | None) -> bool:
         norm = normalize_pair_code(pair_code)
@@ -655,41 +835,178 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             headers={"Content-Disposition": 'attachment; filename="local_bridge.py"'},
         )
 
+    _zip_cache: dict[str, Any] = {"key": None, "bytes": b""}
+
+    def _build_bridge_zip_bytes() -> bytes:
+        repo_root = Path(__file__).resolve().parent.parent
+        skip_parts = {
+            "__pycache__",
+            ".pytest_cache",
+            ".venv",
+            "dist",
+            "build",
+            "node_modules",
+            ".git",
+            "client",
+            "tests",
+        }
+        skip_names = {".env", ".env.local", ".env.production", "credentials.json"}
+        skip_suffixes = {".pyc", ".pyo", ".pem", ".key", ".sqlite", ".db"}
+
+        files: list[tuple[str, Path]] = []
+        for fname in ("local_bridge.py", "requirements-local.txt"):
+            fpath = repo_root / fname
+            if fpath.is_file():
+                files.append((fname, fpath))
+
+        orch_dir = repo_root / "orchestrator"
+        if orch_dir.is_dir():
+            for item in sorted(orch_dir.rglob("*.py")):
+                if not item.is_file():
+                    continue
+                if any(p in skip_parts or p.endswith(".egg-info") or p.startswith(".env") for p in item.parts):
+                    continue
+                if item.name in skip_names or item.suffix in skip_suffixes:
+                    continue
+                rel = str(item.relative_to(repo_root)).replace("\\", "/")
+                files.append((rel, item))
+
+        cache_key = tuple(
+            (rel, path.stat().st_mtime_ns, path.stat().st_size) for rel, path in files
+        )
+        if _zip_cache["key"] == cache_key and _zip_cache["bytes"]:
+            return _zip_cache["bytes"]
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for rel, path in files:
+                zf.write(path, arcname=rel)
+        raw = buf.getvalue()
+        _zip_cache["key"] = cache_key
+        _zip_cache["bytes"] = raw
+        return raw
+
+    @app.post("/api/bootstrap-session")
+    async def create_bootstrap_session(request: Request) -> JSONResponse:
+        entry = runtime.bridge_hub.create_bootstrap_session()
+        api_base_url = resolve_api_base_url(request)
+        return JSONResponse(
+            {
+                "bootstrap_id": entry.bootstrap_id,
+                "pair_code": entry.pair_code,
+                "expires_in_seconds": BOOTSTRAP_TTL_SECONDS,
+                "api_base_url": api_base_url,
+                "commands": build_bootstrap_commands(api_base_url, entry.bootstrap_id),
+            }
+        )
+
+    @app.post("/api/bootstrap-claim/{bootstrap_id}")
+    async def claim_bootstrap_session(bootstrap_id: str, request: Request) -> JSONResponse:
+        entry, status = runtime.bridge_hub.claim_bootstrap(bootstrap_id)
+        if entry is None:
+            detail = (
+                "Invalid bootstrap_id format"
+                if status == 400
+                else "Bootstrap session expired or already claimed"
+                if status == 410
+                else "Unknown bootstrap_id"
+            )
+            raise HTTPException(status_code=status, detail=detail)
+        api_base_url = resolve_api_base_url(request)
+        return JSONResponse(
+            {
+                "cloud_ws_url": http_to_ws_bridge_url(api_base_url),
+                "pair_code": entry.pair_code,
+                "bridge_token": entry.bridge_token,
+            }
+        )
+
     @app.get("/download/bridge.zip")
     async def download_bridge_bundle() -> StreamingResponse:
-        repo_root = Path(__file__).resolve().parent.parent
-        buf = io.BytesIO()
-        skip_parts = {"__pycache__", ".pytest_cache", ".venv", "dist", "build", "node_modules"}
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for fname in ("local_bridge.py", "requirements-local.txt"):
-                fpath = repo_root / fname
-                if fpath.is_file():
-                    zf.write(fpath, arcname=fname)
-            orch_dir = repo_root / "orchestrator"
-            if orch_dir.is_dir():
-                for item in orch_dir.rglob("*"):
-                    if not item.is_file():
-                        continue
-                    if any(p in skip_parts or p.endswith(".egg-info") for p in item.parts):
-                        continue
-                    if item.suffix == ".pyc":
-                        continue
-                    zf.write(item, arcname=str(item.relative_to(repo_root)).replace("\\", "/"))
-        buf.seek(0)
+        payload = _build_bridge_zip_bytes()
         return StreamingResponse(
-            buf,
+            io.BytesIO(payload),
             media_type="application/zip",
             headers={"Content-Disposition": 'attachment; filename="voiceos-bridge.zip"'},
         )
 
+    @app.get("/c/{bootstrap_id}.sh", response_class=PlainTextResponse)
+    async def bootstrap_shell_script(bootstrap_id: str, request: Request) -> PlainTextResponse:
+        entry, status = runtime.bridge_hub.get_valid_bootstrap(bootstrap_id)
+        if entry is None:
+            raise HTTPException(
+                status_code=status,
+                detail="Invalid, expired, or already claimed bootstrap session",
+            )
+        api_base_url = resolve_api_base_url(request)
+        sh_script = f"""#!/usr/bin/env sh
+set -eu
+
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1; then
+  echo "Error: Python 3.10+ is required. Install Python 3.10 or newer and re-run." >&2
+  exit 1
+fi
+
+DIR="$HOME/.voiceos"
+mkdir -p "$DIR"
+echo "Downloading VoiceOS local bridge..."
+curl -fsSL "{api_base_url}/download/bridge.zip" -o "$DIR/bridge.zip"
+unzip -oq "$DIR/bridge.zip" -d "$DIR"
+python3 -m pip install -q -r "$DIR/requirements-local.txt"
+echo "Connecting to Voice Command Center..."
+exec python3 "$DIR/local_bridge.py" --bootstrap "{entry.bootstrap_id}" --server "{api_base_url}"
+"""
+        return PlainTextResponse(sh_script, media_type="text/plain; charset=utf-8")
+
+    @app.get("/c/{bootstrap_id}", response_class=PlainTextResponse)
+    async def bootstrap_powershell_script(bootstrap_id: str, request: Request) -> PlainTextResponse:
+        entry, status = runtime.bridge_hub.get_valid_bootstrap(bootstrap_id)
+        if entry is None:
+            raise HTTPException(
+                status_code=status,
+                detail="Invalid, expired, or already claimed bootstrap session",
+            )
+        api_base_url = resolve_api_base_url(request)
+        ps_script = f"""$ErrorActionPreference = "Stop"
+
+$PyExe = $null
+$PyPrefix = @()
+if (Get-Command python -ErrorAction SilentlyContinue) {{
+    & python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
+    if ($LASTEXITCODE -eq 0) {{ $PyExe = "python" }}
+}}
+if (-not $PyExe -and (Get-Command py -ErrorAction SilentlyContinue)) {{
+    & py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
+    if ($LASTEXITCODE -eq 0) {{
+        $PyExe = "py"
+        $PyPrefix = @("-3")
+    }}
+}}
+if (-not $PyExe) {{
+    Write-Host "Python 3.10+ is required. Install it from https://www.python.org/downloads/ (check 'Add python.exe to PATH') and re-run." -ForegroundColor Red
+    exit 1
+}}
+
+$InstallDir = Join-Path $env:LOCALAPPDATA "VoiceOS"
+$ZipPath = Join-Path $InstallDir "bridge.zip"
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+Write-Host "Downloading VoiceOS local bridge from {api_base_url}..." -ForegroundColor Cyan
+Invoke-WebRequest -Uri "{api_base_url}/download/bridge.zip" -OutFile $ZipPath -UseBasicParsing
+Expand-Archive -Path $ZipPath -DestinationPath $InstallDir -Force
+
+Write-Host "Installing dependencies..." -ForegroundColor Cyan
+& $PyExe @PyPrefix -m pip install -q -r (Join-Path $InstallDir "requirements-local.txt")
+
+Write-Host "Connecting your laptop (pair code: {entry.pair_code})..." -ForegroundColor Green
+& $PyExe @PyPrefix (Join-Path $InstallDir "local_bridge.py") --bootstrap "{entry.bootstrap_id}" --server "{api_base_url}"
+"""
+        return PlainTextResponse(ps_script, media_type="text/plain; charset=utf-8")
+
     @app.get("/install.ps1", response_class=PlainTextResponse)
     async def install_powershell(request: Request, session: str = "") -> PlainTextResponse:
-        base_http = str(request.base_url).rstrip("/")
-        if "127.0.0.1" not in base_http and "localhost" not in base_http and base_http.startswith("http://"):
-            base_http = "https://" + base_http[len("http://"):]
-        ws_scheme = "wss://" if base_http.startswith("https://") else "ws://"
-        ws_host = base_http.split("://", 1)[1]
-        cloud_ws = f"{ws_scheme}{ws_host}/ws/bridge"
+        base_http = resolve_api_base_url(request)
+        cloud_ws = http_to_ws_bridge_url(base_http)
         clean_session = normalize_pair_code(session)
         session_arg = f' --session "{clean_session}"' if clean_session else ""
 
@@ -731,13 +1048,10 @@ Write-Host "VoiceOS Desktop Agent is running and paired!" -ForegroundColor Green
 
     @app.websocket("/ws/bridge")
     async def bridge_websocket(websocket: WebSocket) -> None:
-        query_token = websocket.query_params.get("token", "")
-        if runtime.bridge_hub.bridge_token and query_token != runtime.bridge_hub.bridge_token:
-            await websocket.close(code=1008, reason="Unauthorized bridge token")
-            return
-
+        query_token = websocket.query_params.get("token", "").strip()
         await websocket.accept()
         pair_code = ""
+        authenticated = False
         try:
             while True:
                 raw = await websocket.receive_text()
@@ -745,19 +1059,24 @@ Write-Host "VoiceOS Desktop Agent is running and paired!" -ForegroundColor Green
                 msg_type = str(data.get("type") or "").upper()
 
                 if msg_type == "BRIDGE_HELLO":
-                    hello_token = str(data.get("token") or query_token or "")
-                    if runtime.bridge_hub.bridge_token and hello_token != runtime.bridge_hub.bridge_token:
-                        await websocket.close(code=1008, reason="Unauthorized bridge token")
-                        return
-                    pair_code = normalize_pair_code(str(data.get("pair_code") or ""))
-                    if not pair_code:
+                    hello_token = str(data.get("token") or query_token or "").strip()
+                    candidate_code = normalize_pair_code(str(data.get("pair_code") or ""))
+                    if not candidate_code:
                         await websocket.close(code=1008, reason="Missing pair_code in BRIDGE_HELLO")
                         return
+                    if not runtime.bridge_hub.verify_bridge_auth(candidate_code, hello_token):
+                        await websocket.close(code=1008, reason="Unauthorized bridge token")
+                        return
+                    pair_code = candidate_code
+                    authenticated = True
                     session = await runtime.bridge_hub.attach(pair_code, websocket)
                     session.indexed_apps = int(data.get("indexed_apps") or 0)
                     session.client_platform = str(data.get("platform") or "win32")
                     await runtime.bridge_hub._notify_status(pair_code)
                     logger.info("Bridge attached for pair_code=%s (%d apps)", pair_code, session.indexed_apps)
+                elif not authenticated:
+                    await websocket.close(code=1008, reason="BRIDGE_HELLO required")
+                    return
                 elif msg_type in {"BRIDGE_STEP_RESULT", "BRIDGE_FOREGROUND"} and pair_code:
                     exec_id = str(data.get("exec_id") or "")
                     if exec_id:

@@ -541,4 +541,192 @@ def test_install_ps1_bridge_zip_and_voiceos_uri() -> None:
         assert body["local_bridge_connected"] is False
 
 
+def test_per_visitor_bootstrap_lifecycle_and_ws_auth(monkeypatch: Any) -> None:
+    """Verify bootstrap creation, single-use claim, dynamic scripts, and /ws/bridge per-code token enforcement."""
+    from starlette.websockets import WebSocketDisconnect as StarletteWsDisconnect
+    from orchestrator.cloud_server import create_cloud_app
+
+    monkeypatch.setenv("BRIDGE_TOKEN", "master-admin-secret-999")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://bl-agent.onrender.com")
+    cloud_app = create_cloud_app()
+
+    with TestClient(cloud_app) as client:
+        # 1. Two calls return distinct bootstrap_id + pair_code and never expose master secret
+        r1 = client.post("/api/bootstrap-session")
+        r2 = client.post("/api/bootstrap-session")
+        assert r1.status_code == 200 and r2.status_code == 200
+        b1, b2 = r1.json(), r2.json()
+
+        assert b1["bootstrap_id"] != b2["bootstrap_id"]
+        assert b1["pair_code"] != b2["pair_code"]
+        assert b1["expires_in_seconds"] == 600
+        assert b1["api_base_url"] == "https://bl-agent.onrender.com"
+        assert "bridge_token" not in b1
+        assert "master-admin-secret-999" not in r1.text
+
+        # 2. Dynamic /c/{id} and /c/{id}.sh return scripts without raw secrets and validate IDs
+        ps1 = client.get(f"/c/{b1['bootstrap_id']}")
+        sh1 = client.get(f"/c/{b1['bootstrap_id']}.sh")
+        assert ps1.status_code == 200
+        assert sh1.status_code == 200
+        assert f"--bootstrap \"{b1['bootstrap_id']}\"" in ps1.text
+        assert f"--bootstrap \"{b1['bootstrap_id']}\"" in sh1.text
+        assert "master-admin-secret-999" not in ps1.text
+        assert "master-admin-secret-999" not in sh1.text
+
+        assert client.get("/c/bad!id").status_code == 400
+        assert client.get("/c/bad!id.sh").status_code == 400
+        assert client.get("/c/unknownBootstrap99").status_code == 404
+        assert client.post("/api/bootstrap-claim/bad!id").status_code == 400
+        assert client.post("/api/bootstrap-claim/unknownBootstrap99").status_code == 404
+
+        # 3. First claim succeeds (200) and mints per-bridge token; second claim & scripts return 410
+        claim1 = client.post(f"/api/bootstrap-claim/{b1['bootstrap_id']}")
+        assert claim1.status_code == 200
+        c1 = claim1.json()
+        assert c1["pair_code"] == b1["pair_code"]
+        assert c1["cloud_ws_url"] == "wss://bl-agent.onrender.com/ws/bridge"
+        assert c1["bridge_token"]
+        assert c1["bridge_token"] != "master-admin-secret-999"
+        assert c1["bridge_token"] not in ps1.text
+        assert c1["bridge_token"] not in sh1.text
+
+        assert client.post(f"/api/bootstrap-claim/{b1['bootstrap_id']}").status_code == 410
+        assert client.get(f"/c/{b1['bootstrap_id']}").status_code == 410
+        assert client.get(f"/c/{b1['bootstrap_id']}.sh").status_code == 410
+
+        # Expired entry also yields 410 on claim & script
+        entry2 = cloud_app.state.runtime.bridge_hub.pending_bootstraps[b2["bootstrap_id"]]
+        entry2.expires_at = entry2.created_at - 5
+        assert client.get(f"/c/{b2['bootstrap_id']}").status_code == 410
+        assert client.post(f"/api/bootstrap-claim/{b2['bootstrap_id']}").status_code == 410
+
+        # 4. /ws/bridge accepts claimed token ONLY for matching pair_code; rejects cross-code reuse
+        with pytest.raises(StarletteWsDisconnect):
+            with client.websocket_connect("/ws/bridge") as bad_ws:
+                bad_ws.send_json(
+                    {
+                        "type": "BRIDGE_HELLO",
+                        "pair_code": "ZZZ-888",
+                        "token": c1["bridge_token"],
+                    }
+                )
+                bad_ws.receive_text()
+
+        # Matching pair_code with claimed token connects cleanly
+        with client.websocket_connect("/ws/bridge") as ok_ws:
+            ok_ws.send_json(
+                {
+                    "type": "BRIDGE_HELLO",
+                    "pair_code": c1["pair_code"],
+                    "token": c1["bridge_token"],
+                    "indexed_apps": 42,
+                }
+            )
+            assert client.get("/health").json()["active_bridges"] == 1
+
+        # Admin master BRIDGE_TOKEN also continues to work
+        with client.websocket_connect("/ws/bridge?token=master-admin-secret-999") as admin_ws:
+            admin_ws.send_json(
+                {
+                    "type": "BRIDGE_HELLO",
+                    "pair_code": "ADM-001",
+                    "indexed_apps": 10,
+                }
+            )
+            assert client.get("/health").json()["active_bridges"] == 1
+
+
+def test_bridge_zip_isolated_import_and_exclusions(tmp_path: Path) -> None:
+    """Verify /download/bridge.zip excludes secrets/frontend and imports cleanly in isolation."""
+    import io
+    import subprocess
+    import sys
+    import zipfile
+    from orchestrator.cloud_server import create_cloud_app
+
+    cloud_app = create_cloud_app()
+    with TestClient(cloud_app) as client:
+        zip_resp = client.get("/download/bridge.zip")
+        assert zip_resp.status_code == 200
+        extract_dir = tmp_path / "extracted"
+        extract_dir.mkdir()
+        with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+            names = set(zf.namelist())
+            assert "local_bridge.py" in names
+            assert "requirements-local.txt" in names
+            assert not any(
+                n.startswith(("client/", "tests/", ".git/")) or ".env" in n
+                for n in names
+            )
+            zf.extractall(extract_dir)
+
+    proc = subprocess.run(
+        [sys.executable, "-c", "import local_bridge; assert hasattr(local_bridge, 'claim_bootstrap_session')"],
+        cwd=str(extract_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_local_bridge_bootstrap_claim_and_config_precedence(monkeypatch: Any, tmp_path: Path) -> None:
+    """Verify local_bridge URI parsing, env vs saved config precedence, and 410 claim error."""
+    import io
+    import json
+    import urllib.error
+    from local_bridge import (
+        claim_bootstrap_session,
+        parse_voiceos_bootstrap_uri,
+        resolve_connection_settings,
+        write_bridge_config,
+    )
+
+    bid, srv, sess, cloud = parse_voiceos_bootstrap_uri(
+        "voiceos://pair?bootstrap=abcDEF123456&server=https%3A%2F%2Fbl-agent.onrender.com"
+    )
+    assert bid == "abcDEF123456"
+    assert srv == "https://bl-agent.onrender.com"
+    assert sess is None and cloud is None
+
+    cfg = tmp_path / ".voiceos_bridge.json"
+    write_bridge_config(
+        {
+            "cloud_ws_url": "wss://saved.example/ws/bridge",
+            "pair_code": "SAV-123",
+            "bridge_token": "saved-tok-123",
+        },
+        cfg,
+    )
+    ws_url, tok, code = resolve_connection_settings(config_path=cfg)
+    assert ws_url == "wss://saved.example/ws/bridge"
+    assert tok == "saved-tok-123"
+    assert code == "SAV-123"
+
+    # Explicit env vars take precedence over ~/.voiceos_bridge.json
+    monkeypatch.setenv("CLOUD_WS_URL", "wss://env.example/ws/bridge")
+    monkeypatch.setenv("BRIDGE_TOKEN", "env-tok-999")
+    monkeypatch.setenv("PAIR_CODE", "ENV-777")
+    ws_url2, tok2, code2 = resolve_connection_settings(config_path=cfg)
+    assert ws_url2 == "wss://env.example/ws/bridge"
+    assert tok2 == "env-tok-999"
+    assert code2 == "ENV-777"
+
+    # 410 claim raises actionable user message
+    def _raise_410(*_args: Any, **_kwargs: Any) -> Any:
+        raise urllib.error.HTTPError(
+            url="https://bl-agent.onrender.com/api/bootstrap-claim/expired1234",
+            code=410,
+            msg="Gone",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(b""),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", _raise_410)
+    with pytest.raises(RuntimeError, match="Generate Fresh Command"):
+        claim_bootstrap_session("expired1234", "https://bl-agent.onrender.com", config_path=cfg)
+
+
+
 

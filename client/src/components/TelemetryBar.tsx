@@ -86,10 +86,10 @@ export function TelemetryBar({
   const [pairInput, setPairInput] = useState(state.pairCode);
 
   useEffect(() => {
-    if (state.pairCode && !pairInput) {
+    if (state.pairCode) {
       setPairInput(state.pairCode);
     }
-  }, [state.pairCode, pairInput]);
+  }, [state.pairCode]);
 
   const geminiTone =
     state.telemetry.geminiLive === "connected"

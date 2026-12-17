@@ -1,4 +1,4 @@
-"""Local Windows bridge daemon connecting the multi-user cloud orchestrator to UniversalExecutor."""
+"""Local desktop bridge daemon connecting the multi-user cloud orchestrator to UniversalExecutor."""
 
 from __future__ import annotations
 
@@ -10,7 +10,10 @@ import os
 import re
 import secrets
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import websockets
@@ -32,6 +35,7 @@ logger = logging.getLogger("local_bridge")
 
 PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DEFAULT_CONFIG_PATH = Path.home() / ".voiceos_bridge.json"
+DEFAULT_CLOUD_HTTP_URL = "https://bl-agent.onrender.com"
 DEFAULT_CLOUD_WS_URL = "wss://bl-agent.onrender.com/ws/bridge"
 _PAIR_CLEAN_RE = re.compile(r"[^A-Z0-9]")
 
@@ -43,20 +47,64 @@ def normalize_pair_code(raw: str | None) -> str:
     return cleaned
 
 
-def _resolve_default_server() -> str:
-    if os.environ.get("CLOUD_WS_URL"):
-        return os.environ["CLOUD_WS_URL"].strip()
-    if bridge_defaults is not None and getattr(bridge_defaults, "CLOUD_WS_URL", ""):
-        return str(bridge_defaults.CLOUD_WS_URL).strip()
-    return DEFAULT_CLOUD_WS_URL
+def normalize_http_server_url(raw: str | None) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return DEFAULT_CLOUD_HTTP_URL
+    if val.startswith("wss://"):
+        val = "https://" + val[len("wss://") :]
+    elif val.startswith("ws://"):
+        val = "http://" + val[len("ws://") :]
+    elif not val.startswith(("http://", "https://")):
+        val = f"https://{val}"
+    val = val.rstrip("/")
+    for suffix in ("/ws/bridge", "/ws/client", "/ws"):
+        if val.endswith(suffix):
+            val = val[: -len(suffix)]
+            break
+    return val.rstrip("/") or DEFAULT_CLOUD_HTTP_URL
 
 
-def _resolve_default_token() -> str:
-    if os.environ.get("BRIDGE_TOKEN"):
-        return os.environ["BRIDGE_TOKEN"].strip()
-    if bridge_defaults is not None and getattr(bridge_defaults, "BRIDGE_TOKEN", ""):
-        return str(bridge_defaults.BRIDGE_TOKEN).strip()
-    return ""
+def normalize_ws_bridge_url(raw: str | None) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return DEFAULT_CLOUD_WS_URL
+    if val.startswith("https://"):
+        val = "wss://" + val[len("https://") :]
+    elif val.startswith("http://"):
+        val = "ws://" + val[len("http://") :]
+    elif not val.startswith(("ws://", "wss://")):
+        val = f"wss://{val}"
+    val = val.rstrip("/")
+    if not val.endswith("/ws/bridge"):
+        if val.endswith("/ws"):
+            val = f"{val}/bridge"
+        else:
+            val = f"{val}/ws/bridge"
+    return val
+
+
+def read_bridge_config(config_path: Path | None = None) -> dict[str, Any]:
+    target = config_path or DEFAULT_CONFIG_PATH
+    if not target.is_file():
+        return {}
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_bridge_config(data: dict[str, Any], config_path: Path | None = None) -> Path:
+    target = config_path or DEFAULT_CONFIG_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    if sys.platform != "win32":
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+    return target
 
 
 def generate_pair_code() -> str:
@@ -70,39 +118,132 @@ def load_or_create_pair_code(
     override_code: str | None = None,
 ) -> str:
     """Load persistent pairing code from ~/.voiceos_bridge.json or save override/new code."""
-    target = config_path or DEFAULT_CONFIG_PATH
+    existing_cfg = read_bridge_config(config_path)
     if override_code and override_code.strip():
         norm = normalize_pair_code(override_code)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps({"pair_code": norm}, indent=2), encoding="utf-8")
+        write_bridge_config({**existing_cfg, "pair_code": norm}, config_path)
         return norm
 
-    if target.is_file():
-        try:
-            data = json.loads(target.read_text(encoding="utf-8"))
-            existing = normalize_pair_code(str(data.get("pair_code") or ""))
-            if existing:
-                return existing
-        except Exception:
-            pass
+    existing = normalize_pair_code(str(existing_cfg.get("pair_code") or ""))
+    if existing:
+        return existing
 
     code = generate_pair_code()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps({"pair_code": code}, indent=2), encoding="utf-8")
+    write_bridge_config({**existing_cfg, "pair_code": code}, config_path)
     return code
+
+
+def resolve_connection_settings(
+    *,
+    cli_server: str = "",
+    cli_token: str = "",
+    cli_session: str = "",
+    config_path: Path | None = None,
+) -> tuple[str, str, str]:
+    """Resolve (ws_server_url, token, pair_code) honoring CLI -> env -> ~/.voiceos_bridge.json -> defaults."""
+    saved = read_bridge_config(config_path)
+
+    env_server = os.environ.get("CLOUD_WS_URL", "").strip()
+    saved_server = str(saved.get("cloud_ws_url") or "").strip()
+    default_baked_server = (
+        str(bridge_defaults.CLOUD_WS_URL).strip()
+        if bridge_defaults is not None and getattr(bridge_defaults, "CLOUD_WS_URL", "")
+        else ""
+    )
+    server_url = normalize_ws_bridge_url(
+        cli_server.strip() or env_server or saved_server or default_baked_server or DEFAULT_CLOUD_WS_URL
+    )
+
+    env_token = os.environ.get("BRIDGE_TOKEN", "").strip()
+    saved_token = str(saved.get("bridge_token") or "").strip()
+    default_baked_token = (
+        str(bridge_defaults.BRIDGE_TOKEN).strip()
+        if bridge_defaults is not None and getattr(bridge_defaults, "BRIDGE_TOKEN", "")
+        else ""
+    )
+    token = cli_token.strip() or env_token or saved_token or default_baked_token or ""
+
+    env_pair = os.environ.get("PAIR_CODE", "").strip()
+    override_pair = cli_session.strip() or env_pair or None
+    pair_code = load_or_create_pair_code(config_path, override_code=override_pair)
+    return server_url, token, pair_code
+
+
+def claim_bootstrap_session(
+    bootstrap_id: str,
+    server_url: str,
+    *,
+    config_path: Path | None = None,
+    timeout_s: float = 15.0,
+) -> tuple[str, str, str]:
+    """Claim a single-use bootstrap token via stdlib urllib and persist credentials locally."""
+    base_http = normalize_http_server_url(server_url)
+    claim_url = f"{base_http}/api/bootstrap-claim/{bootstrap_id.strip()}"
+    req = urllib.request.Request(
+        claim_url,
+        data=b"",
+        method="POST",
+        headers={"Accept": "application/json", "User-Agent": "VoiceOS-Bridge/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 410:
+            raise RuntimeError(
+                "This bootstrap link has expired or has already been used. "
+                "Click 'Generate Fresh Command' in the web dashboard and run the new command."
+            ) from exc
+        if exc.code in {400, 404}:
+            raise RuntimeError(
+                f"Bootstrap session '{bootstrap_id}' is invalid or unknown (HTTP {exc.code}). "
+                "Click 'Generate Fresh Command' in the web dashboard."
+            ) from exc
+        raise RuntimeError(f"Bootstrap claim failed with HTTP {exc.code}: {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Unable to reach cloud server at {base_http}: {exc.reason}") from exc
+
+    cloud_ws_url = normalize_ws_bridge_url(str(payload.get("cloud_ws_url") or base_http))
+    pair_code = normalize_pair_code(str(payload.get("pair_code") or ""))
+    bridge_token = str(payload.get("bridge_token") or "").strip()
+    if not pair_code or not bridge_token:
+        raise RuntimeError("Bootstrap response was incomplete (missing pair_code or bridge_token).")
+
+    existing_cfg = read_bridge_config(config_path)
+    write_bridge_config(
+        {
+            **existing_cfg,
+            "cloud_ws_url": cloud_ws_url,
+            "pair_code": pair_code,
+            "bridge_token": bridge_token,
+        },
+        config_path,
+    )
+    return cloud_ws_url, pair_code, bridge_token
 
 
 def parse_voiceos_uri(uri: str) -> tuple[str | None, str | None]:
     """Parse voiceos://pair?session=XXX-XXX&cloud=wss://... into (session_id, cloud_url)."""
+    _bootstrap, _server, session, cloud = parse_voiceos_bootstrap_uri(uri)
+    return session, cloud
+
+
+def parse_voiceos_bootstrap_uri(uri: str) -> tuple[str | None, str | None, str | None, str | None]:
+    """Parse voiceos://pair URIs supporting either bootstrap+server or session+cloud."""
     parsed = urlparse(uri.strip())
     if parsed.scheme.lower() != "voiceos":
-        return None, None
+        return None, None, None, None
     qs = parse_qs(parsed.query)
+    raw_bootstrap = (qs.get("bootstrap") or [""])[0].strip()
+    raw_server = (qs.get("server") or [""])[0].strip()
     raw_session = (qs.get("session") or qs.get("pair_code") or [""])[0]
-    raw_cloud = (qs.get("cloud") or [""])[0]
-    session = normalize_pair_code(raw_session) if raw_session else None
-    cloud = raw_cloud.strip() if raw_cloud else None
-    return session, cloud
+    raw_cloud = (qs.get("cloud") or [""])[0].strip()
+    return (
+        raw_bootstrap or None,
+        raw_server or None,
+        normalize_pair_code(raw_session) if raw_session else None,
+        raw_cloud or None,
+    )
 
 
 def register_voiceos_protocol(executable_command: str | None = None) -> bool:
@@ -129,8 +270,10 @@ def register_voiceos_protocol(executable_command: str | None = None) -> bool:
 def print_pairing_banner(pair_code: str, server_url: str) -> None:
     border = "=" * 74
     print(f"\n{border}")
-    print(f"  Your Laptop Pairing Code: {pair_code} (Enter this code in the web dashboard)")
+    print(f"  Your Laptop Pairing Code: {pair_code} (Auto-paired in dashboard)")
     print(f"  Cloud Bridge Server:      {server_url}")
+    if sys.platform != "win32":
+        print(f"  Platform Notice:          Running on {sys.platform}; full desktop/window automation requires Windows.")
     print(f"{border}\n", flush=True)
 
 
@@ -151,8 +294,8 @@ async def run_bridge(
         extra_dirs=settings.extra_app_dir_paths,
         match_threshold=settings.app_match_threshold,
     )
-    count = await app_indexer.build_index(include_system_scan=True)
-    logger.info("Indexed %d local applications (pair_code=%s)", count, pair_code)
+    count = await app_indexer.build_index(include_system_scan=(sys.platform == "win32"))
+    logger.info("Indexed %d local applications (pair_code=%s, platform=%s)", count, pair_code, sys.platform)
 
     executor = UniversalExecutor(
         interrupt_bus=interrupt_bus,
@@ -170,6 +313,7 @@ async def run_bridge(
         sep = "&" if "?" in server_url else "?"
         connect_url = f"{server_url}{sep}{urlencode({'token': token})}"
 
+    backoff_s = 2.0
     while True:
         try:
             logger.info("Connecting to cloud bridge at %s ...", server_url)
@@ -185,9 +329,10 @@ async def run_bridge(
                         }
                     )
                 )
+                backoff_s = 2.0
                 logger.info("Connected! Laptop '%s' is online and awaiting commands.", pair_code)
 
-                async def _handle_step(payload: dict) -> None:
+                async def _handle_step(payload: dict[str, Any]) -> None:
                     exec_id = str(payload.get("exec_id") or "")
                     wait_for_window = str(payload.get("wait_for_window") or "").strip()
                     call = ToolCallRequest.model_validate(payload["call"])
@@ -250,31 +395,37 @@ async def run_bridge(
                         interrupt_bus.register_task(asyncio.create_task(_handle_step(msg)))
 
         except (OSError, websockets.WebSocketException) as exc:
-            logger.warning("Bridge connection closed (%s); retrying in 2s...", exc)
-            await asyncio.sleep(2.0)
+            logger.warning("Bridge connection closed (%s); retrying in %.1fs...", exc, backoff_s)
+            await asyncio.sleep(backoff_s)
+            backoff_s = min(backoff_s * 1.5, 15.0)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Local Windows execution bridge for Voice Computer-Use Agent")
+    parser = argparse.ArgumentParser(description="Local execution bridge for Voice Computer-Use Agent")
     parser.add_argument(
         "--server",
-        default=_resolve_default_server(),
-        help="Cloud orchestrator bridge WebSocket URL (default: wss://bl-agent.onrender.com/ws/bridge)",
+        default="",
+        help="Cloud orchestrator base HTTP or bridge WebSocket URL (default: https://bl-agent.onrender.com)",
+    )
+    parser.add_argument(
+        "--bootstrap",
+        default="",
+        help="Single-use bootstrap session ID generated by the web dashboard",
     )
     parser.add_argument(
         "--token",
-        default=_resolve_default_token(),
-        help="Optional shared BRIDGE_TOKEN secret",
+        default="",
+        help="Optional admin or per-bridge token",
     )
     parser.add_argument(
         "--session",
         default="",
-        help="Explicit pairing session ID (e.g. A7X-92K) to pair automatically",
+        help="Explicit pairing session ID (e.g. A7X-92K)",
     )
     parser.add_argument(
         "--uri",
         default="",
-        help="Custom voiceos://pair?session=...&cloud=... URI passed by OS protocol handler",
+        help="Custom voiceos://pair?... URI passed by OS protocol handler",
     )
     parser.add_argument(
         "--register-protocol",
@@ -289,16 +440,41 @@ def main() -> None:
         print("Registered voiceos:// protocol handler." if ok else "Protocol registration skipped (Windows only).")
         return
 
-    server_url = args.server
-    session_id = args.session.strip() or None
-    if args.uri:
-        uri_session, uri_cloud = parse_voiceos_uri(args.uri)
-        if uri_session:
-            session_id = uri_session
-        if uri_cloud:
-            server_url = uri_cloud
+    bootstrap_id = args.bootstrap.strip()
+    server_arg = args.server.strip()
+    session_arg = args.session.strip()
+    token_arg = args.token.strip()
 
-    asyncio.run(run_bridge(server_url, args.token, session_override=session_id))
+    if args.uri:
+        uri_bootstrap, uri_server, uri_session, uri_cloud = parse_voiceos_bootstrap_uri(args.uri)
+        if uri_bootstrap:
+            bootstrap_id = uri_bootstrap
+        if uri_server:
+            server_arg = uri_server
+        if uri_session and not session_arg:
+            session_arg = uri_session
+        if uri_cloud and not server_arg:
+            server_arg = uri_cloud
+
+    if bootstrap_id:
+        try:
+            cloud_ws, claimed_pair_code, claimed_token = claim_bootstrap_session(
+                bootstrap_id,
+                server_arg or DEFAULT_CLOUD_HTTP_URL,
+            )
+            logger.info("Claimed bootstrap session -> pair_code=%s", claimed_pair_code)
+            asyncio.run(run_bridge(cloud_ws, claimed_token, session_override=claimed_pair_code))
+        except RuntimeError as exc:
+            print(f"\n[VoiceOS Bootstrap Error] {exc}", file=sys.stderr)
+            sys.exit(1)
+        return
+
+    server_url, token, pair_code = resolve_connection_settings(
+        cli_server=server_arg,
+        cli_token=token_arg,
+        cli_session=session_arg,
+    )
+    asyncio.run(run_bridge(server_url, token, session_override=pair_code))
 
 
 if __name__ == "__main__":
