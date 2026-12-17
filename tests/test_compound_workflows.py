@@ -724,8 +724,80 @@ def test_local_bridge_bootstrap_claim_and_config_precedence(monkeypatch: Any, tm
         )
 
     monkeypatch.setattr("urllib.request.urlopen", _raise_410)
-    with pytest.raises(RuntimeError, match="Generate Fresh Command"):
+    with pytest.raises(RuntimeError, match="fresh link"):
         claim_bootstrap_session("expired1234", "https://bl-agent.onrender.com", config_path=cfg)
+
+
+@pytest.mark.asyncio
+async def test_beamleap_desktop_packaging_consent_ipc_and_capabilities(tmp_path: Path) -> None:
+    """Verify beamleap:// URI, consent persistence, single-instance IPC, icons, and OS capabilities."""
+    import yaml
+    from local_bridge import (
+        BridgeRuntimeController,
+        _start_single_instance_ipc,
+        create_tray_icon_image,
+        ensure_desktop_consent,
+        parse_voiceos_bootstrap_uri,
+        read_bridge_config,
+        reset_desktop_consent,
+        try_forward_to_running_instance,
+    )
+    from orchestrator.executors.platform_adapters import detect_platform_capabilities
+
+    bid, srv, sess, cloud = parse_voiceos_bootstrap_uri(
+        "beamleap://pair?bootstrap=bootXYZ987654&server=https%3A%2F%2Fbl-agent.onrender.com"
+    )
+    assert bid == "bootXYZ987654"
+    assert srv == "https://bl-agent.onrender.com"
+    assert sess is None and cloud is None
+
+    # Consent prompt persistence + reset
+    cfg = tmp_path / "bridge_config.json"
+    assert ensure_desktop_consent(cfg, prompt_fn=lambda: False) is False
+    assert ensure_desktop_consent(cfg, prompt_fn=lambda: True) is True
+    assert read_bridge_config(cfg).get("desktop_consent") is True
+    reset_desktop_consent(cfg)
+    assert "desktop_consent" not in read_bridge_config(cfg)
+
+    # Single-instance loopback IPC forwarding
+    ipc_file = tmp_path / "bridge_ipc.json"
+    ctrl = BridgeRuntimeController(
+        server_url="wss://bl-agent.onrender.com/ws/bridge",
+        token="tok",
+        pair_code="OLD-111",
+        config_path=cfg,
+        ipc_path=ipc_file,
+    )
+    ipc_srv, _ = await _start_single_instance_ipc(ctrl)
+    try:
+        forwarded = await asyncio.to_thread(
+            try_forward_to_running_instance,
+            {"uri": "beamleap://pair?session=NEW-222&cloud=wss%3A%2F%2Fcustom.example%2Fws%2Fbridge"},
+            ipc_path=ipc_file,
+        )
+        assert forwarded is True
+        assert ctrl.pair_code == "NEW-222"
+        assert ctrl.server_url == "wss://custom.example/ws/bridge"
+    finally:
+        if ipc_srv is not None:
+            ipc_srv.close()
+            await ipc_srv.wait_closed()
+
+    # Tray icon generation and cross-platform capabilities report
+    tray_img = create_tray_icon_image(connected=True)
+    assert tray_img.size == (64, 64)
+    caps = detect_platform_capabilities()
+    assert {"os", "display_server", "app_launch", "url_open", "volume_control", "input_automation", "guidance"} <= set(caps.keys())
+
+    # Validate PyInstaller spec syntax & GitHub Actions workflow YAML without embedded secrets
+    repo_root = Path(__file__).resolve().parent.parent
+    spec_text = (repo_root / "installer" / "beamleap_agent.spec").read_text(encoding="utf-8")
+    compile(spec_text, "installer/beamleap_agent.spec", "exec")
+    wf_text = (repo_root / ".github" / "workflows" / "build-desktop.yml").read_text(encoding="utf-8")
+    wf_data = yaml.safe_load(wf_text)
+    assert "jobs" in wf_data and {"build-windows", "build-macos", "build-linux", "release"} <= set(wf_data["jobs"].keys())
+    assert "BRIDGE_TOKEN" not in spec_text and "BRIDGE_TOKEN" not in wf_text
+
 
 
 

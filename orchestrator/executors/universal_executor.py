@@ -34,6 +34,10 @@ from orchestrator.core.event_types import (
 from orchestrator.core.interrupt_bus import InterruptBus, OperationAbortedError
 from orchestrator.core.state_machine import AgentStateMachine
 from orchestrator.executors.base_executor import BaseExecutor
+from orchestrator.executors.platform_adapters import (
+    launch_posix_app,
+    run_posix_system_volume,
+)
 from orchestrator.executors.window_manager import WindowManager
 from orchestrator.security.permission_gate import EmitCallback, PermissionGate
 
@@ -295,11 +299,10 @@ class WindowsPlatformAdapter:
                 except OSError as exc:
                     logger.warning("Failed to launch %s: %s", target, exc)
                     return False
-        try:
-            subprocess.Popen([target])
-            return True
-        except OSError:
-            return False
+        ok, _msg = launch_posix_app(
+            entry.name if target.lower().endswith(".exe") else target
+        )
+        return ok
 
     def open_url_default_browser(self, url: str) -> bool:
         return webbrowser.open(url, new=2)
@@ -510,6 +513,21 @@ class UniversalExecutor(BaseExecutor):
                 active_window_title=fg_title,
                 emit=emit,
             )
+
+        if (
+            sys.platform != "win32"
+            and isinstance(self.platform, Win32OSPlatform)
+            and action in {"volume_up", "volume_down", "volume_set", "mute", "unmute"}
+        ):
+            ok, detail = await self.run_blocking_checked(
+                run_posix_system_volume,
+                action,
+                value,
+                expected_generation=gen,
+            )
+            if not ok:
+                raise RuntimeError(detail)
+            return {"action": action, "detail": detail}
 
         # Volume & Media keys use fast, thread-safe Win32 virtual key events
         if action == "volume_up":

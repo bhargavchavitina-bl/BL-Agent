@@ -1,0 +1,163 @@
+name: Build Desktop Installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-local.txt pyinstaller
+
+      - name: Generate icons & verify spec cleanly
+        shell: pwsh
+        run: |
+          python installer/generate_icons.py
+          pyinstaller --clean --noconfirm installer/beamleap_agent.spec
+
+      - name: Build per-user Inno Setup installer
+        shell: pwsh
+        run: |
+          $Iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $Iscc) {
+            choco install innosetup -y --no-progress
+          }
+          $IsccPath = if ($Iscc) { $Iscc.Source } else { "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $IsccPath installer/BeamLeap.iss
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item dist/BeamLeap-Setup.exe release/BeamLeap-Setup-Windows.exe -Force
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeamLeap-Setup-Windows
+          path: release/BeamLeap-Setup-Windows.exe
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install -r requirements-local.txt pyinstaller
+
+      - name: Generate icons & build macOS .app bundle
+        run: |
+          python3 installer/generate_icons.py
+          pyinstaller --clean --noconfirm installer/beamleap_agent.spec
+
+      - name: Package macOS DMG
+        run: |
+          mkdir -p release
+          hdiutil create -volname "BeamLeap" -srcfolder dist/BeamLeap-Agent.app -ov -format UDZO release/BeamLeap-macOS-arm64.dmg
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeamLeap-macOS-arm64
+          path: release/BeamLeap-macOS-arm64.dmg
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system tray & Tk dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk libayatana-appindicator3-dev libgtk-3-dev fuse libfuse2
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install -r requirements-local.txt pyinstaller
+
+      - name: Generate icons & build Linux binary
+        run: |
+          python3 installer/generate_icons.py
+          pyinstaller --clean --noconfirm installer/beamleap_agent.spec
+
+      - name: Package Linux AppImage (with tarball fallback)
+        run: |
+          mkdir -p release BeamLeap.AppDir/usr/bin
+          cp -r dist/BeamLeap-Agent/* BeamLeap.AppDir/usr/bin/
+          cp assets/icon.png BeamLeap.AppDir/beamleap.png
+          cat > BeamLeap.AppDir/BeamLeap.desktop << 'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=BeamLeap
+          Exec=BeamLeap-Agent %u
+          Icon=beamleap
+          Categories=Utility;
+          MimeType=x-scheme-handler/beamleap;
+          Terminal=false
+          EOF
+          cat > BeamLeap.AppDir/AppRun << 'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/BeamLeap-Agent" "$@"
+          EOF
+          chmod +x BeamLeap.AppDir/AppRun
+
+          APPIMAGETOOL_URL="https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"
+          if curl -fsSL "$APPIMAGETOOL_URL" -o appimagetool && chmod +x appimagetool; then
+            ARCH=x86_64 ./appimagetool --appimage-extract-and-run BeamLeap.AppDir release/BeamLeap-Linux-x86_64.AppImage
+          else
+            echo "appimagetool unavailable; creating portable tar.gz fallback"
+            tar -czf release/BeamLeap-Linux-x86_64.tar.gz -C dist BeamLeap-Agent
+          fi
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeamLeap-Linux-x86_64
+          path: release/BeamLeap-Linux-x86_64.*
+
+  release:
+    needs: [build-windows, build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-artifacts/*
+          generate_release_notes: true

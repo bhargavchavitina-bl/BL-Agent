@@ -1,10 +1,12 @@
-# Local execution dependencies for local_bridge.py and UniversalExecutor
+# Local desktop agent dependencies for BeamLeap compiled & local execution
 websockets>=14.0
 pydantic>=2.9.0
 pydantic-settings>=2.6.0
 python-dotenv>=1.0.1
 rapidfuzz>=3.10.0
 playwright>=1.49.0
+pystray>=0.19.5
+Pillow>=10.0.0
 
 # Windows-only desktop/audio/UI automation packages
 pynput>=1.7.7; sys_platform == "win32"

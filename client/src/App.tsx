@@ -6,7 +6,7 @@ import { VadDetector } from "./audio/vadDetector";
 import { CapabilitiesDeck } from "./components/CapabilitiesDeck";
 import { ConnectLaptopModal } from "./components/ConnectLaptopModal";
 import { GuardrailPanel } from "./components/GuardrailPanel";
-import { OpenNotificationToast, type ToastNotice } from "./components/OpenNotificationToast";
+import { OpenNotificationToast } from "./components/OpenNotificationToast";
 import { PermissionModal } from "./components/PermissionModal";
 import { StartupLoader } from "./components/StartupLoader";
 import { TaskTimeline } from "./components/TaskTimeline";
@@ -14,7 +14,6 @@ import { TelemetryBar } from "./components/TelemetryBar";
 import { TranscriptPanel } from "./components/TranscriptPanel";
 import { VoiceHudController } from "./components/VoiceHudController";
 import {
-  copyTextToClipboard,
   resolveApiBaseUrl,
   type BootstrapSessionData,
 } from "./network/apiBase";
@@ -33,7 +32,6 @@ export function App() {
   const [connectModalOpen, setConnectModalOpen] = useState(false);
   const [startupDone, setStartupDone] = useState(false);
   const [openToastVisible, setOpenToastVisible] = useState(false);
-  const [customToastNotice, setCustomToastNotice] = useState<ToastNotice | null>(null);
   const [bootstrapSession, setBootstrapSession] = useState<BootstrapSessionData | null>(null);
   const [loadingBootstrap, setLoadingBootstrap] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
@@ -197,7 +195,6 @@ export function App() {
             pair_code: string;
             expires_in_seconds: number;
             api_base_url: string;
-            commands: BootstrapSessionData["commands"];
           };
           const mapped: BootstrapSessionData = {
             bootstrapId: raw.bootstrap_id,
@@ -205,7 +202,6 @@ export function App() {
             apiBaseUrl: raw.api_base_url || apiBase,
             expiresInSeconds: raw.expires_in_seconds || 600,
             expiresAtMs: Date.now() + (raw.expires_in_seconds || 600) * 1000,
-            commands: raw.commands,
           };
           bootstrapRef.current = mapped;
           setBootstrapSession(mapped);
@@ -237,23 +233,6 @@ export function App() {
     () => requestBootstrapSession(true),
     [requestBootstrapSession],
   );
-
-  const handleCopyQuickCmd = async () => {
-    const session = await requestBootstrapSession(false);
-    if (!session) {
-      setConnectModalOpen(true);
-      return;
-    }
-    const cmd = session.commands.windows_cmd_oneline;
-    await copyTextToClipboard(cmd);
-    wsRef.current?.sendPairSession(session.pairCode);
-    setCustomToastNotice({
-      id: Date.now(),
-      title: "CMD command copied — paste it into Command Prompt to connect",
-      subtitle: `Auto-paired to session ${session.pairCode}`,
-    });
-    setOpenToastVisible(true);
-  };
 
   const handleStartupFinish = useCallback(() => {
     setStartupDone(true);
@@ -294,10 +273,9 @@ export function App() {
         visible={openToastVisible}
         connected={state.connected}
         bridgeOnline={bridgeOnline}
-        customNotice={customToastNotice}
+        customNotice={null}
         onDismiss={() => {
           setOpenToastVisible(false);
-          setCustomToastNotice(null);
         }}
       />
 
@@ -336,43 +314,24 @@ export function App() {
             }}
           >
             <span>
-              Web Mode active — Install Desktop Agent for full Windows app &amp; system control
+              Web Mode active — Install the BeamLeap Desktop App for full OS &amp; system control
             </span>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                disabled={loadingBootstrap}
-                onClick={() => void handleCopyQuickCmd()}
-                style={{
-                  padding: "6px 14px",
-                  borderRadius: 999,
-                  border: "1px solid rgba(96, 165, 250, 0.55)",
-                  background: "rgba(15, 23, 42, 0.85)",
-                  color: "#e0f2fe",
-                  fontWeight: 600,
-                  fontSize: 12,
-                  cursor: loadingBootstrap ? "wait" : "pointer",
-                }}
-              >
-                Copy CMD Command
-              </button>
-              <button
-                type="button"
-                onClick={() => setConnectModalOpen(true)}
-                style={{
-                  padding: "6px 14px",
-                  borderRadius: 999,
-                  border: "none",
-                  background: "#2563eb",
-                  color: "#ffffff",
-                  fontWeight: 700,
-                  fontSize: 12,
-                  cursor: "pointer",
-                }}
-              >
-                Connect This Laptop
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => setConnectModalOpen(true)}
+              style={{
+                padding: "6px 14px",
+                borderRadius: 999,
+                border: "none",
+                background: "#2563eb",
+                color: "#ffffff",
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              Connect This Laptop
+            </button>
           </div>
         )}
 
