@@ -46,7 +46,7 @@ jobs:
           Copy-Item dist/BeamLeap-Setup.exe release/BeamLeap-Setup-Windows.exe -Force
 
       - name: Upload Windows installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: BeamLeap-Setup-Windows
           path: release/BeamLeap-Setup-Windows.exe
@@ -78,7 +78,7 @@ jobs:
           hdiutil create -volname "BeamLeap" -srcfolder dist/BeamLeap-Agent.app -ov -format UDZO release/BeamLeap-macOS-arm64.dmg
 
       - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: BeamLeap-macOS-arm64
           path: release/BeamLeap-macOS-arm64.dmg
@@ -140,24 +140,30 @@ jobs:
           fi
 
       - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: BeamLeap-Linux-x86_64
           path: release/BeamLeap-Linux-x86_64.*
 
   release:
     needs: [build-windows, build-macos, build-linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success' || needs.build-linux.result == 'success')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist-artifacts
           merge-multiple: true
 
+      - name: List artifacts to upload
+        run: ls -la dist-artifacts
+
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist-artifacts/*
           generate_release_notes: true
+          fail_on_unmatched_files: true
