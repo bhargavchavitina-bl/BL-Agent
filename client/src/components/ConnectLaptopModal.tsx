@@ -14,6 +14,8 @@ interface ConnectLaptopModalProps {
   connected: boolean;
   geminiLive: string;
   bridgeOnline: boolean;
+  localBridgeStatus: "idle" | "connecting" | "connected" | "denied" | "error";
+  localBridgeError: string | null;
   capabilities?: CapabilitiesState | null;
   bootstrapSession: BootstrapSessionData | null;
   loadingBootstrap: boolean;
@@ -21,6 +23,7 @@ interface ConnectLaptopModalProps {
   onEnsureBootstrap: () => Promise<BootstrapSessionData | null>;
   onGenerateFresh: () => Promise<BootstrapSessionData | null>;
   onPairRemoteLaptop: (pairCode: string) => void;
+  onConnectLocalAgent: () => void;
   onClose: () => void;
 }
 
@@ -84,6 +87,8 @@ export function ConnectLaptopModal({
   connected,
   geminiLive,
   bridgeOnline,
+  localBridgeStatus,
+  localBridgeError,
   capabilities,
   bootstrapSession,
   loadingBootstrap,
@@ -91,6 +96,7 @@ export function ConnectLaptopModal({
   onEnsureBootstrap,
   onGenerateFresh,
   onPairRemoteLaptop,
+  onConnectLocalAgent,
   onClose,
 }: ConnectLaptopModalProps) {
   const detectedOS = useMemo(() => detectVisitorOS(), []);
@@ -289,11 +295,8 @@ export function ConnectLaptopModal({
   };
 
   const isExpired = Boolean(bootstrapSession && remainingSeconds <= 0);
-  const firstTimeCmd =
-    bootstrapId && !isExpired
-      ? `if not exist "%LOCALAPPDATA%\\BeamLeap" mkdir "%LOCALAPPDATA%\\BeamLeap" && curl.exe -fsSL ${apiBase}/download/bridge.zip -o "%LOCALAPPDATA%\\BeamLeap\\bridge.zip" && tar -xf "%LOCALAPPDATA%\\BeamLeap\\bridge.zip" -C "%LOCALAPPDATA%\\BeamLeap" && python -m pip install -q -r "%LOCALAPPDATA%\\BeamLeap\\requirements-local.txt" && python "%LOCALAPPDATA%\\BeamLeap\\local_bridge.py" --bootstrap ${bootstrapId} --server ${apiBase}`
-      : "";
-  const reconnectCmd = 'python "%LOCALAPPDATA%\\BeamLeap\\local_bridge.py"';
+  const firstTimeCmd = `if not exist "%LOCALAPPDATA%\\BeamLeap" mkdir "%LOCALAPPDATA%\\BeamLeap" && curl.exe -fsSL ${apiBase}/download/bridge.zip -o "%LOCALAPPDATA%\\BeamLeap\\bridge.zip" && tar -xf "%LOCALAPPDATA%\\BeamLeap\\bridge.zip" -C "%LOCALAPPDATA%\\BeamLeap" && python -m pip install -r "%LOCALAPPDATA%\\BeamLeap\\requirements-local.txt" && python "%LOCALAPPDATA%\\BeamLeap\\local_bridge.py" --local`;
+  const reconnectCmd = 'python "%LOCALAPPDATA%\\BeamLeap\\local_bridge.py" --local';
   const installPythonCmd = "winget install -e --id Python.Python.3.13";
   const activeLayers = new Set(capabilities?.available_layers ?? []);
   const missingPermissions = capabilities?.missing_permissions ?? [];
@@ -601,7 +604,11 @@ export function ConnectLaptopModal({
               }}
             />
             <span style={{ color: bridgeOnline ? "#86efac" : "#e2e8f0" }}>
-              {bridgeOnline ? "Desktop App Connected" : "Desktop App: Not connected (Web Mode ready)"}
+              {localBridgeStatus === "connected"
+                ? "OS Bridge: Local: Connected"
+                : bridgeOnline
+                  ? "Desktop App Connected"
+                  : "Desktop App: Not connected (Web Mode ready)"}
             </span>
           </div>
 
@@ -671,7 +678,7 @@ export function ConnectLaptopModal({
           </>
         )}
 
-        {/* Prominent Windows CMD Connect Block (Zero-F12, Single-Use Bootstrap) */}
+        {/* Prominent Windows CMD Connect Block (Token-Free --local Mode) */}
         <div
           style={{
             marginTop: 12,
@@ -690,24 +697,70 @@ export function ConnectLaptopModal({
               flexWrap: "wrap",
             }}
           >
-            <div style={{ fontSize: 13.5, fontWeight: 700, color: "#38bdf8" }}>
-              Connect with Windows CMD
+            <div>
+              <div style={{ fontSize: 13.5, fontWeight: 700, color: "#38bdf8" }}>
+                Connect with Windows CMD (No Token Required)
+              </div>
+              <span style={{ fontSize: 11, color: "#94a3b8" }}>
+                Run in Command Prompt (<code style={{ color: "#e2e8f0" }}>cmd</code>), accept{" "}
+                <code style={{ color: "#e2e8f0" }}>[Y/n]</code>, then click{" "}
+                <strong style={{ color: "#e2e8f0" }}>Connect Local Agent</strong>
+              </span>
             </div>
-            <span style={{ fontSize: 11, color: "#94a3b8" }}>
-              Open Command Prompt (<code style={{ color: "#e2e8f0" }}>cmd</code>) and paste once — no
-              shared secrets required
-            </span>
+            <button
+              type="button"
+              disabled={localBridgeStatus === "connecting" || localBridgeStatus === "connected"}
+              onClick={onConnectLocalAgent}
+              style={{
+                background:
+                  localBridgeStatus === "connected"
+                    ? "#15803d"
+                    : "linear-gradient(135deg, #0284c7, #2563eb)",
+                color: "#ffffff",
+                border: "none",
+                borderRadius: 8,
+                padding: "8px 14px",
+                fontSize: 12.5,
+                fontWeight: 700,
+                cursor:
+                  localBridgeStatus === "connecting" || localBridgeStatus === "connected"
+                    ? "default"
+                    : "pointer",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {localBridgeStatus === "connected"
+                ? "Local: Connected"
+                : localBridgeStatus === "connecting"
+                  ? "Connecting..."
+                  : "Connect Local Agent"}
+            </button>
           </div>
+
+          {localBridgeError && (
+            <div
+              role="alert"
+              style={{
+                marginTop: 10,
+                fontSize: 12,
+                color: "#fde68a",
+                background: "rgba(120, 53, 15, 0.3)",
+                border: "1px solid rgba(251, 191, 36, 0.35)",
+                borderRadius: 8,
+                padding: "8px 10px",
+              }}
+            >
+              {localBridgeError}
+            </div>
+          )}
 
           <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 10 }}>
             {[
               {
                 id: "first-time",
-                title: "First-Time Connect (1 paste)",
+                title: "First-Time Connect (1 paste, no token)",
                 command: firstTimeCmd,
-                fallbackText: isExpired
-                  ? "Link expired — click Refresh Link above to generate a fresh single-use command."
-                  : "Generating single-use session link...",
+                fallbackText: "",
                 primaryCopy: true,
               },
               {

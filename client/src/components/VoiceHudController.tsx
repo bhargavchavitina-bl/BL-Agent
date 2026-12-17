@@ -28,7 +28,10 @@ export function VoiceHudController({
   const [commandInput, setCommandInput] = useState("");
   const dotColor = MODE_COLORS[state.mode];
   const bridgeOnline =
-    state.telemetry.osBridge === "connected" || state.telemetry.osBridge === "ready";
+    state.telemetry.osBridge === "connected" ||
+    state.telemetry.osBridge === "ready" ||
+    state.telemetry.osBridge === "local_connected" ||
+    state.localBridgeStatus === "connected";
   const placeholderText = bridgeOnline
     ? "Type or speak any desktop command (e.g., 'Open Calculator', 'Organize my Downloads')..."
     : "Ask a question or open a website (e.g., 'Open YouTube and search Python tutorials')...";

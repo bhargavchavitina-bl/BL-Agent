@@ -92,7 +92,10 @@ export function TelemetryBar({
           : "slate";
 
   const bridgeState = state.telemetry.osBridge;
-  const bridgeOnline = bridgeState === "connected" || bridgeState === "ready";
+  const localConnected =
+    bridgeState === "local_connected" || state.localBridgeStatus === "connected";
+  const bridgeOnline =
+    localConnected || bridgeState === "connected" || bridgeState === "ready";
   const bridgeTone: "green" | "blue" | "amber" | "red" | "slate" = bridgeOnline
     ? "green"
     : state.hasBridgeEverConnected
@@ -115,13 +118,16 @@ export function TelemetryBar({
         ? "Desktop Active"
         : "Web Mode";
 
-  const bridgeLabel = bridgeOnline
-    ? state.pairCode
-      ? `${state.pairCode} online (${state.telemetry.indexedApps} apps)`
-      : `ready (${state.telemetry.indexedApps} apps)`
-    : state.hasBridgeEverConnected
-      ? "Disconnected"
-      : "Not connected";
+  const bridgeChipTitle = localConnected ? "OS Bridge" : "Desktop App";
+  const bridgeLabel = localConnected
+    ? "Local: Connected"
+    : bridgeOnline
+      ? state.pairCode
+        ? `${state.pairCode} online (${state.telemetry.indexedApps} apps)`
+        : `ready (${state.telemetry.indexedApps} apps)`
+      : state.hasBridgeEverConnected
+        ? "Disconnected"
+        : "Not connected";
 
   const handleSubmitKey = (e: FormEvent) => {
     e.preventDefault();
@@ -185,9 +191,14 @@ export function TelemetryBar({
             tone={state.micActive ? "green" : "slate"}
           />
           <StatusChip
-            label="Desktop App"
+            label={bridgeChipTitle}
             value={bridgeLabel}
             tone={bridgeTone}
+            title={
+              localConnected
+                ? `Connected directly on ws://127.0.0.1:8765 (${state.telemetry.indexedApps} apps indexed)`
+                : undefined
+            }
           />
           <StatusChip
             label="Execution"

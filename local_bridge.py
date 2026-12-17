@@ -44,7 +44,35 @@ logger = logging.getLogger("local_bridge")
 PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DEFAULT_CLOUD_HTTP_URL = "https://bl-agent.onrender.com"
 DEFAULT_CLOUD_WS_URL = "wss://bl-agent.onrender.com/ws/bridge"
+DEFAULT_LOCAL_PORT = 8765
+DEFAULT_LOOPBACK_ORIGINS = (
+    "https://bl-agent.onrender.com",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+)
 _PAIR_CLEAN_RE = re.compile(r"[^A-Z0-9]")
+
+
+def resolve_allowed_origins(extra_origins: list[str] | None = None) -> list[str]:
+    """Return strict WebSocket Origin allowlist for local loopback mode."""
+    raw: list[str] = list(DEFAULT_LOOPBACK_ORIGINS)
+    env_raw = os.environ.get("ALLOWED_ORIGINS", "")
+    for item in env_raw.split(","):
+        cleaned = item.strip().rstrip("/")
+        if cleaned:
+            raw.append(cleaned)
+    for item in extra_origins or ():
+        cleaned = item.strip().rstrip("/")
+        if cleaned:
+            raw.append(cleaned)
+    # Deduplicate while preserving order
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for origin in raw:
+        if origin not in seen:
+            seen.add(origin)
+            ordered.append(origin)
+    return ordered
 
 
 def is_frozen() -> bool:
@@ -431,21 +459,41 @@ def _default_tkinter_consent_prompt() -> bool:
     return decision["allowed"]
 
 
+def _terminal_yes_no_consent_prompt() -> bool:
+    """Prompt [Y/n] in terminal before enabling desktop control."""
+    print(
+        "\nBeam Leap Desktop Access Consent\n"
+        "Allow Beam Leap to control apps, browser actions, volume/media, UI trees, and local scripts on this device?"
+    )
+    try:
+        answer = input("Allow desktop control? [Y/n]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in {"", "y", "yes"}
+
+
 def ensure_desktop_consent(
     config_path: Path | None = None,
     *,
     prompt_fn: Callable[[], bool] | None = None,
+    prefer_terminal: bool = False,
 ) -> bool:
-    """Return True if desktop_consent is already granted or user clicks Allow in the native dialog."""
+    """Return True if desktop_consent is already granted or user approves consent prompt."""
     cfg = read_bridge_config(config_path)
     if cfg.get("desktop_consent") is True:
         return True
 
-    chooser = prompt_fn or _default_tkinter_consent_prompt
+    if prompt_fn is not None:
+        chooser = prompt_fn
+    elif prefer_terminal or (not is_frozen() and sys.stdin is not None and sys.stdin.isatty()):
+        chooser = _terminal_yes_no_consent_prompt
+    else:
+        chooser = _default_tkinter_consent_prompt
+
     try:
         allowed = bool(chooser())
     except Exception as exc:
-        logger.warning("Consent dialog failed to open (%s); denying by default.", exc)
+        logger.warning("Consent prompt failed (%s); denying by default.", exc)
         return False
 
     write_bridge_config({**cfg, "desktop_consent": allowed}, config_path)
@@ -671,15 +719,17 @@ async def _start_single_instance_ipc(
     return server, ipc_target
 
 
-async def run_bridge_with_controller(controller: BridgeRuntimeController) -> None:
-    loop = asyncio.get_running_loop()
-    controller.loop = loop
-    controller.reconnect_event = asyncio.Event()
-    controller.stop_event = asyncio.Event()
-
+async def _build_bridge_runtime() -> tuple[
+    InterruptBus,
+    AppIndexer,
+    int,
+    Any,
+    dict[str, Any],
+    UniversalExecutor,
+    ToolDispatcher,
+]:
     settings = get_settings()
     interrupt_bus = InterruptBus()
-    controller.interrupt_bus = interrupt_bus
     state_machine = AgentStateMachine(AgentMode.LISTENING)
     app_indexer = AppIndexer(
         extra_dirs=settings.extra_app_dir_paths,
@@ -688,18 +738,6 @@ async def run_bridge_with_controller(controller: BridgeRuntimeController) -> Non
     count = await app_indexer.build_index(include_system_scan=(sys.platform == "win32"))
     os_adapter = create_os_adapter()
     capabilities = os_adapter.discover_environment(indexed_apps=count).to_dict()
-    logger.info(
-        "Indexed %d local apps (pair_code=%s, os=%s, arch=%s, display=%s, layers=%s)",
-        count,
-        controller.pair_code,
-        capabilities.get("os"),
-        capabilities.get("arch"),
-        capabilities.get("display_server"),
-        capabilities.get("available_layers"),
-    )
-    if capabilities.get("guidance"):
-        logger.warning("Platform notice: %s", capabilities["guidance"])
-
     executor = UniversalExecutor(
         interrupt_bus=interrupt_bus,
         state_machine=state_machine,
@@ -717,6 +755,225 @@ async def run_bridge_with_controller(controller: BridgeRuntimeController) -> Non
         os_adapter=os_adapter,
         workflow_memory=workflow_memory,
     )
+    return interrupt_bus, app_indexer, count, os_adapter, capabilities, executor, dispatcher
+
+
+async def _handle_bridge_ws_session(
+    ws: Any,
+    *,
+    interrupt_bus: InterruptBus,
+    executor: UniversalExecutor,
+    dispatcher: ToolDispatcher,
+    os_adapter: Any,
+    hello_payload: dict[str, Any] | None = None,
+    is_paused_fn: Callable[[], bool] | None = None,
+) -> None:
+    """Shared WebSocket step/foreground/vision/abort message loop for cloud & local modes."""
+    send_lock = asyncio.Lock()
+
+    async def _send_json(obj: dict[str, Any]) -> None:
+        async with send_lock:
+            await ws.send(json.dumps(obj))
+
+    async def _handle_step(payload: dict[str, Any]) -> None:
+        exec_id = str(payload.get("exec_id") or "")
+        if is_paused_fn is not None and is_paused_fn():
+            await _send_json(
+                {
+                    "type": "BRIDGE_STEP_RESULT",
+                    "exec_id": exec_id,
+                    "success": False,
+                    "error": "Desktop control is paused in the BeamLeap system tray.",
+                }
+            )
+            return
+
+        wait_for_window = str(payload.get("wait_for_window") or "").strip()
+        call = ToolCallRequest.model_validate(payload["call"])
+        try:
+            interrupt_bus.reset()
+            data = await dispatcher._dispatch_atomic(call)
+            if wait_for_window:
+                await executor.window_manager.wait_for_window_ready(
+                    wait_for_window,
+                    timeout_s=1.2,
+                    poll_interval_s=0.06,
+                )
+            await _send_json(
+                {
+                    "type": "BRIDGE_STEP_RESULT",
+                    "exec_id": exec_id,
+                    "success": True,
+                    "data": data,
+                }
+            )
+        except Exception as exc:
+            await _send_json(
+                {
+                    "type": "BRIDGE_STEP_RESULT",
+                    "exec_id": exec_id,
+                    "success": False,
+                    "error": str(exc),
+                }
+            )
+
+    async for raw in ws:
+        msg = json.loads(raw)
+        mtype = str(msg.get("type") or "").upper()
+
+        if mtype == "PING":
+            await _send_json({"type": "PONG"})
+            continue
+
+        if mtype in {"BRIDGE_CLIENT_HELLO", "CLIENT_HELLO", "BRIDGE_HELLO"} and hello_payload is not None:
+            await _send_json(hello_payload)
+            continue
+
+        if mtype == "BRIDGE_ABORT":
+            await interrupt_bus.abort(str(msg.get("reason") or "remote_stop"))
+            interrupt_bus.reset()
+            continue
+
+        if mtype == "BRIDGE_GET_FOREGROUND":
+            exec_id = str(msg.get("exec_id") or "")
+            title, proc = await executor.window_manager.get_foreground_context()
+            await _send_json(
+                {
+                    "type": "BRIDGE_FOREGROUND",
+                    "exec_id": exec_id,
+                    "title": title,
+                    "process": proc,
+                }
+            )
+            continue
+
+        if mtype == "BRIDGE_CAPTURE_SCREEN":
+            exec_id = str(msg.get("exec_id") or "")
+            try:
+                shot = await asyncio.to_thread(os_adapter.capture_screen, int(msg.get("max_width") or 1280))
+                tree = await asyncio.to_thread(os_adapter.get_ui_tree, 40)
+                await _send_json(
+                    {
+                        "type": "BRIDGE_STEP_RESULT",
+                        "exec_id": exec_id,
+                        "success": True,
+                        "data": {"capture": shot.to_dict(), "ui_tree": tree},
+                    }
+                )
+            except Exception as exc:
+                await _send_json(
+                    {
+                        "type": "BRIDGE_STEP_RESULT",
+                        "exec_id": exec_id,
+                        "success": False,
+                        "error": str(exc),
+                    }
+                )
+            continue
+
+        if mtype == "BRIDGE_EXECUTE_STEP":
+            interrupt_bus.register_task(asyncio.create_task(_handle_step(msg)))
+
+
+async def run_local_loopback_server(
+    port: int = DEFAULT_LOCAL_PORT,
+    allowed_origins: list[str] | None = None,
+    *,
+    is_paused_fn: Callable[[], bool] | None = None,
+    stop_event: asyncio.Event | None = None,
+    ready_event: asyncio.Event | None = None,
+    bound_port_out: list[int] | None = None,
+) -> None:
+    """Run token-free 127.0.0.1 WebSocket server with strict browser Origin validation."""
+    from websockets.asyncio.server import serve
+
+    (
+        interrupt_bus,
+        _app_indexer,
+        count,
+        os_adapter,
+        capabilities,
+        executor,
+        dispatcher,
+    ) = await _build_bridge_runtime()
+
+    origins = resolve_allowed_origins(allowed_origins)
+    hello_payload = {
+        "type": "BRIDGE_HELLO",
+        "mode": "local",
+        "pair_code": "",
+        "indexed_apps": count,
+        "platform": sys.platform,
+        "capabilities": capabilities,
+    }
+
+    async def _handle_loopback_client(websocket: Any) -> None:
+        logger.info("Local browser tab connected to ws://127.0.0.1:%d", port)
+        await websocket.send(json.dumps(hello_payload))
+        try:
+            await _handle_bridge_ws_session(
+                websocket,
+                interrupt_bus=interrupt_bus,
+                executor=executor,
+                dispatcher=dispatcher,
+                os_adapter=os_adapter,
+                hello_payload=hello_payload,
+                is_paused_fn=is_paused_fn,
+            )
+        except websockets.WebSocketException:
+            logger.info("Local browser tab disconnected from ws://127.0.0.1:%d", port)
+
+    async with serve(
+        _handle_loopback_client,
+        "127.0.0.1",
+        port,
+        origins=origins,  # type: ignore[arg-type]
+        ping_interval=20,
+        ping_timeout=20,
+    ) as server:
+        actual_port = port
+        if server.sockets:
+            actual_port = int(server.sockets[0].getsockname()[1])
+        if bound_port_out is not None:
+            bound_port_out.append(actual_port)
+        ready_msg = f"Beam Leap local agent ready on ws://127.0.0.1:{actual_port} (no token required)"
+        logger.info(ready_msg)
+        print(ready_msg, flush=True)
+        if ready_event is not None:
+            ready_event.set()
+        if stop_event is not None:
+            await stop_event.wait()
+        else:
+            await asyncio.Future()
+
+
+async def run_bridge_with_controller(controller: BridgeRuntimeController) -> None:
+    loop = asyncio.get_running_loop()
+    controller.loop = loop
+    controller.reconnect_event = asyncio.Event()
+    controller.stop_event = asyncio.Event()
+
+    (
+        interrupt_bus,
+        _app_indexer,
+        count,
+        os_adapter,
+        capabilities,
+        executor,
+        dispatcher,
+    ) = await _build_bridge_runtime()
+    controller.interrupt_bus = interrupt_bus
+    logger.info(
+        "Indexed %d local apps (pair_code=%s, os=%s, arch=%s, display=%s, layers=%s)",
+        count,
+        controller.pair_code,
+        capabilities.get("os"),
+        capabilities.get("arch"),
+        capabilities.get("display_server"),
+        capabilities.get("available_layers"),
+    )
+    if capabilities.get("guidance"):
+        logger.warning("Platform notice: %s", capabilities["guidance"])
 
     ipc_server, ipc_file = await _start_single_instance_ipc(controller)
     backoff_s = 2.0
@@ -738,124 +995,27 @@ async def run_bridge_with_controller(controller: BridgeRuntimeController) -> Non
                 logger.info("Connecting to cloud bridge at %s ...", server_url)
                 async with websockets.connect(connect_url, ping_interval=20, ping_timeout=20) as ws:
                     controller.active_ws = ws
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "BRIDGE_HELLO",
-                                "pair_code": pair_code,
-                                "token": token,
-                                "indexed_apps": count,
-                                "platform": sys.platform,
-                                "capabilities": capabilities,
-                            }
-                        )
-                    )
+                    hello_payload = {
+                        "type": "BRIDGE_HELLO",
+                        "pair_code": pair_code,
+                        "token": token,
+                        "indexed_apps": count,
+                        "platform": sys.platform,
+                        "capabilities": capabilities,
+                    }
+                    await ws.send(json.dumps(hello_payload))
                     backoff_s = 2.0
                     controller.set_status("Connected")
                     logger.info("Connected! Laptop '%s' is online.", pair_code)
 
-                    async def _handle_step(payload: dict[str, Any]) -> None:
-                        exec_id = str(payload.get("exec_id") or "")
-                        if controller.paused:
-                            await ws.send(
-                                json.dumps(
-                                    {
-                                        "type": "BRIDGE_STEP_RESULT",
-                                        "exec_id": exec_id,
-                                        "success": False,
-                                        "error": "Desktop control is paused in the BeamLeap system tray.",
-                                    }
-                                )
-                            )
-                            return
-
-                        wait_for_window = str(payload.get("wait_for_window") or "").strip()
-                        call = ToolCallRequest.model_validate(payload["call"])
-                        try:
-                            interrupt_bus.reset()
-                            data = await dispatcher._dispatch_atomic(call)
-                            if wait_for_window:
-                                await executor.window_manager.wait_for_window_ready(
-                                    wait_for_window,
-                                    timeout_s=1.2,
-                                    poll_interval_s=0.06,
-                                )
-                            await ws.send(
-                                json.dumps(
-                                    {
-                                        "type": "BRIDGE_STEP_RESULT",
-                                        "exec_id": exec_id,
-                                        "success": True,
-                                        "data": data,
-                                    }
-                                )
-                            )
-                        except Exception as exc:
-                            await ws.send(
-                                json.dumps(
-                                    {
-                                        "type": "BRIDGE_STEP_RESULT",
-                                        "exec_id": exec_id,
-                                        "success": False,
-                                        "error": str(exc),
-                                    }
-                                )
-                            )
-
-                    async for raw in ws:
-                        msg = json.loads(raw)
-                        mtype = str(msg.get("type") or "").upper()
-
-                        if mtype == "BRIDGE_ABORT":
-                            await interrupt_bus.abort(str(msg.get("reason") or "remote_stop"))
-                            interrupt_bus.reset()
-                            continue
-
-                        if mtype == "BRIDGE_GET_FOREGROUND":
-                            exec_id = str(msg.get("exec_id") or "")
-                            title, proc = await executor.window_manager.get_foreground_context()
-                            await ws.send(
-                                json.dumps(
-                                    {
-                                        "type": "BRIDGE_FOREGROUND",
-                                        "exec_id": exec_id,
-                                        "title": title,
-                                        "process": proc,
-                                    }
-                                )
-                            )
-                            continue
-
-                        if mtype == "BRIDGE_CAPTURE_SCREEN":
-                            exec_id = str(msg.get("exec_id") or "")
-                            try:
-                                shot = await asyncio.to_thread(os_adapter.capture_screen, int(msg.get("max_width") or 1280))
-                                tree = await asyncio.to_thread(os_adapter.get_ui_tree, 40)
-                                await ws.send(
-                                    json.dumps(
-                                        {
-                                            "type": "BRIDGE_STEP_RESULT",
-                                            "exec_id": exec_id,
-                                            "success": True,
-                                            "data": {"capture": shot.to_dict(), "ui_tree": tree},
-                                        }
-                                    )
-                                )
-                            except Exception as exc:
-                                await ws.send(
-                                    json.dumps(
-                                        {
-                                            "type": "BRIDGE_STEP_RESULT",
-                                            "exec_id": exec_id,
-                                            "success": False,
-                                            "error": str(exc),
-                                        }
-                                    )
-                                )
-                            continue
-
-                        if mtype == "BRIDGE_EXECUTE_STEP":
-                            interrupt_bus.register_task(asyncio.create_task(_handle_step(msg)))
+                    await _handle_bridge_ws_session(
+                        ws,
+                        interrupt_bus=interrupt_bus,
+                        executor=executor,
+                        dispatcher=dispatcher,
+                        os_adapter=os_adapter,
+                        is_paused_fn=lambda: controller.paused,
+                    )
             except (OSError, websockets.WebSocketException) as exc:
                 controller.set_status("Waiting")
                 logger.warning("Bridge connection closed (%s); retrying in %.1fs...", exc, backoff_s)
@@ -1035,6 +1195,17 @@ def main() -> None:
         help="Run without system tray UI",
     )
     parser.add_argument(
+        "--local",
+        action="store_true",
+        help="Run as a token-free localhost WebSocket server on ws://127.0.0.1:8765",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_LOCAL_PORT,
+        help="Port for --local loopback server (default: 8765)",
+    )
+    parser.add_argument(
         "--register-protocol",
         action="store_true",
         help="Register beamleap:// protocol handler in Windows Registry and exit",
@@ -1044,6 +1215,16 @@ def main() -> None:
     if args.register_protocol:
         ok = register_url_protocol()
         print("Registered beamleap:// protocol handler." if ok else "Protocol registration skipped (Windows only).")
+        return
+
+    if args.local:
+        if not ensure_desktop_consent(prefer_terminal=True):
+            logger.info("Desktop control consent was declined; exiting cleanly.")
+            return
+        try:
+            asyncio.run(run_local_loopback_server(port=args.port))
+        except KeyboardInterrupt:
+            logger.info("Beam Leap local agent stopped.")
         return
 
     bootstrap_id = args.bootstrap.strip()

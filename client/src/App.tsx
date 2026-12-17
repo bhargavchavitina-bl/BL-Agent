@@ -163,7 +163,10 @@ export function App() {
   };
 
   const bridgeOnline =
-    state.telemetry.osBridge === "connected" || state.telemetry.osBridge === "ready";
+    state.telemetry.osBridge === "connected" ||
+    state.telemetry.osBridge === "ready" ||
+    state.telemetry.osBridge === "local_connected" ||
+    state.localBridgeStatus === "connected";
 
   const requestBootstrapSession = useCallback(
     async (forceRefresh = false): Promise<BootstrapSessionData | null> => {
@@ -445,6 +448,8 @@ export function App() {
         connected={state.connected}
         geminiLive={state.telemetry.geminiLive}
         bridgeOnline={bridgeOnline}
+        localBridgeStatus={state.localBridgeStatus}
+        localBridgeError={state.localBridgeError}
         capabilities={state.telemetry.capabilities}
         bootstrapSession={bootstrapSession}
         loadingBootstrap={loadingBootstrap}
@@ -452,6 +457,9 @@ export function App() {
         onEnsureBootstrap={handleEnsureBootstrap}
         onGenerateFresh={handleGenerateFreshBootstrap}
         onPairRemoteLaptop={handlePairRemoteLaptop}
+        onConnectLocalAgent={() => {
+          void wsRef.current?.connectLocalAgent(8765);
+        }}
         onClose={() => setConnectModalOpen(false)}
       />
     </div>

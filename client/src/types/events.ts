@@ -133,5 +133,6 @@ export interface ServerEnvelope {
   action_type?: "connect_desktop" | "open_url";
   action_label?: string;
   action_url?: string;
+  bridge_payload?: Record<string, unknown>;
   timestamp_ms?: number;
 }

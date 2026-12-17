@@ -112,6 +112,8 @@ class ClientMessageType(str, Enum):
     GUARDRAILS_UPDATE = "guardrails_update"
     WORKFLOW_MEMORY_LIST = "workflows_list"
     WORKFLOW_MEMORY_CLEAR = "workflows_clear"
+    LOCAL_BRIDGE_STATUS = "LOCAL_BRIDGE_STATUS"
+    LOCAL_BRIDGE_RESPONSE = "LOCAL_BRIDGE_RESPONSE"
     PING = "PING"
 
 
@@ -131,6 +133,7 @@ class ServerMessageType(str, Enum):
     PERMISSION_REQUIRED = "permission_required"
     PERMISSION_RESOLVED = "permission_resolved"
     CLIENT_WEB_ACTION = "client_web_action"
+    CLIENT_BRIDGE_REQUEST = "CLIENT_BRIDGE_REQUEST"
     GUARDRAILS_STATE = "guardrails_state"
     WORKFLOW_MEMORY = "workflows_state"
     ABORTED = "ABORTED"
@@ -154,6 +157,11 @@ class InboundMessage(BaseModel):
     rules: list[Any] | None = None
     api_key: str | None = None
     pair_code: str | None = None
+    connected: bool | None = None
+    indexed_apps: int | None = None
+    platform: str | None = None
+    capabilities: dict[str, Any] | None = None
+    bridge_payload: dict[str, Any] | None = None
 
 
 class OutboundMessage(BaseModel):
@@ -196,6 +204,7 @@ class OutboundMessage(BaseModel):
     risk_summary: str | None = None
     execution_history: list[dict[str, Any]] | None = None
     saved_workflows: list[dict[str, Any]] | None = None
+    bridge_payload: dict[str, Any] | None = None
 
 
 class TaskStep(BaseModel):

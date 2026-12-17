@@ -740,8 +740,110 @@ class RemoteBridgeHub:
             session.pending.pop(exec_id, None)
 
 
+class ClientLocalRelayBridge:
+    """Routes step requests & aborts through the active browser tab when ws://127.0.0.1:8765 is connected."""
+
+    def __init__(self, emit: EmitCallback) -> None:
+        self.emit = emit
+        self.connected: bool = False
+        self.indexed_apps: int = 0
+        self.client_platform: str = "win32"
+        self.capabilities: dict[str, Any] = {}
+        self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+
+    def resolve_response(self, payload: dict[str, Any]) -> None:
+        exec_id = str(payload.get("exec_id") or "")
+        if not exec_id:
+            return
+        fut = self.pending.pop(exec_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result(payload)
+
+    def disconnect(self) -> None:
+        self.connected = False
+        for fut in list(self.pending.values()):
+            if not fut.done():
+                fut.set_exception(RuntimeError("Local loopback agent disconnected"))
+        self.pending.clear()
+
+    async def send_abort(self, reason: str) -> None:
+        for fut in list(self.pending.values()):
+            if not fut.done():
+                fut.set_exception(OperationAbortedError(reason))
+        self.pending.clear()
+        if not self.connected:
+            return
+        try:
+            await self.emit(
+                OutboundMessage(
+                    type=ServerMessageType.CLIENT_BRIDGE_REQUEST.value,
+                    bridge_payload={"type": "BRIDGE_ABORT", "reason": reason},
+                )
+            )
+        except Exception:
+            pass
+
+    async def get_foreground_context(self) -> tuple[str, str]:
+        if not self.connected:
+            return "", ""
+        exec_id = f"lfg-{uuid.uuid4().hex[:8]}"
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self.pending[exec_id] = fut
+        try:
+            await self.emit(
+                OutboundMessage(
+                    type=ServerMessageType.CLIENT_BRIDGE_REQUEST.value,
+                    bridge_payload={"type": "BRIDGE_GET_FOREGROUND", "exec_id": exec_id},
+                )
+            )
+            resp = await asyncio.wait_for(fut, timeout=0.6)
+            return str(resp.get("title") or ""), str(resp.get("process") or "")
+        except Exception:
+            self.pending.pop(exec_id, None)
+            return "", ""
+
+    async def execute_remote_step(
+        self,
+        call: ToolCallRequest,
+        *,
+        interrupt_bus: InterruptBus,
+        wait_for_window: str = "",
+        timeout_s: float = 20.0,
+    ) -> dict[str, Any]:
+        if not self.connected:
+            raise RuntimeError("Local loopback agent is not connected.")
+        exec_id = f"lexec-{uuid.uuid4().hex[:10]}"
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self.pending[exec_id] = fut
+
+        def _on_abort(reason: str) -> None:
+            if not fut.done():
+                fut.set_exception(OperationAbortedError(reason))
+
+        interrupt_bus.register_callback(_on_abort)
+        try:
+            await self.emit(
+                OutboundMessage(
+                    type=ServerMessageType.CLIENT_BRIDGE_REQUEST.value,
+                    bridge_payload={
+                        "type": "BRIDGE_EXECUTE_STEP",
+                        "exec_id": exec_id,
+                        "call": call.model_dump(),
+                        "wait_for_window": wait_for_window,
+                    },
+                )
+            )
+            resp = await asyncio.wait_for(fut, timeout=timeout_s)
+            if not resp.get("success", False):
+                raise RuntimeError(str(resp.get("error") or "Local agent execution failed"))
+            return dict(resp.get("data") or {})
+        finally:
+            interrupt_bus.unregister_callback(_on_abort)
+            self.pending.pop(exec_id, None)
+
+
 class CloudToolDispatcher:
-    """Per-session multi-step dispatcher enforcing PermissionGate & routing strictly to bridges[pair_code]."""
+    """Per-session multi-step dispatcher enforcing PermissionGate & routing to local_relay or bridges[pair_code]."""
 
     def __init__(
         self,
@@ -750,16 +852,23 @@ class CloudToolDispatcher:
         permission_gate: PermissionGate,
         bridge_hub: RemoteBridgeHub,
         pair_code: str = "",
+        local_relay: ClientLocalRelayBridge | None = None,
     ) -> None:
         self.interrupt_bus = interrupt_bus
         self.state_machine = state_machine
         self.permission_gate = permission_gate
         self.bridge_hub = bridge_hub
         self.pair_code = normalize_pair_code(pair_code)
+        self.local_relay = local_relay
 
     def set_pair_code(self, pair_code: str) -> str:
         self.pair_code = normalize_pair_code(pair_code)
         return self.pair_code
+
+    def has_active_bridge(self) -> bool:
+        if self.local_relay is not None and self.local_relay.connected:
+            return True
+        return bool(self.pair_code and self.bridge_hub.is_connected(self.pair_code))
 
     async def execute_sequence(
         self,
@@ -869,8 +978,14 @@ class CloudToolDispatcher:
         t0 = time.perf_counter()
         gen = self.interrupt_bus.generation
         app_hint = call.app_name or str(call.args.get("app_name") or call.args.get("site") or "")
+        local_active = self.local_relay is not None and self.local_relay.connected
         session = self.bridge_hub.get_session(self.pair_code) if self.pair_code else None
-        used_layer, _ = choose_execution_layer(call, session.capabilities if session else None)
+        active_caps = (
+            self.local_relay.capabilities
+            if local_active and self.local_relay is not None
+            else (session.capabilities if session else None)
+        )
+        used_layer, _ = choose_execution_layer(call, active_caps)
 
         if emit is not None:
             await emit(
@@ -894,7 +1009,10 @@ class CloudToolDispatcher:
             try:
                 self.interrupt_bus.raise_if_aborted(gen)
 
-                fg_title, _ = await self.bridge_hub.get_foreground_context(self.pair_code)
+                if self.local_relay is not None and self.local_relay.connected:
+                    fg_title, _ = await self.local_relay.get_foreground_context()
+                else:
+                    fg_title, _ = await self.bridge_hub.get_foreground_context(self.pair_code)
                 target_ctrl = str(
                     call.args.get("target_description")
                     or call.args.get("hotkey")
@@ -926,6 +1044,25 @@ class CloudToolDispatcher:
                         workflow_id=workflow_id,
                         layer=used_layer,
                         verified=False,
+                    )
+                elif self.local_relay is not None and self.local_relay.connected:
+                    data = await self.local_relay.execute_remote_step(
+                        call,
+                        interrupt_bus=self.interrupt_bus,
+                        wait_for_window=wait_for_window,
+                    )
+                    res = ToolResult(
+                        id=call.id,
+                        name=call.name,
+                        success=True,
+                        message=call.description or f"{call.name} completed",
+                        data=data,
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                        step_index=step_index,
+                        total_steps=total_steps,
+                        workflow_id=workflow_id,
+                        layer=used_layer,
+                        verified=True,
                     )
                 elif self.pair_code and self.bridge_hub.is_connected(self.pair_code):
                     data = await self.bridge_hub.execute_remote_step(
@@ -1329,19 +1466,34 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             interrupt_bus=interrupt_bus,
             state_machine=state_machine,
         )
+        async def emit(message: OutboundMessage) -> None:
+            async with send_lock:
+                await websocket.send_text(message.model_dump_json())
+
+        local_relay = ClientLocalRelayBridge(emit)
         dispatcher = CloudToolDispatcher(
             interrupt_bus=interrupt_bus,
             state_machine=state_machine,
             permission_gate=permission_gate,
             bridge_hub=runtime.bridge_hub,
             pair_code="",
+            local_relay=local_relay,
         )
 
-        async def emit(message: OutboundMessage) -> None:
-            async with send_lock:
-                await websocket.send_text(message.model_dump_json())
-
         async def emit_bridge_telemetry(code: str = "") -> None:
+            if local_relay.connected:
+                await emit(
+                    OutboundMessage(
+                        type=ServerMessageType.TELEMETRY.value,
+                        telemetry={
+                            "os_bridge": "local_connected",
+                            "indexed_apps": local_relay.indexed_apps,
+                            "pair_code": code or dispatcher.pair_code or "",
+                            "capabilities": local_relay.capabilities or None,
+                        },
+                    )
+                )
+                return
             active_code = code or dispatcher.pair_code
             if not active_code:
                 await emit(
@@ -1393,6 +1545,8 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
 
         async def handle_stop(reason: str) -> None:
             permission_gate.cancel_all(reason)
+            if local_relay.connected:
+                await local_relay.send_abort(reason)
             if dispatcher.pair_code:
                 await runtime.bridge_hub.send_abort(dispatcher.pair_code, reason)
             latency_ms = await interrupt_bus.abort(reason)
@@ -1435,7 +1589,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                 return
 
             if fast_match is not None:
-                if not dispatcher.pair_code or not runtime.bridge_hub.is_connected(dispatcher.pair_code):
+                if not dispatcher.has_active_bridge():
                     await emit(
                         OutboundMessage(
                             type=ServerMessageType.TRANSCRIPT.value,
@@ -1565,6 +1719,33 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                 if msg_type == ClientMessageType.STOP.value:
                     await handle_stop(msg.reason or "ws_stop")
                     continue
+                if msg_type == ClientMessageType.LOCAL_BRIDGE_STATUS.value:
+                    was_connected = local_relay.connected
+                    is_now = bool(msg.connected)
+                    if is_now:
+                        local_relay.connected = True
+                        if msg.indexed_apps is not None:
+                            local_relay.indexed_apps = int(msg.indexed_apps)
+                        if msg.platform:
+                            local_relay.client_platform = str(msg.platform)
+                        if isinstance(msg.capabilities, dict):
+                            local_relay.capabilities = dict(msg.capabilities)
+                        if not was_connected:
+                            await emit(
+                                OutboundMessage(
+                                    type=ServerMessageType.TRANSCRIPT.value,
+                                    speaker="system",
+                                    text=f"Local Agent connected directly on ws://127.0.0.1:8765 ({local_relay.indexed_apps} apps).",
+                                )
+                            )
+                    else:
+                        local_relay.disconnect()
+                    await emit_bridge_telemetry()
+                    continue
+                if msg_type == ClientMessageType.LOCAL_BRIDGE_RESPONSE.value:
+                    if isinstance(msg.bridge_payload, dict):
+                        local_relay.resolve_response(msg.bridge_payload)
+                    continue
                 if msg_type == "PAIR_SESSION":
                     if dispatcher.pair_code:
                         runtime.bridge_hub.remove_status_listener(dispatcher.pair_code, on_bridge_status)
@@ -1666,6 +1847,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
         except WebSocketDisconnect:
             logger.info("Client WebSocket disconnected (pair_code=%s)", dispatcher.pair_code or "unpaired")
         finally:
+            local_relay.disconnect()
             permission_gate.cancel_all("ws_disconnect")
             state_machine.remove_listener(on_state_change)
             if dispatcher.pair_code:

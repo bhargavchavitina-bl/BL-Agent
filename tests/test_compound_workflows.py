@@ -531,6 +531,9 @@ def test_zero_clickfix_endpoints_removed_and_health(tmp_path: Path) -> None:
             names = set(zf.namelist())
             assert "local_bridge.py" in names
             assert "requirements-local.txt" in names
+            reqs_text = zf.read("requirements-local.txt").decode("utf-8")
+            assert "python-dotenv" in reqs_text
+            assert "websockets" in reqs_text
             assert any(n.startswith("orchestrator/") and n.endswith(".py") for n in names)
             assert any(n.startswith("adapters/") and n.endswith(".py") for n in names)
             assert not any(
@@ -1125,6 +1128,123 @@ def test_stateless_hmac_bootstrap_survives_restart_and_sqlite_nonce(tmp_path: Pa
         expired_tok = f"{exp_payload_b64}.{exp_sig_b64}"
         exp_resp = c3.post(f"/api/bootstrap-claim/{expired_tok}")
         assert exp_resp.status_code == 410
+
+
+@pytest.mark.asyncio
+async def test_local_loopback_origin_security_and_browser_relay(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify --local loopback binds 127.0.0.1, rejects foreign Origins, accepts allowed Origins token-free, and relays via /ws/client."""
+    import json
+    import websockets
+
+    import local_bridge as lb
+    from orchestrator import cloud_server as cs
+
+    # 1. Origin allowlist includes Render + Vite defaults + ALLOWED_ORIGINS
+    monkeypatch.setenv("ALLOWED_ORIGINS", "https://my-app.vercel.app, http://127.0.0.1:8766/")
+    origins = lb.resolve_allowed_origins()
+    assert "https://bl-agent.onrender.com" in origins
+    assert "http://localhost:5173" in origins
+    assert "http://127.0.0.1:5173" in origins
+    assert "https://my-app.vercel.app" in origins
+    assert "http://127.0.0.1:8766" in origins
+
+    # 2. Terminal [Y/n] consent prompt persistence
+    cfg_path = tmp_path / "consent.json"
+    answers = iter(["n", "y"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    assert lb.ensure_desktop_consent(cfg_path, prefer_terminal=True) is False
+    assert lb.ensure_desktop_consent(cfg_path, prefer_terminal=True) is True
+    assert lb.read_bridge_config(cfg_path)["desktop_consent"] is True
+
+    # 3. Start loopback WebSocket server on 127.0.0.1 (ephemeral port)
+    stop_ev = asyncio.Event()
+    ready_ev = asyncio.Event()
+    ports: list[int] = []
+    srv_task = asyncio.create_task(
+        lb.run_local_loopback_server(
+            port=0,
+            stop_event=stop_ev,
+            ready_event=ready_ev,
+            bound_port_out=ports,
+        )
+    )
+    await asyncio.wait_for(ready_ev.wait(), timeout=10.0)
+    port = ports[0]
+    url = f"ws://127.0.0.1:{port}"
+
+    try:
+        # Foreign Origin MUST be rejected with HTTP 403 / handshake failure (CSWSH defense)
+        with pytest.raises(Exception) as exc_info:
+            async with websockets.connect(url, origin="https://evil.example"):
+                pass
+        assert "403" in str(exc_info.value) or "rejected" in str(exc_info.value).lower()
+
+        # Allowed Origin connects with zero token / zero pair_code
+        async with websockets.connect(url, origin="https://bl-agent.onrender.com") as lws:
+            hello = json.loads(await asyncio.wait_for(lws.recv(), timeout=5.0))
+            assert hello["type"] == "BRIDGE_HELLO"
+            assert hello["mode"] == "local"
+            assert isinstance(hello["capabilities"], dict)
+
+            await lws.send(json.dumps({"type": "PING"}))
+            pong = json.loads(await asyncio.wait_for(lws.recv(), timeout=5.0))
+            assert pong["type"] == "PONG"
+    finally:
+        stop_ev.set()
+        await asyncio.wait_for(srv_task, timeout=5.0)
+
+    # 4. Browser-tab relay on /ws/client routes tool calls & returns local_connected telemetry
+    cloud_app = cs.create_cloud_app()
+    with TestClient(cloud_app) as client:
+        with client.websocket_connect("/ws/client") as cws:
+            _ = [cws.receive_json() for _ in range(3)]
+            cws.send_json(
+                {
+                    "type": "LOCAL_BRIDGE_STATUS",
+                    "connected": True,
+                    "indexed_apps": 42,
+                    "platform": "win32",
+                    "capabilities": {"os": "Windows", "available_layers": ["api", "ui_tree"]},
+                }
+            )
+            tel_msgs = _recv_until(
+                cws,
+                lambda m: m.get("type") == "TELEMETRY" and m.get("telemetry", {}).get("os_bridge") == "local_connected",
+            )
+            assert tel_msgs[-1]["telemetry"]["indexed_apps"] == 42
+
+            # Trigger fast-path hardware command -> routed to browser relay via CLIENT_BRIDGE_REQUEST
+            cws.send_json({"type": "TEXT_COMMAND", "text": "Mute"})
+            # Handle optional foreground probe + step execution forwarded through browser tab
+            while True:
+                ev = cws.receive_json()
+                if ev.get("type") == "CLIENT_BRIDGE_REQUEST":
+                    bp = ev["bridge_payload"]
+                    if bp["type"] == "BRIDGE_GET_FOREGROUND":
+                        cws.send_json(
+                            {
+                                "type": "LOCAL_BRIDGE_RESPONSE",
+                                "bridge_payload": {"type": "BRIDGE_FOREGROUND", "exec_id": bp["exec_id"], "title": "Desktop", "process": "explorer.exe"},
+                            }
+                        )
+                    elif bp["type"] == "BRIDGE_EXECUTE_STEP":
+                        assert bp["call"]["name"] == "system_control"
+                        assert bp["call"]["args"]["action"] == "mute"
+                        cws.send_json(
+                            {
+                                "type": "LOCAL_BRIDGE_RESPONSE",
+                                "bridge_payload": {
+                                    "type": "BRIDGE_STEP_RESULT",
+                                    "exec_id": bp["exec_id"],
+                                    "success": True,
+                                    "data": {"action": "mute", "relayed": True},
+                                },
+                            }
+                        )
+                        break
+            fp_msgs = _recv_until(cws, lambda m: m.get("type") == "FAST_PATH_EXECUTED")
+            assert fp_msgs[-1]["result"]["data"]["relayed"] is True
+
 
 
 

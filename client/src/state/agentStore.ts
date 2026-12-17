@@ -23,6 +23,8 @@ export interface AgentStoreState {
   error: string | null;
   serverWakingMessage: string | null;
   hasBridgeEverConnected: boolean;
+  localBridgeStatus: "idle" | "connecting" | "connected" | "denied" | "error";
+  localBridgeError: string | null;
   blockedPopup: { label: string; url: string } | null;
   sessionId: string;
   pairCode: string;
@@ -84,6 +86,8 @@ const initialState: AgentStoreState = {
   error: null,
   serverWakingMessage: null,
   hasBridgeEverConnected: false,
+  localBridgeStatus: "idle",
+  localBridgeError: null,
   blockedPopup: null,
   sessionId: initialSessionId,
   pairCode: readInitialPairCode(initialSessionId),

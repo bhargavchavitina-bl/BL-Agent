@@ -1,6 +1,6 @@
 import { RingBufferAudioPlayer } from "../audio/audioPlayer";
 import { agentStore } from "../state/agentStore";
-import type { GuardrailRule, ServerEnvelope } from "../types/events";
+import type { CapabilitiesState, GuardrailRule, ServerEnvelope } from "../types/events";
 
 export function encodePcm16Base64(pcm16: Int16Array): string {
   const bytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
@@ -26,6 +26,12 @@ export function formatSiteLabelFromUrl(rawUrl: string): string {
 
 export class OrchestratorWsClient {
   private ws: WebSocket | null = null;
+  private localWs: WebSocket | null = null;
+  private localAgentInfo: {
+    indexedApps: number;
+    platform: string;
+    capabilities?: CapabilitiesState | null;
+  } | null = null;
   private url: string;
   private audioPlayer: RingBufferAudioPlayer;
   private seq = 0;
@@ -78,6 +84,15 @@ export class OrchestratorWsClient {
       const storedCode = agentStore.getState().pairCode.trim();
       if (storedCode) {
         this.sendPairSession(storedCode);
+      }
+      if (this.localWs && this.localWs.readyState === WebSocket.OPEN && this.localAgentInfo) {
+        this.sendJson({
+          type: "LOCAL_BRIDGE_STATUS",
+          connected: true,
+          indexed_apps: this.localAgentInfo.indexedApps,
+          platform: this.localAgentInfo.platform,
+          capabilities: this.localAgentInfo.capabilities ?? null,
+        });
       }
       if (agentStore.getState().micActive) {
         this.sendStartListening();
@@ -174,8 +189,10 @@ export class OrchestratorWsClient {
           const prev = prevState.telemetry;
           const geminiState =
             msg.telemetry.gemini_status ?? msg.telemetry.gemini_live ?? prev.geminiLive;
-          const nextBridge = msg.telemetry.os_bridge ?? prev.osBridge;
-          const bridgeNowOnline = nextBridge === "connected" || nextBridge === "ready";
+          const localOpen = Boolean(this.localWs && this.localWs.readyState === WebSocket.OPEN);
+          const nextBridge = localOpen ? "local_connected" : (msg.telemetry.os_bridge ?? prev.osBridge);
+          const bridgeNowOnline =
+            nextBridge === "connected" || nextBridge === "ready" || nextBridge === "local_connected";
           if (bridgeNowOnline) {
             try {
               localStorage.setItem("beamleap_desktop_seen", "true");
@@ -409,6 +426,12 @@ export class OrchestratorWsClient {
         }
         break;
 
+      case "CLIENT_BRIDGE_REQUEST":
+        if (msg.bridge_payload && this.localWs && this.localWs.readyState === WebSocket.OPEN) {
+          this.localWs.send(JSON.stringify(msg.bridge_payload));
+        }
+        break;
+
       case "ABORTED": {
         this.audioPlayer.flush();
         const rttMs =
@@ -445,6 +468,14 @@ export class OrchestratorWsClient {
       pendingPermission: null,
       lastAction: `Stopping (${reason})...`,
     });
+    if (this.localWs && this.localWs.readyState === WebSocket.OPEN) {
+      this.localWs.send(
+        JSON.stringify({
+          type: "BRIDGE_ABORT",
+          reason,
+        })
+      );
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(
         JSON.stringify({
@@ -568,6 +599,143 @@ export class OrchestratorWsClient {
     }
   }
 
+  async connectLocalAgent(port = 8765): Promise<void> {
+    if (
+      this.localWs &&
+      (this.localWs.readyState === WebSocket.OPEN ||
+        this.localWs.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+
+    // Safely query only loopback-network permission so older Chrome versions never throw
+    try {
+      if (typeof navigator !== "undefined" && navigator.permissions?.query) {
+        const perm = await navigator.permissions.query({
+          name: "loopback-network" as PermissionName,
+        });
+        if (perm.state === "denied") {
+          agentStore.setState({
+            localBridgeStatus: "denied",
+            localBridgeError:
+              "Local access is blocked. Fix: Lock/Site settings icon -> Apps on device / Local Network -> Allow, then click Connect Local Agent.",
+          });
+          return;
+        }
+      }
+    } catch {
+      // Ignore browsers that do not implement 'loopback-network' permission query
+    }
+
+    agentStore.setState({
+      localBridgeStatus: "connecting",
+      localBridgeError: null,
+    });
+
+    const localUrl = `ws://127.0.0.1:${port}`;
+    let lws: WebSocket;
+    try {
+      lws = new WebSocket(localUrl);
+    } catch {
+      agentStore.setState({
+        localBridgeStatus: "error",
+        localBridgeError:
+          "Could not open ws://127.0.0.1:8765. Check Lock/Site settings icon -> Apps on device / Local Network -> Allow.",
+      });
+      return;
+    }
+
+    this.localWs = lws;
+    let handshakeSeen = false;
+
+    lws.onopen = () => {
+      lws.send(JSON.stringify({ type: "BRIDGE_CLIENT_HELLO" }));
+    };
+
+    lws.onmessage = (event: MessageEvent<string>) => {
+      let data: Record<string, unknown>;
+      try {
+        data = JSON.parse(event.data) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const mtype = String(data.type ?? "").toUpperCase();
+      if (mtype === "BRIDGE_HELLO") {
+        handshakeSeen = true;
+        const indexedApps = Number(data.indexed_apps ?? 0);
+        const platform = String(data.platform ?? "win32");
+        const capabilities = (data.capabilities as CapabilitiesState | undefined) ?? null;
+        this.localAgentInfo = { indexedApps, platform, capabilities };
+        try {
+          localStorage.setItem("beamleap_desktop_seen", "true");
+        } catch {
+          // Ignore storage failures
+        }
+        const prev = agentStore.getState();
+        agentStore.setState({
+          localBridgeStatus: "connected",
+          localBridgeError: null,
+          hasBridgeEverConnected: true,
+          lastAction: `Local Agent connected (${indexedApps} apps)`,
+          telemetry: {
+            ...prev.telemetry,
+            osBridge: "local_connected",
+            indexedApps,
+            capabilities,
+          },
+        });
+        this.sendJson({
+          type: "LOCAL_BRIDGE_STATUS",
+          connected: true,
+          indexed_apps: indexedApps,
+          platform,
+          capabilities,
+        });
+        return;
+      }
+      if (mtype === "BRIDGE_STEP_RESULT" || mtype === "BRIDGE_FOREGROUND") {
+        this.sendJson({
+          type: "LOCAL_BRIDGE_RESPONSE",
+          bridge_payload: data,
+        });
+      }
+    };
+
+    lws.onclose = () => {
+      if (this.localWs === lws) {
+        this.localWs = null;
+      }
+      this.localAgentInfo = null;
+      const prev = agentStore.getState();
+      const wasDenied = prev.localBridgeStatus === "denied";
+      agentStore.setState({
+        localBridgeStatus: wasDenied ? "denied" : handshakeSeen ? "idle" : "error",
+        localBridgeError:
+          !handshakeSeen && !wasDenied
+            ? "Could not reach ws://127.0.0.1:8765. Run local_bridge.py --local in CMD, or check Lock/Site settings icon -> Apps on device / Local Network -> Allow."
+            : prev.localBridgeError,
+        telemetry: {
+          ...prev.telemetry,
+          osBridge: prev.hasBridgeEverConnected ? "disconnected" : "unpaired",
+        },
+      });
+      this.sendJson({
+        type: "LOCAL_BRIDGE_STATUS",
+        connected: false,
+      });
+    };
+
+    lws.onerror = () => {
+      if (!handshakeSeen && agentStore.getState().localBridgeStatus !== "denied") {
+        agentStore.setState({
+          localBridgeStatus: "error",
+          localBridgeError:
+            "Local agent connection failed. Ensure local_bridge.py --local is running and Lock/Site settings icon -> Apps on device / Local Network -> Allow.",
+        });
+      }
+    };
+  }
+
   disconnect(): void {
     this.shouldReconnect = false;
     this.clearColdStartTimer();
@@ -575,6 +743,8 @@ export class OrchestratorWsClient {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.localWs?.close();
+    this.localWs = null;
     this.ws?.close();
     this.ws = null;
   }
