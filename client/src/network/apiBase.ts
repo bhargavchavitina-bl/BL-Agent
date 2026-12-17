@@ -15,6 +15,8 @@ export interface PlatformReleaseStatus {
 
 export interface ReleaseStatusData {
   available: boolean;
+  status?: string;
+  reason?: string;
   windows: PlatformReleaseStatus;
   macos: PlatformReleaseStatus;
   linux: PlatformReleaseStatus;

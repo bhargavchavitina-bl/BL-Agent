@@ -497,8 +497,14 @@ def test_multi_user_paired_bridge_routing_and_isolation(
                     bridge_b.send_json({"type": "BRIDGE_HELLO", "pair_code": "BBB-222", "indexed_apps": 85})
 
 
-def test_zero_clickfix_endpoints_removed_and_health() -> None:
-    """Verify public ClickFix/script endpoints return 404 and /health succeeds."""
+def test_zero_clickfix_endpoints_removed_and_health(tmp_path: Path) -> None:
+    """Verify PowerShell/script endpoints return 404, GET /download/bridge.zip serves clean valid zip, and /health succeeds."""
+    import io
+    import os
+    import subprocess
+    import sys
+    import zipfile
+
     from local_bridge import parse_voiceos_uri
     from orchestrator.cloud_server import create_cloud_app
 
@@ -513,11 +519,39 @@ def test_zero_clickfix_endpoints_removed_and_health() -> None:
         for removed in (
             "/install.ps1?session=A7X-92K",
             "/download/local_bridge.py",
-            "/download/bridge.zip",
             "/c/testBoot123",
             "/c/testBoot123.sh",
         ):
             assert client.get(removed).status_code == 404
+
+        zip_resp = client.get("/download/bridge.zip")
+        assert zip_resp.status_code == 200
+        assert "application/zip" in zip_resp.headers.get("content-type", "")
+        with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+            names = set(zf.namelist())
+            assert "local_bridge.py" in names
+            assert "requirements-local.txt" in names
+            assert any(n.startswith("orchestrator/") and n.endswith(".py") for n in names)
+            assert any(n.startswith("adapters/") and n.endswith(".py") for n in names)
+            assert not any(
+                n.startswith(("client/", "tests/", ".git/", "installer/", ".env"))
+                or "/.env" in n
+                or n.endswith(".db")
+                for n in names
+            )
+            extract_dir = tmp_path / "unzipped_bridge"
+            zf.extractall(extract_dir)
+
+        proc = subprocess.run(
+            [sys.executable, "-c", "import adapters, orchestrator.tools.dispatcher, local_bridge; print('BRIDGE_ZIP_IMPORT_OK')"],
+            cwd=str(extract_dir),
+            env={**os.environ, "PYTHONPATH": str(extract_dir)},
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "BRIDGE_ZIP_IMPORT_OK" in proc.stdout
 
         resp = client.get("/health")
         assert resp.status_code == 200
@@ -734,7 +768,7 @@ async def test_beamleap_desktop_packaging_consent_ipc_and_capabilities(tmp_path:
 
 
 def test_release_status_head_check_and_5min_cache(monkeypatch: Any) -> None:
-    """Verify /api/release-status per-OS availability and 5-minute cache."""
+    """Verify /api/release-status GitHub Releases API, non-GitHub HEAD fallback, 5-min cache, and ?refresh=1."""
     from orchestrator import cloud_server as cs
 
     head_calls: list[str] = []
@@ -749,7 +783,7 @@ def test_release_status_head_check_and_5min_cache(monkeypatch: Any) -> None:
             return url.endswith(".exe") or url.endswith(".AppImage")
         return True
 
-    monkeypatch.setattr(cs, "_check_release_asset_head", fake_head)
+    monkeypatch.setattr(cs, "_check_non_github_asset", fake_head)
     monkeypatch.setattr(cs.time, "time", lambda: fake_now["t"])
     monkeypatch.setenv("RELEASE_BASE_URL", "https://example.com/releases/latest/download")
 
@@ -759,10 +793,12 @@ def test_release_status_head_check_and_5min_cache(monkeypatch: Any) -> None:
         assert r1.status_code == 200
         d1 = r1.json()
         assert d1["available"] is False
+        assert d1["reason"] == "missing_assets"
         assert d1["windows"] == {"url": "https://example.com/releases/latest/download/BeamLeap-Setup-Windows.exe", "available": False}
         assert d1["macos"] == {"url": "https://example.com/releases/latest/download/BeamLeap-macOS-arm64.dmg", "available": False}
         assert d1["linux"] == {"url": "https://example.com/releases/latest/download/BeamLeap-Linux-x86_64.AppImage", "available": False}
-        assert len(head_calls) == 3
+        # Checks .exe, .dmg, .AppImage, then .tar.gz fallback for Linux
+        assert len(head_calls) == 4
 
         # Cached within 5 minutes even if upstream state changes
         mode["state"] = "partial"
@@ -770,18 +806,81 @@ def test_release_status_head_check_and_5min_cache(monkeypatch: Any) -> None:
         r2 = client.get("/api/release-status")
         assert r2.status_code == 200
         assert r2.json()["available"] is False
-        assert len(head_calls) == 3
+        assert len(head_calls) == 4
 
-        # Re-checks once 5-minute TTL (300s) expires
-        fake_now["t"] = 1301.0
+        # ?refresh=1 bypasses the 5-minute cache immediately (.AppImage is True so no .tar.gz check)
+        r2_refresh = client.get("/api/release-status?refresh=1")
+        assert r2_refresh.status_code == 200
+        d2r = r2_refresh.json()
+        assert d2r["available"] is True
+        assert d2r["reason"] == "ok"
+        assert d2r["windows"]["available"] is True
+        assert d2r["macos"]["available"] is False
+        assert d2r["linux"]["available"] is True
+        assert len(head_calls) == 7
+
+        # Re-checks automatically once 5-minute TTL (300s) expires
+        mode["state"] = "all"
+        fake_now["t"] = 1600.0
         r3 = client.get("/api/release-status")
         assert r3.status_code == 200
-        d3 = r3.json()
-        assert d3["available"] is True
-        assert d3["windows"]["available"] is True
-        assert d3["macos"]["available"] is False
-        assert d3["linux"]["available"] is True
-        assert len(head_calls) == 6
+        assert r3.json()["macos"]["available"] is True
+        assert len(head_calls) == 10
+
+    # GitHub Releases API parsing: live assets, Linux .tar.gz fallback, 404 reasons, 403 rate limit
+    gh_calls: list[str] = []
+    gh_scenario = {"case": "tar_gz_fallback"}
+
+    def fake_gh_json(url: str, *, headers: dict[str, str], timeout_s: float = 5.0) -> tuple[int, dict[str, Any]]:
+        gh_calls.append(url)
+        case = gh_scenario["case"]
+        if case == "tar_gz_fallback":
+            return (
+                200,
+                {
+                    "assets": [
+                        {"name": "BeamLeap-Setup-Windows.exe", "browser_download_url": "https://cdn.example/win.exe"},
+                        {"name": "BeamLeap-Linux-x86_64.tar.gz", "browser_download_url": "https://cdn.example/linux.tar.gz"},
+                    ]
+                },
+            )
+        if case == "no_published_release":
+            if url.endswith("/releases/latest"):
+                return (404, {})
+            return (200, {"full_name": "bhargavchavitina-bl/BL-Agent"})
+        if case == "private_or_not_found":
+            return (404, {})
+        if case == "rate_limited":
+            return (403, {})
+        return (200, {"assets": []})
+
+    monkeypatch.setattr(cs, "_http_get_json", fake_gh_json)
+    monkeypatch.setenv("RELEASE_BASE_URL", "https://github.com/bhargavchavitina-bl/BL-Agent/releases/latest/download")
+    app_gh = cs.create_cloud_app()
+    with TestClient(app_gh) as client_gh:
+        res_ok = client_gh.get("/api/release-status?refresh=1").json()
+        assert res_ok["available"] is True
+        assert res_ok["reason"] == "ok"
+        assert res_ok["windows"] == {"url": "https://cdn.example/win.exe", "available": True}
+        assert res_ok["macos"]["available"] is False
+        assert res_ok["linux"] == {"url": "https://cdn.example/linux.tar.gz", "available": True}
+
+        gh_scenario["case"] = "no_published_release"
+        res_none = client_gh.get("/api/release-status?refresh=1").json()
+        assert res_none["available"] is False and res_none["reason"] == "no_published_release"
+
+        gh_scenario["case"] = "private_or_not_found"
+        res_priv = client_gh.get("/api/release-status?refresh=1").json()
+        assert res_priv["available"] is False and res_priv["reason"] == "private_or_not_found"
+
+        gh_scenario["case"] = "rate_limited"
+        res_rl = client_gh.get("/api/release-status?refresh=1").json()
+        assert res_rl["available"] is False and res_rl["reason"] == "rate_limited"
+
+        gh_scenario["case"] = "empty_assets"
+        res_empty = client_gh.get("/api/release-status?refresh=1").json()
+        assert res_empty["available"] is False and res_empty["reason"] == "missing_assets"
+    assert len(gh_calls) >= 5
 
 
 @pytest.mark.asyncio
@@ -943,6 +1042,90 @@ async def test_four_layer_engine_routing_vision_loop_and_guardrails(tmp_path: Pa
     assert fb_res.success is True
     assert fb_res.layer == "Vision"
     assert fb_res.data.get("vision_fallback") is True
+
+
+def test_stateless_hmac_bootstrap_survives_restart_and_sqlite_nonce(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify stateless HMAC bootstrap & device tokens survive restarts and reject replays/expiry."""
+    from orchestrator import cloud_server as cs
+
+    db_path = tmp_path / "nonces.db"
+    monkeypatch.setenv("SESSION_SIGNING_SECRET", "super-secret-signing-key-for-tests-123")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path}")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://bl-agent.onrender.com")
+    monkeypatch.delenv("BRIDGE_TOKEN", raising=False)
+
+    # Instance 1 mints stateless bootstrap_id
+    app1 = cs.create_cloud_app()
+    with TestClient(app1) as c1:
+        boot = c1.post("/api/bootstrap-session")
+        assert boot.status_code == 200
+        boot_data = boot.json()
+        bootstrap_id = boot_data["bootstrap_id"]
+        pair_code = boot_data["pair_code"]
+
+    # Instance 2 (simulates cold start / RAM wipe) claims the bootstrap_id minted by Instance 1
+    app2 = cs.create_cloud_app()
+    with TestClient(app2) as c2:
+        claim = c2.post(f"/api/bootstrap-claim/{bootstrap_id}")
+        assert claim.status_code == 200
+        claim_data = claim.json()
+        assert claim_data["pair_code"] == pair_code
+        device_token = claim_data["bridge_token"]
+        assert device_token.startswith("blt.")
+
+    # Instance 3 (another cold start) rejects replay via SQLite nonce store, and accepts blt. device token for /ws/bridge
+    app3 = cs.create_cloud_app()
+    with TestClient(app3) as c3:
+        replay = c3.post(f"/api/bootstrap-claim/{bootstrap_id}")
+        assert replay.status_code == 410
+
+        from starlette.websockets import WebSocketDisconnect
+
+        # Mismatched pair_code must be rejected with WS close 1008
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with c3.websocket_connect("/ws/bridge") as bad_ws:
+                bad_ws.send_json({"type": "BRIDGE_HELLO", "token": device_token, "pair_code": "ZZZ-999"})
+                bad_ws.receive_json()
+        assert exc_info.value.code == 1008
+
+        # Matching pair_code connects cleanly even after restart and notifies paired client
+        with c3.websocket_connect("/ws/client") as client_ws:
+            _ = [client_ws.receive_json() for _ in range(3)]  # initial handshake messages
+            client_ws.send_json({"type": "pair_session", "pair_code": pair_code})
+            pair_msgs = _recv_until(
+                client_ws,
+                lambda m: m.get("type") == "TRANSCRIPT" and "Web Mode ready" in str(m.get("text") or ""),
+            )
+            assert any("Web Mode ready" in str(m.get("text") or "") for m in pair_msgs)
+
+            with c3.websocket_connect("/ws/bridge") as ok_ws:
+                ok_ws.send_json({"type": "BRIDGE_HELLO", "token": device_token, "pair_code": pair_code, "indexed_apps": 12})
+                on_msgs = _recv_until(
+                    client_ws,
+                    lambda m: (
+                        m.get("type") == "TELEMETRY"
+                        and m.get("telemetry", {}).get("os_bridge") == "connected"
+                        and m.get("telemetry", {}).get("indexed_apps") == 12
+                    ),
+                )
+                assert on_msgs[-1]["telemetry"]["indexed_apps"] == 12
+                assert on_msgs[-1]["telemetry"]["pair_code"] == pair_code
+
+        # Expired bootstrap token returns 410
+        import hashlib
+        import hmac as _hmac
+        import json
+
+        exp_payload_b64 = cs._b64u_encode(
+            json.dumps({"p": "EXP-123", "e": int(cs.time.time()) - 30, "n": "expirednonce1"}, separators=(",", ":")).encode("utf-8")
+        )
+        exp_sig_b64 = cs._b64u_encode(
+            _hmac.new(cs.resolve_session_signing_secret(), exp_payload_b64.encode("ascii"), hashlib.sha256).digest()
+        )
+        expired_tok = f"{exp_payload_b64}.{exp_sig_b64}"
+        exp_resp = c3.post(f"/api/bootstrap-claim/{expired_tok}")
+        assert exp_resp.status_code == 410
+
 
 
 

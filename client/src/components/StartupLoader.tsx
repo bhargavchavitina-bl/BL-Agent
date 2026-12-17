@@ -111,7 +111,7 @@ export function StartupLoader({ connected, onFinish }: StartupLoaderProps) {
               padding: "6px 10px",
             }}
           >
-            Waking up server — this can take ~30–60s after idle
+            Waking Beam Leap server (can take ~1 min on cold start)...
           </p>
         )}
       </div>

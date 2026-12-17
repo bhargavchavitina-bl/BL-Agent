@@ -21,6 +21,9 @@ export interface AgentStoreState {
   lastAction: string;
   lastStopLatencyMs: number | null;
   error: string | null;
+  serverWakingMessage: string | null;
+  hasBridgeEverConnected: boolean;
+  blockedPopup: { label: string; url: string } | null;
   sessionId: string;
   pairCode: string;
   telemetry: TelemetryState;
@@ -79,6 +82,9 @@ const initialState: AgentStoreState = {
   lastAction: "Ready",
   lastStopLatencyMs: null,
   error: null,
+  serverWakingMessage: null,
+  hasBridgeEverConnected: false,
+  blockedPopup: null,
   sessionId: initialSessionId,
   pairCode: readInitialPairCode(initialSessionId),
   telemetry: {

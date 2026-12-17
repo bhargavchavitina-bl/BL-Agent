@@ -158,6 +158,10 @@ export function App() {
     wsRef.current?.sendSetApiKey(apiKey);
   };
 
+  const handlePairRemoteLaptop = (pairCode: string) => {
+    wsRef.current?.sendPairSession(pairCode);
+  };
+
   const bridgeOnline =
     state.telemetry.osBridge === "connected" || state.telemetry.osBridge === "ready";
 
@@ -334,6 +338,63 @@ export function App() {
           </div>
         )}
 
+        {state.blockedPopup && (
+          <div
+            role="alert"
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              padding: "10px 16px",
+              borderRadius: 12,
+              background: "rgba(245, 158, 11, 0.16)",
+              border: "1px solid rgba(245, 158, 11, 0.4)",
+              fontSize: 13,
+              color: "#fde68a",
+            }}
+          >
+            <span>
+              Browser blocked opening {state.blockedPopup.label} automatically.
+            </span>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <a
+                href={state.blockedPopup.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => agentStore.setState({ blockedPopup: null })}
+                style={{
+                  padding: "6px 14px",
+                  borderRadius: 999,
+                  background: "#0284c7",
+                  color: "#ffffff",
+                  textDecoration: "none",
+                  fontWeight: 700,
+                  fontSize: 12,
+                }}
+              >
+                Open {state.blockedPopup.label}
+              </a>
+              <button
+                type="button"
+                onClick={() => agentStore.setState({ blockedPopup: null })}
+                style={{
+                  background: "transparent",
+                  border: "1px solid rgba(253, 230, 138, 0.35)",
+                  color: "#fde68a",
+                  borderRadius: 999,
+                  padding: "5px 10px",
+                  fontSize: 11.5,
+                  cursor: "pointer",
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Section 2: Voice HUD Controller */}
         <VoiceHudController
           state={state}
@@ -350,7 +411,10 @@ export function App() {
             gap: 14,
           }}
         >
-          <TranscriptPanel transcripts={state.transcripts} />
+          <TranscriptPanel
+            transcripts={state.transcripts}
+            onConnectDesktop={() => setConnectModalOpen(true)}
+          />
           <TaskTimeline
             workflows={state.workflows}
             pendingPermission={state.pendingPermission}
@@ -378,6 +442,8 @@ export function App() {
       <ConnectLaptopModal
         open={connectModalOpen}
         wsUrl={WS_URL}
+        connected={state.connected}
+        geminiLive={state.telemetry.geminiLive}
         bridgeOnline={bridgeOnline}
         capabilities={state.telemetry.capabilities}
         bootstrapSession={bootstrapSession}
@@ -385,6 +451,7 @@ export function App() {
         bootstrapError={bootstrapError}
         onEnsureBootstrap={handleEnsureBootstrap}
         onGenerateFresh={handleGenerateFreshBootstrap}
+        onPairRemoteLaptop={handlePairRemoteLaptop}
         onClose={() => setConnectModalOpen(false)}
       />
     </div>

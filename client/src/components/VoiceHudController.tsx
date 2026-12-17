@@ -27,6 +27,11 @@ export function VoiceHudController({
 }: VoiceHudControllerProps) {
   const [commandInput, setCommandInput] = useState("");
   const dotColor = MODE_COLORS[state.mode];
+  const bridgeOnline =
+    state.telemetry.osBridge === "connected" || state.telemetry.osBridge === "ready";
+  const placeholderText = bridgeOnline
+    ? "Type or speak any desktop command (e.g., 'Open Calculator', 'Organize my Downloads')..."
+    : "Ask a question or open a website (e.g., 'Open YouTube and search Python tutorials')...";
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -151,7 +156,7 @@ export function VoiceHudController({
           type="text"
           value={commandInput}
           onChange={(e) => setCommandInput(e.target.value)}
-          placeholder="Type or speak any command (e.g., 'Open YouTube and search for Python tutorials', 'Open Google Pay')..."
+          placeholder={placeholderText}
           style={{
             flex: 1,
             padding: "9px 12px",
@@ -182,6 +187,11 @@ export function VoiceHudController({
         </button>
       </form>
 
+      {state.serverWakingMessage && !state.connected && (
+        <div style={{ fontSize: 12, color: "#fcd34d" }}>
+          {state.serverWakingMessage}
+        </div>
+      )}
       {state.error && (
         <div style={{ fontSize: 12, color: "#f87171" }}>Error: {state.error}</div>
       )}

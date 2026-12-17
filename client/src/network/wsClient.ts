@@ -11,18 +11,40 @@ export function encodePcm16Base64(pcm16: Int16Array): string {
   return btoa(binary);
 }
 
+export function formatSiteLabelFromUrl(rawUrl: string): string {
+  try {
+    const host = new URL(rawUrl).hostname.replace(/^www\./, "").toLowerCase();
+    if (host.includes("youtube")) return "YouTube";
+    if (host.includes("mail.google")) return "Gmail";
+    if (host.includes("google")) return "Google";
+    if (host.includes("github")) return "GitHub";
+    return host || "Site";
+  } catch {
+    return "Site";
+  }
+}
+
 export class OrchestratorWsClient {
   private ws: WebSocket | null = null;
   private url: string;
   private audioPlayer: RingBufferAudioPlayer;
   private seq = 0;
   private reconnectTimer: number | null = null;
+  private coldStartTimer: number | null = null;
+  private hasOpenedOnce = false;
   private shouldReconnect = true;
   private lastStopSentAtMs: number | null = null;
 
   constructor(url: string, audioPlayer: RingBufferAudioPlayer) {
     this.url = url;
     this.audioPlayer = audioPlayer;
+  }
+
+  private clearColdStartTimer(): void {
+    if (this.coldStartTimer !== null) {
+      window.clearTimeout(this.coldStartTimer);
+      this.coldStartTimer = null;
+    }
   }
 
   connect(): void {
@@ -35,11 +57,24 @@ export class OrchestratorWsClient {
       return;
     }
 
+    this.clearColdStartTimer();
+    this.coldStartTimer = window.setTimeout(() => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        const msg = "Waking Beam Leap server (can take ~1 min on cold start)...";
+        agentStore.setState({
+          serverWakingMessage: msg,
+          lastAction: msg,
+        });
+      }
+    }, 3000);
+
     const ws = new WebSocket(this.url);
     this.ws = ws;
 
     ws.onopen = () => {
-      agentStore.setState({ connected: true, error: null });
+      this.hasOpenedOnce = true;
+      this.clearColdStartTimer();
+      agentStore.setState({ connected: true, error: null, serverWakingMessage: null });
       const storedCode = agentStore.getState().pairCode.trim();
       if (storedCode) {
         this.sendPairSession(storedCode);
@@ -50,26 +85,67 @@ export class OrchestratorWsClient {
     };
 
     ws.onclose = () => {
+      this.clearColdStartTimer();
+      const prevState = agentStore.getState();
+      const waking = "Waking Beam Leap server (can take ~1 min on cold start)...";
       agentStore.setState({
         connected: false,
+        serverWakingMessage: !this.hasOpenedOnce ? waking : prevState.serverWakingMessage,
         telemetry: {
-          ...agentStore.getState().telemetry,
-          osBridge: "disconnected",
+          ...prevState.telemetry,
+          osBridge: prevState.hasBridgeEverConnected ? "disconnected" : prevState.telemetry.osBridge,
         },
       });
       this.ws = null;
       if (this.shouldReconnect) {
-        this.reconnectTimer = window.setTimeout(() => this.connect(), 1200);
+        this.reconnectTimer = window.setTimeout(() => this.connect(), 1500);
       }
     };
 
     ws.onerror = () => {
-      agentStore.setState({ error: "Orchestrator WebSocket error" });
+      const waking = "Waking Beam Leap server (can take ~1 min on cold start)...";
+      if (!this.hasOpenedOnce) {
+        agentStore.setState({ serverWakingMessage: waking, lastAction: waking });
+      } else {
+        agentStore.setState({ error: "Reconnecting to Beam Leap orchestrator..." });
+      }
     };
 
     ws.onmessage = (event: MessageEvent<string>) => {
       this.handleMessage(event.data);
     };
+  }
+
+  private openExternalWithFallback(url: string, detail?: string): void {
+    const label = formatSiteLabelFromUrl(url);
+    let blocked = false;
+    try {
+      const opened = window.open(url, "_blank", "noopener,noreferrer");
+      if (!opened || opened.closed || typeof opened.closed === "undefined") {
+        blocked = true;
+      }
+    } catch {
+      blocked = true;
+    }
+    if (blocked) {
+      agentStore.setState({
+        blockedPopup: { label, url },
+        lastAction: `Popup blocked — click Open ${label}`,
+      });
+      agentStore.appendTranscript({
+        speaker: "assistant",
+        text: `Browser blocked opening ${label} automatically. Click below to open it:`,
+        timestampMs: Date.now(),
+        actionType: "open_url",
+        actionLabel: `Open ${label}`,
+        actionUrl: url,
+      });
+    } else {
+      agentStore.setState({
+        blockedPopup: null,
+        lastAction: detail ?? `Opened ${url} in browser`,
+      });
+    }
   }
 
   private handleMessage(raw: string): void {
@@ -94,17 +170,28 @@ export class OrchestratorWsClient {
 
       case "TELEMETRY":
         if (msg.telemetry) {
-          const prev = agentStore.getState().telemetry;
+          const prevState = agentStore.getState();
+          const prev = prevState.telemetry;
           const geminiState =
             msg.telemetry.gemini_status ?? msg.telemetry.gemini_live ?? prev.geminiLive;
+          const nextBridge = msg.telemetry.os_bridge ?? prev.osBridge;
+          const bridgeNowOnline = nextBridge === "connected" || nextBridge === "ready";
+          if (bridgeNowOnline) {
+            try {
+              localStorage.setItem("beamleap_desktop_seen", "true");
+            } catch {
+              // Ignore storage error
+            }
+          }
           agentStore.setState({
             ...(msg.telemetry.pair_code !== undefined && msg.telemetry.pair_code !== ""
               ? { pairCode: msg.telemetry.pair_code }
               : {}),
+            hasBridgeEverConnected: prevState.hasBridgeEverConnected || bridgeNowOnline,
             telemetry: {
               geminiLive: geminiState,
               indexedApps: msg.telemetry.indexed_apps ?? prev.indexedApps,
-              osBridge: msg.telemetry.os_bridge ?? prev.osBridge,
+              osBridge: nextBridge,
               capabilities:
                 msg.telemetry.capabilities !== undefined
                   ? msg.telemetry.capabilities
@@ -134,6 +221,9 @@ export class OrchestratorWsClient {
             speaker,
             text: msg.text,
             timestampMs: msg.timestamp_ms ?? Date.now(),
+            actionType: msg.action_type,
+            actionLabel: msg.action_label,
+            actionUrl: msg.action_url,
           });
           if (
             speaker === "assistant" &&
@@ -315,14 +405,7 @@ export class OrchestratorWsClient {
 
       case "CLIENT_WEB_ACTION":
         if (msg.url) {
-          try {
-            window.open(msg.url, "_blank", "noopener,noreferrer");
-          } catch {
-            // Ignore popup block in headless tests
-          }
-          agentStore.setState({
-            lastAction: msg.detail ?? `Opened ${msg.url} in browser`,
-          });
+          this.openExternalWithFallback(msg.url, msg.detail);
         }
         break;
 
@@ -430,8 +513,7 @@ export class OrchestratorWsClient {
       url = "https://www.google.com";
     }
     if (url) {
-      window.open(url, "_blank", "noopener,noreferrer");
-      agentStore.setState({ lastAction: `Opened in Web Mode: ${url}` });
+      this.openExternalWithFallback(url, `Opened in Web Mode: ${url}`);
     }
   }
 
@@ -488,6 +570,7 @@ export class OrchestratorWsClient {
 
   disconnect(): void {
     this.shouldReconnect = false;
+    this.clearColdStartTimer();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

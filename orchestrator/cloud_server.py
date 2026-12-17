@@ -10,15 +10,18 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
 import re
 import secrets
+import sqlite3
 import time
 import uuid
 import urllib.error
 import urllib.request
+import zipfile
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -28,7 +31,7 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from orchestrator.config import Settings, get_settings, persist_api_key
@@ -57,13 +60,110 @@ from orchestrator.voice.gemini_live_client import GeminiLiveSessionManager
 logger = logging.getLogger(__name__)
 
 _PAIR_CLEAN_RE = re.compile(r"[^A-Z0-9]")
-_BOOTSTRAP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_BOOTSTRAP_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{8,256}$")
+_GITHUB_RELEASE_RE = re.compile(
+    r"^https?://github\.com/([^/]+)/([^/]+)/releases(?:/|$)", re.IGNORECASE
+)
 _PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 BOOTSTRAP_TTL_SECONDS = 600
 BOOTSTRAP_MAX_PENDING = 200
+NONCE_CACHE_MAXLEN = 2000
 DEFAULT_PUBLIC_BASE_URL = "https://bl-agent.onrender.com"
 DEFAULT_RELEASE_BASE_URL = "https://github.com/bhargavchavitina-bl/BL-Agent/releases/latest/download"
 RELEASE_STATUS_CACHE_TTL_SECONDS = 300
+_EPHEMERAL_FALLBACK_SECRET = secrets.token_bytes(32)
+_WARNED_EPHEMERAL_SECRET = False
+
+
+def _b64u_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64u_decode(data: str) -> bytes:
+    pad = "=" * ((4 - len(data) % 4) % 4)
+    return base64.urlsafe_b64decode((data + pad).encode("ascii"))
+
+
+def resolve_session_signing_secret() -> bytes:
+    """Resolve HMAC-SHA256 key from SESSION_SIGNING_SECRET or BRIDGE_TOKEN (survives Render restarts)."""
+    global _WARNED_EPHEMERAL_SECRET
+    explicit = os.environ.get("SESSION_SIGNING_SECRET", "").strip()
+    if explicit:
+        return hashlib.sha256(explicit.encode("utf-8")).digest()
+    bridge_tok = os.environ.get("BRIDGE_TOKEN", "").strip()
+    if bridge_tok:
+        return hashlib.sha256(f"beamleap-bootstrap:{bridge_tok}".encode("utf-8")).digest()
+    if not _WARNED_EPHEMERAL_SECRET:
+        _WARNED_EPHEMERAL_SECRET = True
+        logger.warning(
+            "Neither SESSION_SIGNING_SECRET nor BRIDGE_TOKEN is configured; "
+            "stateless bootstrap tokens generated before a restart will not validate after restart."
+        )
+    return _EPHEMERAL_FALLBACK_SECRET
+
+
+class ConsumedNonceStore:
+    """Bounded replay protection store with optional SQLite persistence via DATABASE_URL.
+
+    Stateless HMAC signing alone preserves unclaimed bootstrap links and per-device tokens
+    across Render restarts; configuring SQLite DATABASE_URL persists replay nonces across
+    single-host restarts and an external store is recommended for multi-worker deployments.
+    """
+
+    def __init__(self, database_url: str | None = None, *, maxlen: int = NONCE_CACHE_MAXLEN) -> None:
+        self._mem_queue: deque[str] = deque()
+        self._mem_set: set[str] = set()
+        self._maxlen = maxlen
+        self._sqlite_path: str | None = None
+
+        raw_db = (database_url if database_url is not None else os.environ.get("DATABASE_URL", "")).strip()
+        if raw_db.startswith("sqlite:///"):
+            self._sqlite_path = raw_db[len("sqlite:///") :]
+        elif raw_db.startswith("sqlite://"):
+            self._sqlite_path = raw_db[len("sqlite://") :]
+        elif raw_db.endswith(".db") or raw_db == ":memory:":
+            self._sqlite_path = raw_db
+
+        if self._sqlite_path:
+            try:
+                if self._sqlite_path != ":memory:":
+                    Path(self._sqlite_path).parent.mkdir(parents=True, exist_ok=True)
+                with sqlite3.connect(self._sqlite_path) as conn:
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS consumed_nonces (nonce TEXT PRIMARY KEY, expires_at REAL)"
+                    )
+            except Exception as exc:
+                logger.warning("SQLite nonce store init failed (%s); using bounded RAM store.", exc)
+                self._sqlite_path = None
+
+    def consume_if_fresh(self, nonce: str, *, expires_at: float) -> bool:
+        """Return True and record nonce if unused; return False if replayed."""
+        if not nonce:
+            return False
+        now = time.time()
+        if self._sqlite_path:
+            try:
+                with sqlite3.connect(self._sqlite_path) as conn:
+                    conn.execute("DELETE FROM consumed_nonces WHERE expires_at < ?", (now,))
+                    cur = conn.execute("SELECT 1 FROM consumed_nonces WHERE nonce = ?", (nonce,))
+                    if cur.fetchone() is not None:
+                        return False
+                    conn.execute(
+                        "INSERT INTO consumed_nonces (nonce, expires_at) VALUES (?, ?)",
+                        (nonce, expires_at),
+                    )
+                    return True
+            except Exception as exc:
+                logger.debug("SQLite nonce fallback to RAM (%s)", exc)
+
+        if nonce in self._mem_set:
+            return False
+        self._mem_set.add(nonce)
+        self._mem_queue.append(nonce)
+        while len(self._mem_queue) > self._maxlen:
+            evicted = self._mem_queue.popleft()
+            self._mem_set.discard(evicted)
+        return True
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -71,21 +171,122 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _check_release_asset_head(url: str, timeout_s: float = 4.0) -> bool:
-    """Return True iff HTTP HEAD responds with 200 or 302 (never sending users to a 404)."""
+def _parse_github_owner_repo(release_base_url: str) -> tuple[str, str] | None:
+    m = _GITHUB_RELEASE_RE.match(release_base_url.strip())
+    if not m:
+        return None
+    return m.group(1), m.group(2)
+
+
+def _check_non_github_asset(url: str, timeout_s: float = 4.0) -> bool:
+    """HEAD without redirects accepting 200/302, with small Range GET fallback."""
     opener = urllib.request.build_opener(_NoRedirectHandler)
-    req = urllib.request.Request(
+    head_req = urllib.request.Request(
         url,
         method="HEAD",
         headers={"User-Agent": "BeamLeap-ReleaseCheck/1.0"},
     )
     try:
-        with opener.open(req, timeout=timeout_s) as resp:
-            return getattr(resp, "status", 0) in {200, 302}
+        with opener.open(head_req, timeout=timeout_s) as resp:
+            if getattr(resp, "status", 0) in {200, 302}:
+                return True
+    except urllib.error.HTTPError as exc:
+        if exc.code == 302:
+            return True
+    except Exception:
+        pass
+
+    get_req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": "BeamLeap-ReleaseCheck/1.0", "Range": "bytes=0-1023"},
+    )
+    try:
+        with opener.open(get_req, timeout=timeout_s) as resp:
+            return getattr(resp, "status", 0) in {200, 206, 302}
     except urllib.error.HTTPError as exc:
         return exc.code == 302
     except Exception:
         return False
+
+
+def _http_get_json(url: str, *, headers: dict[str, str], timeout_s: float = 5.0) -> tuple[int, dict[str, Any]]:
+    req = urllib.request.Request(url, method="GET", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return int(getattr(resp, "status", 200)), body if isinstance(body, dict) else {}
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), {}
+
+
+def _fetch_github_release_status(owner: str, repo: str, release_base: str) -> dict[str, Any]:
+    """Query GitHub Releases API for latest uploaded installer assets without triggering CDN 403s."""
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "BeamLeap-Server",
+    }
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+    win_default = f"{release_base}/BeamLeap-Setup-Windows.exe"
+    mac_default = f"{release_base}/BeamLeap-macOS-arm64.dmg"
+    lin_default = f"{release_base}/BeamLeap-Linux-x86_64.AppImage"
+
+    try:
+        status_code, data = _http_get_json(api_url, headers=headers)
+    except Exception:
+        status_code, data = 0, {}
+
+    if status_code == 200:
+        assets = {
+            str(item.get("name") or ""): str(item.get("browser_download_url") or "")
+            for item in (data.get("assets") or [])
+            if isinstance(item, dict) and item.get("name")
+        }
+        win_url = assets.get("BeamLeap-Setup-Windows.exe") or win_default
+        mac_url = assets.get("BeamLeap-macOS-arm64.dmg") or mac_default
+        win_ok = "BeamLeap-Setup-Windows.exe" in assets
+        mac_ok = "BeamLeap-macOS-arm64.dmg" in assets
+
+        if "BeamLeap-Linux-x86_64.AppImage" in assets:
+            lin_ok = True
+            lin_url = assets["BeamLeap-Linux-x86_64.AppImage"] or lin_default
+        elif "BeamLeap-Linux-x86_64.tar.gz" in assets:
+            lin_ok = True
+            lin_url = assets["BeamLeap-Linux-x86_64.tar.gz"] or f"{release_base}/BeamLeap-Linux-x86_64.tar.gz"
+        else:
+            lin_ok = False
+            lin_url = lin_default
+
+        available = bool(win_ok or mac_ok or lin_ok)
+        reason = "ok" if available else "missing_assets"
+        return {
+            "available": available,
+            "status": reason,
+            "reason": reason,
+            "windows": {"url": win_url, "available": win_ok},
+            "macos": {"url": mac_url, "available": mac_ok},
+            "linux": {"url": lin_url, "available": lin_ok},
+        }
+
+    if status_code == 404:
+        try:
+            repo_code, _ = _http_get_json(f"https://api.github.com/repos/{owner}/{repo}", headers=headers)
+        except Exception:
+            repo_code = 0
+        reason = "no_published_release" if repo_code == 200 else "private_or_not_found"
+    elif status_code in {403, 429}:
+        reason = "rate_limited"
+    else:
+        reason = "error"
+
+    return {
+        "available": False,
+        "status": reason,
+        "reason": reason,
+        "windows": {"url": win_default, "available": False},
+        "macos": {"url": mac_default, "available": False},
+        "linux": {"url": lin_default, "available": False},
+    }
 
 
 def normalize_pair_code(raw: str | None) -> str:
@@ -98,6 +299,60 @@ def normalize_pair_code(raw: str | None) -> str:
 
 def _hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+_BRIDGE_ZIP_CACHE: dict[str, Any] = {"sig": None, "bytes": b""}
+
+
+def _iter_bridge_bundle_files(repo_root: Path) -> list[tuple[Path, str]]:
+    """Collect local_bridge.py, requirements-local.txt, adapters/, and orchestrator/ cleanly without secrets."""
+    candidates: list[tuple[Path, str]] = []
+    for fixed_name in ("local_bridge.py", "requirements-local.txt"):
+        fpath = repo_root / fixed_name
+        if fpath.is_file():
+            candidates.append((fpath, fixed_name))
+
+    excluded_dirs = {"__pycache__", ".pytest_cache", ".git", ".venv", "venv", "node_modules", "tests", "client", "installer"}
+    for pkg_dir_name in ("adapters", "orchestrator"):
+        pkg_root = repo_root / pkg_dir_name
+        if not pkg_root.is_dir():
+            continue
+        for path in sorted(pkg_root.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(repo_root)
+            rel_parts = set(rel.parts)
+            if rel_parts & excluded_dirs:
+                continue
+            name_lower = path.name.lower()
+            if (
+                name_lower.startswith(".env")
+                or name_lower.endswith((".pyc", ".pyo", ".db", ".sqlite", ".pem", ".key", ".log"))
+                or path.suffix.lower() != ".py"
+            ):
+                continue
+            candidates.append((path, rel.as_posix()))
+
+    return sorted(candidates, key=lambda item: item[1])
+
+
+def build_bridge_zip_bytes(repo_root: Path | None = None) -> bytes:
+    """Assemble and cache bridge.zip in memory keyed by source file mtimes."""
+    root = repo_root or Path(__file__).resolve().parent.parent
+    files = _iter_bridge_bundle_files(root)
+    sig = tuple((arc, p.stat().st_mtime_ns, p.stat().st_size) for p, arc in files)
+    if repo_root is None and _BRIDGE_ZIP_CACHE["sig"] == sig and _BRIDGE_ZIP_CACHE["bytes"]:
+        return bytes(_BRIDGE_ZIP_CACHE["bytes"])
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for src_path, arcname in files:
+            zf.write(src_path, arcname=arcname)
+    data = buf.getvalue()
+    if repo_root is None:
+        _BRIDGE_ZIP_CACHE["sig"] = sig
+        _BRIDGE_ZIP_CACHE["bytes"] = data
+    return data
 
 
 def resolve_api_base_url(request: Request) -> str:
@@ -160,9 +415,9 @@ class BridgeSession:
 
 
 class RemoteBridgeHub:
-    """Multi-user registry mapping pair_code -> connected Windows local_bridge.py."""
+    """Multi-user registry mapping pair_code -> connected desktop agent with stateless HMAC recovery."""
 
-    def __init__(self, bridge_token: str = "") -> None:
+    def __init__(self, bridge_token: str = "", database_url: str | None = None) -> None:
         self.bridge_token = bridge_token.strip()
         self.bridges: dict[str, WebSocket] = {}
         self._sessions: dict[str, BridgeSession] = {}
@@ -170,6 +425,7 @@ class RemoteBridgeHub:
         self.pending_bootstraps: dict[str, BootstrapSession] = {}
         self._retired_bootstrap_ids: deque[str] = deque(maxlen=500)
         self.active_bridge_tokens: dict[str, str] = {}
+        self.nonce_store = ConsumedNonceStore(database_url=database_url)
 
     def _retire_bootstrap(self, bootstrap_id: str) -> None:
         self.pending_bootstraps.pop(bootstrap_id, None)
@@ -195,62 +451,132 @@ class RemoteBridgeHub:
                 return candidate
         raise RuntimeError("Unable to allocate unique pair_code")
 
+    def _mint_stateless_device_token(self, pair_code: str) -> str:
+        secret = resolve_session_signing_secret()
+        payload = {"p": normalize_pair_code(pair_code), "d": secrets.token_urlsafe(8)}
+        payload_b64 = _b64u_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+        sig_b64 = _b64u_encode(
+            hmac.new(secret, f"bridge:{payload_b64}".encode("ascii"), hashlib.sha256).digest()
+        )
+        return f"blt.{payload_b64}.{sig_b64}"
+
+    def _verify_stateless_device_token(self, pair_code: str, token: str) -> bool:
+        if not token.startswith("blt."):
+            return False
+        parts = token.split(".", 2)
+        if len(parts) != 3:
+            return False
+        _, payload_b64, sig_b64 = parts
+        try:
+            secret = resolve_session_signing_secret()
+            expected_sig = _b64u_encode(
+                hmac.new(secret, f"bridge:{payload_b64}".encode("ascii"), hashlib.sha256).digest()
+            )
+            if not hmac.compare_digest(sig_b64, expected_sig):
+                return False
+            data = json.loads(_b64u_decode(payload_b64).decode("utf-8"))
+            return normalize_pair_code(str(data.get("p") or "")) == normalize_pair_code(pair_code)
+        except Exception:
+            return False
+
     def create_bootstrap_session(self) -> BootstrapSession:
         now = time.time()
         self._prune_bootstraps(now)
-        bootstrap_id = secrets.token_urlsafe(12)
-        while bootstrap_id in self.pending_bootstraps or not _BOOTSTRAP_ID_RE.match(bootstrap_id):
-            bootstrap_id = secrets.token_urlsafe(12)
         pair_code = self._unique_pair_code()
-        bridge_token = secrets.token_urlsafe(32)
+        expires_at = int(now) + BOOTSTRAP_TTL_SECONDS
+        nonce = secrets.token_urlsafe(9)
+
+        payload = {"p": pair_code, "e": expires_at, "n": nonce}
+        payload_b64 = _b64u_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+        secret = resolve_session_signing_secret()
+        sig_b64 = _b64u_encode(
+            hmac.new(secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
+        )
+        bootstrap_id = f"{payload_b64}.{sig_b64}"
+        bridge_token = self._mint_stateless_device_token(pair_code)
+
         entry = BootstrapSession(
             bootstrap_id=bootstrap_id,
             pair_code=pair_code,
             bridge_token=bridge_token,
             created_at=now,
-            expires_at=now + BOOTSTRAP_TTL_SECONDS,
+            expires_at=float(expires_at),
         )
         self.pending_bootstraps[bootstrap_id] = entry
         return entry
 
-    def get_valid_bootstrap(self, bootstrap_id: str) -> tuple[BootstrapSession | None, int]:
-        """Return (entry, 200) if active & unconsumed, else (None, 400|404|410)."""
+    def claim_bootstrap(self, bootstrap_id: str) -> tuple[BootstrapSession | None, int]:
+        """Verify HMAC signature, expiry, and single-use nonce; works even across Render cold starts."""
         if not _BOOTSTRAP_ID_RE.match(bootstrap_id):
             return None, 400
-        entry = self.pending_bootstraps.get(bootstrap_id)
-        if entry is None:
+
+        # Check legacy/test RAM overrides if manually mutated (e.g. expiry override in tests)
+        ram_entry = self.pending_bootstraps.get(bootstrap_id)
+        if ram_entry is not None and (ram_entry.claimed or time.time() >= ram_entry.expires_at):
+            self._retire_bootstrap(bootstrap_id)
+            return None, 410
+
+        if "." not in bootstrap_id:
             if bootstrap_id in self._retired_bootstrap_ids:
                 return None, 410
             return None, 404
-        if entry.claimed or time.time() >= entry.expires_at:
+
+        payload_b64, sig_b64 = bootstrap_id.split(".", 1)
+        try:
+            secret = resolve_session_signing_secret()
+            expected_sig = _b64u_encode(
+                hmac.new(secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
+            )
+            if not hmac.compare_digest(sig_b64, expected_sig):
+                return None, 404
+            data = json.loads(_b64u_decode(payload_b64).decode("utf-8"))
+            pair_code = normalize_pair_code(str(data.get("p") or ""))
+            exp = float(data.get("e") or 0)
+            nonce = str(data.get("n") or "")
+        except Exception:
+            return None, 400
+
+        if not pair_code or not nonce:
+            return None, 400
+        if time.time() >= exp:
             self._retire_bootstrap(bootstrap_id)
             return None, 410
-        return entry, 200
+        if not self.nonce_store.consume_if_fresh(nonce, expires_at=exp):
+            self._retire_bootstrap(bootstrap_id)
+            return None, 410
 
-    def claim_bootstrap(self, bootstrap_id: str) -> tuple[BootstrapSession | None, int]:
-        """Atomically consume a bootstrap session and register SHA-256 of its bridge_token."""
-        entry, status = self.get_valid_bootstrap(bootstrap_id)
-        if entry is None:
-            return None, status
-        entry.claimed = True
-        self.active_bridge_tokens[entry.pair_code] = _hash_token(entry.bridge_token)
+        device_token = ram_entry.bridge_token if ram_entry else self._mint_stateless_device_token(pair_code)
+        if ram_entry is not None:
+            ram_entry.claimed = True
+        self.active_bridge_tokens[pair_code] = _hash_token(device_token)
         self._retire_bootstrap(bootstrap_id)
-        return entry, 200
+
+        claimed = BootstrapSession(
+            bootstrap_id=bootstrap_id,
+            pair_code=pair_code,
+            bridge_token=device_token,
+            created_at=exp - BOOTSTRAP_TTL_SECONDS,
+            expires_at=exp,
+            claimed=True,
+        )
+        return claimed, 200
 
     def verify_bridge_auth(self, pair_code: str, provided_token: str) -> bool:
-        """Accept server admin BRIDGE_TOKEN OR claimed SHA-256 token matching pair_code."""
+        """Accept admin BRIDGE_TOKEN, claimed RAM hash, OR stateless per-pair_code HMAC token."""
         norm = normalize_pair_code(pair_code)
         if not norm:
             return False
         token = provided_token.strip()
         if self.bridge_token and token and hmac.compare_digest(token, self.bridge_token):
             return True
+        if token and self._verify_stateless_device_token(norm, token):
+            return True
         expected_hash = self.active_bridge_tokens.get(norm)
         if expected_hash is not None:
             if not token:
                 return False
             return hmac.compare_digest(_hash_token(token), expected_hash)
-        # Prevent cross-code token reuse even when server admin BRIDGE_TOKEN is unset
+        # Reject any invalid/cross-code non-empty token even when admin BRIDGE_TOKEN is unset
         if token:
             return False
         pending_codes = {e.pair_code for e in self.pending_bootstraps.values()}
@@ -652,11 +978,21 @@ class CloudToolDispatcher:
                             verified=True,
                         )
                     else:
+                        target_label = app_hint or call.name
                         msg_err = (
-                            f"Web Mode active: '{call.name}' requires the Beam Leap Desktop App. Click 'Connect This Laptop' above."
-                            if not self.pair_code
-                            else f"Paired laptop '{self.pair_code}' is offline. Click 'Connect This Laptop' or launch Beam Leap Desktop App."
+                            f"Web Mode active: '{target_label}' requires the Beam Leap Desktop App "
+                            f"(session {self.pair_code or 'unpaired'}). Connect your laptop for native OS & app control."
                         )
+                        if emit is not None:
+                            await emit(
+                                OutboundMessage(
+                                    type=ServerMessageType.TRANSCRIPT.value,
+                                    speaker="assistant",
+                                    text=msg_err,
+                                    action_type="connect_desktop",
+                                    action_label="Connect Desktop App",
+                                )
+                            )
                         raise RuntimeError(msg_err)
             except (OperationAbortedError, asyncio.CancelledError):
                 res = ToolResult(
@@ -873,38 +1209,69 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
     _release_cache: dict[str, Any] = {"base": "", "checked_at": 0.0, "payload": None}
 
     @app.get("/api/release-status")
-    async def release_status() -> JSONResponse:
+    async def release_status(refresh: str = "") -> JSONResponse:
         release_base = (
             os.environ.get("RELEASE_BASE_URL", "").strip() or DEFAULT_RELEASE_BASE_URL
         ).rstrip("/")
+        force_refresh = refresh.strip().lower() in {"1", "true", "yes"}
         now = time.time()
         cached = _release_cache.get("payload")
         if (
-            cached is not None
+            not force_refresh
+            and cached is not None
             and _release_cache.get("base") == release_base
             and (now - float(_release_cache.get("checked_at") or 0.0)) < RELEASE_STATUS_CACHE_TTL_SECONDS
         ):
             return JSONResponse(cached)
 
-        windows_url = f"{release_base}/BeamLeap-Setup-Windows.exe"
-        macos_url = f"{release_base}/BeamLeap-macOS-arm64.dmg"
-        linux_url = f"{release_base}/BeamLeap-Linux-x86_64.AppImage"
+        gh = _parse_github_owner_repo(release_base)
+        if gh is not None:
+            payload = await asyncio.to_thread(_fetch_github_release_status, gh[0], gh[1], release_base)
+        else:
+            windows_url = f"{release_base}/BeamLeap-Setup-Windows.exe"
+            macos_url = f"{release_base}/BeamLeap-macOS-arm64.dmg"
+            linux_appimage = f"{release_base}/BeamLeap-Linux-x86_64.AppImage"
+            linux_tar = f"{release_base}/BeamLeap-Linux-x86_64.tar.gz"
 
-        win_ok, mac_ok, lin_ok = await asyncio.gather(
-            asyncio.to_thread(_check_release_asset_head, windows_url),
-            asyncio.to_thread(_check_release_asset_head, macos_url),
-            asyncio.to_thread(_check_release_asset_head, linux_url),
-        )
-        payload = {
-            "available": bool(win_ok or mac_ok or lin_ok),
-            "windows": {"url": windows_url, "available": bool(win_ok)},
-            "macos": {"url": macos_url, "available": bool(mac_ok)},
-            "linux": {"url": linux_url, "available": bool(lin_ok)},
-        }
+            win_ok, mac_ok, lin_app_ok = await asyncio.gather(
+                asyncio.to_thread(_check_non_github_asset, windows_url),
+                asyncio.to_thread(_check_non_github_asset, macos_url),
+                asyncio.to_thread(_check_non_github_asset, linux_appimage),
+            )
+            if lin_app_ok:
+                lin_ok, linux_url = True, linux_appimage
+            else:
+                lin_tar_ok = await asyncio.to_thread(_check_non_github_asset, linux_tar)
+                lin_ok = bool(lin_tar_ok)
+                linux_url = linux_tar if lin_tar_ok else linux_appimage
+
+            available = bool(win_ok or mac_ok or lin_ok)
+            reason = "ok" if available else "missing_assets"
+            payload = {
+                "available": available,
+                "status": reason,
+                "reason": reason,
+                "windows": {"url": windows_url, "available": bool(win_ok)},
+                "macos": {"url": macos_url, "available": bool(mac_ok)},
+                "linux": {"url": linux_url, "available": bool(lin_ok)},
+            }
+
         _release_cache["base"] = release_base
         _release_cache["checked_at"] = now
         _release_cache["payload"] = payload
         return JSONResponse(payload)
+
+    @app.get("/download/bridge.zip")
+    async def download_bridge_zip() -> Response:
+        zip_bytes = await asyncio.to_thread(build_bridge_zip_bytes)
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": 'attachment; filename="bridge.zip"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.websocket("/ws/bridge")
     async def bridge_websocket(websocket: WebSocket) -> None:
@@ -1074,9 +1441,10 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                             type=ServerMessageType.TRANSCRIPT.value,
                             speaker="assistant",
                             text=(
-                                f"Web Mode active: '{fast_match.raw_text}' requires the Desktop Agent. "
-                                "Click 'Connect This Laptop' above for OS & hardware control."
+                                f"Web Mode active: '{fast_match.raw_text}' requires the Beam Leap Desktop App."
                             ),
+                            action_type="connect_desktop",
+                            action_label="Connect Desktop App",
                         )
                     )
                     return
@@ -1129,7 +1497,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                                 text=f"Done: {text}.",
                             )
                         )
-                    elif results and results[-1].message:
+                    elif results and results[-1].message and "requires the Beam Leap Desktop App" not in results[-1].message:
                         await emit(
                             OutboundMessage(
                                 type=ServerMessageType.TRANSCRIPT.value,
@@ -1211,7 +1579,9 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                                 type=ServerMessageType.TRANSCRIPT.value,
                                 speaker="system",
                                 text=(
-                                    f"Paired with laptop {new_code} ({'online' if online else 'offline'})."
+                                    f"Connected to Beam Leap desktop companion ({new_code})."
+                                    if online
+                                    else f"Web Mode ready (session {new_code}) — Voice & web actions are live; install Beam Leap for full OS control."
                                 ),
                             )
                         )

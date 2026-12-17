@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   detectVisitorOS,
   resolveApiBaseUrl,
@@ -11,6 +11,8 @@ import type { CapabilitiesState } from "../types/events";
 interface ConnectLaptopModalProps {
   open: boolean;
   wsUrl: string;
+  connected: boolean;
+  geminiLive: string;
   bridgeOnline: boolean;
   capabilities?: CapabilitiesState | null;
   bootstrapSession: BootstrapSessionData | null;
@@ -18,36 +20,38 @@ interface ConnectLaptopModalProps {
   bootstrapError: string | null;
   onEnsureBootstrap: () => Promise<BootstrapSessionData | null>;
   onGenerateFresh: () => Promise<BootstrapSessionData | null>;
+  onPairRemoteLaptop: (pairCode: string) => void;
   onClose: () => void;
 }
 
 const HIDE_MODAL_STORAGE_KEY = "voiceos_hide_connect_modal";
+const DESKTOP_SEEN_KEY = "beamleap_desktop_seen";
 
 interface InstallerMeta {
   os: VisitorOS;
   name: string;
-  buttonLabel: string;
-  altLabel: string;
+  primaryButtonLabel: string;
+  shortLabel: string;
 }
 
 const INSTALLERS: Record<VisitorOS, InstallerMeta> = {
   windows: {
     os: "windows",
     name: "Windows",
-    buttonLabel: "Download Beam Leap (Windows .exe)",
-    altLabel: "Windows (.exe)",
+    primaryButtonLabel: "Download Beam Leap for Windows (.exe)",
+    shortLabel: "Windows",
   },
   macos: {
     os: "macos",
     name: "macOS",
-    buttonLabel: "Download Beam Leap (macOS .dmg)",
-    altLabel: "macOS (.dmg)",
+    primaryButtonLabel: "Download Beam Leap for macOS (.dmg)",
+    shortLabel: "macOS",
   },
   linux: {
     os: "linux",
     name: "Linux",
-    buttonLabel: "Download Beam Leap (Linux .AppImage)",
-    altLabel: "Linux (.AppImage)",
+    primaryButtonLabel: "Download Beam Leap for Linux (.AppImage)",
+    shortLabel: "Linux",
   },
 };
 
@@ -59,6 +63,14 @@ const ALL_LAYERS: Array<{ id: string; label: string }> = [
   { id: "script_runner", label: "Layer 4: Approval-Gated Scripts" },
 ];
 
+const RELEASE_REASON_TEXT: Record<string, string> = {
+  no_published_release: "Desktop installer publishing soon — Web Mode is active right now.",
+  private_or_not_found: "Desktop release repository is unavailable or private right now.",
+  missing_assets: "Latest release does not include this OS installer yet — Web Mode is active.",
+  rate_limited: "GitHub API rate limit reached temporarily. Try Check Again shortly.",
+  error: "Could not verify desktop installer availability right now — Web Mode is active.",
+};
+
 function formatCountdown(remainingSeconds: number): string {
   const clamped = Math.max(0, remainingSeconds);
   const mins = Math.floor(clamped / 60);
@@ -69,6 +81,8 @@ function formatCountdown(remainingSeconds: number): string {
 export function ConnectLaptopModal({
   open,
   wsUrl,
+  connected,
+  geminiLive,
   bridgeOnline,
   capabilities,
   bootstrapSession,
@@ -76,11 +90,18 @@ export function ConnectLaptopModal({
   bootstrapError,
   onEnsureBootstrap,
   onGenerateFresh,
+  onPairRemoteLaptop,
   onClose,
 }: ConnectLaptopModalProps) {
+  const detectedOS = useMemo(() => detectVisitorOS(), []);
+  const [selectedOS, setSelectedOS] = useState<VisitorOS>(detectedOS);
   const [remainingSeconds, setRemainingSeconds] = useState<number>(600);
   const [releaseStatus, setReleaseStatus] = useState<ReleaseStatusData | null>(null);
   const [checkingRelease, setCheckingRelease] = useState<boolean>(false);
+  const [protocolFallbackVisible, setProtocolFallbackVisible] = useState<boolean>(false);
+  const [copiedCommandId, setCopiedCommandId] = useState<string | null>(null);
+  const [remoteAccordionOpen, setRemoteAccordionOpen] = useState<boolean>(false);
+  const [remoteCodeInput, setRemoteCodeInput] = useState<string>("");
   const [dontShowAgain, setDontShowAgain] = useState<boolean>(() => {
     try {
       return localStorage.getItem(HIDE_MODAL_STORAGE_KEY) === "true";
@@ -89,53 +110,76 @@ export function ConnectLaptopModal({
     }
   });
 
-  const detectedOS = useMemo(() => detectVisitorOS(), []);
+  const bridgeOnlineRef = useRef(bridgeOnline);
+  bridgeOnlineRef.current = bridgeOnline;
+  const protocolTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const desktopSeen = useMemo(() => {
+    if (bridgeOnline) return true;
+    try {
+      return localStorage.getItem(DESKTOP_SEEN_KEY) === "true";
+    } catch {
+      return false;
+    }
+  }, [bridgeOnline, open]);
+
   const apiBase = bootstrapSession?.apiBaseUrl ?? resolveApiBaseUrl(wsUrl);
 
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    void onEnsureBootstrap();
-  }, [open, onEnsureBootstrap]);
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    let cancelled = false;
-    setCheckingRelease(true);
-    fetch(`${apiBase}/api/release-status`, { headers: { Accept: "application/json" } })
-      .then(async (resp) => {
+  const fetchReleaseStatus = useCallback(
+    async (forceRefresh = false) => {
+      setCheckingRelease(true);
+      try {
+        const suffix = forceRefresh ? "?refresh=1" : "";
+        const resp = await fetch(`${apiBase}/api/release-status${suffix}`, {
+          headers: { Accept: "application/json" },
+        });
         if (!resp.ok) {
           throw new Error(`Status ${resp.status}`);
         }
-        return (await resp.json()) as ReleaseStatusData;
-      })
-      .then((data) => {
-        if (!cancelled) {
-          setReleaseStatus(data);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setReleaseStatus({
-            available: false,
-            windows: { url: "", available: false },
-            macos: { url: "", available: false },
-            linux: { url: "", available: false },
-          });
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setCheckingRelease(false);
-        }
-      });
+        const data = (await resp.json()) as ReleaseStatusData;
+        setReleaseStatus(data);
+      } catch {
+        setReleaseStatus({
+          available: false,
+          status: "error",
+          reason: "error",
+          windows: { url: "", available: false },
+          macos: { url: "", available: false },
+          linux: { url: "", available: false },
+        });
+      } finally {
+        setCheckingRelease(false);
+      }
+    },
+    [apiBase],
+  );
+
+  useEffect(() => {
+    if (!open) {
+      if (protocolTimerRef.current !== null) {
+        window.clearTimeout(protocolTimerRef.current);
+        protocolTimerRef.current = null;
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      setProtocolFallbackVisible(false);
+      setCopiedCommandId(null);
+      return;
+    }
+    void onEnsureBootstrap();
+    void fetchReleaseStatus(false);
+  }, [open, onEnsureBootstrap, fetchReleaseStatus]);
+
+  useEffect(() => {
     return () => {
-      cancelled = true;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
     };
-  }, [open, apiBase]);
+  }, []);
 
   useEffect(() => {
     if (!open || !bootstrapSession) {
@@ -154,19 +198,41 @@ export function ConnectLaptopModal({
     return null;
   }
 
-  const primaryMeta = INSTALLERS[detectedOS];
-  const primaryRelease = releaseStatus?.[detectedOS];
-  const otherReleases = (Object.keys(INSTALLERS) as VisitorOS[])
-    .filter((k) => k !== detectedOS)
-    .map((k) => ({ meta: INSTALLERS[k], info: releaseStatus?.[k] }))
-    .filter((item) => item.info?.available && item.info.url);
-
+  const selectedMeta = INSTALLERS[selectedOS];
+  const selectedRelease = releaseStatus?.[selectedOS];
   const bootstrapId = bootstrapSession?.bootstrapId ?? "";
   const launchUri = bootstrapId
     ? `beamleap://pair?bootstrap=${encodeURIComponent(bootstrapId)}&server=${encodeURIComponent(
         apiBase,
       )}`
     : `beamleap://pair?server=${encodeURIComponent(apiBase)}`;
+
+  const handleLaunchClick = () => {
+    setProtocolFallbackVisible(false);
+    if (protocolTimerRef.current !== null) {
+      window.clearTimeout(protocolTimerRef.current);
+    }
+
+    let appOpened = false;
+    const onBlur = () => {
+      appOpened = true;
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        appOpened = true;
+      }
+    };
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    protocolTimerRef.current = window.setTimeout(() => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (!appOpened && !bridgeOnlineRef.current) {
+        setProtocolFallbackVisible(true);
+      }
+    }, 2500);
+  };
 
   const handleToggleDontShow = (checked: boolean) => {
     setDontShowAgain(checked);
@@ -177,9 +243,266 @@ export function ConnectLaptopModal({
     }
   };
 
+  const handleRemoteSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = remoteCodeInput.trim().toUpperCase();
+    if (!cleaned) return;
+    onPairRemoteLaptop(cleaned);
+    setRemoteCodeInput("");
+  };
+
+  const handleCopyCommand = async (id: string, commandText: string) => {
+    if (!commandText) return;
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(commandText);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const el = document.createElement("textarea");
+        el.value = commandText;
+        el.setAttribute("readonly", "");
+        el.style.position = "fixed";
+        el.style.opacity = "0";
+        document.body.appendChild(el);
+        el.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(el);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setCopiedCommandId(id);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedCommandId(null);
+      }, 2000);
+    }
+  };
+
   const isExpired = Boolean(bootstrapSession && remainingSeconds <= 0);
+  const firstTimeCmd =
+    bootstrapId && !isExpired
+      ? `if not exist "%LOCALAPPDATA%\\BeamLeap" mkdir "%LOCALAPPDATA%\\BeamLeap" && curl.exe -fsSL ${apiBase}/download/bridge.zip -o "%LOCALAPPDATA%\\BeamLeap\\bridge.zip" && tar -xf "%LOCALAPPDATA%\\BeamLeap\\bridge.zip" -C "%LOCALAPPDATA%\\BeamLeap" && python -m pip install -q -r "%LOCALAPPDATA%\\BeamLeap\\requirements-local.txt" && python "%LOCALAPPDATA%\\BeamLeap\\local_bridge.py" --bootstrap ${bootstrapId} --server ${apiBase}`
+      : "";
+  const reconnectCmd = 'python "%LOCALAPPDATA%\\BeamLeap\\local_bridge.py"';
+  const installPythonCmd = "winget install -e --id Python.Python.3.13";
   const activeLayers = new Set(capabilities?.available_layers ?? []);
   const missingPermissions = capabilities?.missing_permissions ?? [];
+  const webReady = connected && geminiLive === "connected";
+  const reasonCode = releaseStatus?.reason ?? releaseStatus?.status ?? "no_published_release";
+  const friendlyReason =
+    RELEASE_REASON_TEXT[reasonCode] ?? "Desktop installer publishing soon — Web Mode is active.";
+
+  const firstTimeSetupCard = (isPrimary: boolean) => (
+    <div
+      key="first-time"
+      style={{
+        marginTop: 14,
+        background: "#111827",
+        border: `1px solid ${isPrimary ? "#2563eb" : "#1e293b"}`,
+        borderRadius: 12,
+        padding: 16,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 8,
+          flexWrap: "wrap",
+        }}
+      >
+        <div style={{ fontSize: 13, fontWeight: 700, color: "#e2e8f0" }}>
+          First-Time Setup ({selectedMeta.name} {selectedOS === detectedOS ? "detected" : "selected"})
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+          <span style={{ fontSize: 11, color: "#64748b", marginRight: 2 }}>Other OS:</span>
+          {(["windows", "macos", "linux"] as VisitorOS[]).map((osKey) => {
+            const active = selectedOS === osKey;
+            return (
+              <button
+                key={osKey}
+                type="button"
+                onClick={() => setSelectedOS(osKey)}
+                style={{
+                  background: active ? "#1e40af" : "#0b1120",
+                  color: active ? "#ffffff" : "#94a3b8",
+                  border: `1px solid ${active ? "#3b82f6" : "#334155"}`,
+                  borderRadius: 6,
+                  padding: "3px 8px",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                {INSTALLERS[osKey].shortLabel}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {checkingRelease && releaseStatus === null ? (
+        <p style={{ margin: "10px 0 0", fontSize: 12, color: "#94a3b8" }}>
+          Checking desktop installer availability...
+        </p>
+      ) : selectedRelease?.available && selectedRelease.url ? (
+        <>
+          <p style={{ margin: "6px 0 12px", fontSize: 12, color: "#94a3b8", lineHeight: 1.45 }}>
+            Download Beam Leap for your computer, allow desktop access when prompted, and execute
+            full OS automation.
+          </p>
+          <a
+            href={selectedRelease.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              width: "100%",
+              boxSizing: "border-box",
+              background: isPrimary
+                ? "linear-gradient(135deg, #0284c7, #2563eb)"
+                : "#1e293b",
+              border: isPrimary ? "none" : "1px solid #475569",
+              color: "#ffffff",
+              textDecoration: "none",
+              borderRadius: 10,
+              padding: "11px 16px",
+              fontSize: 14,
+              fontWeight: 700,
+              boxShadow: isPrimary ? "0 8px 20px rgba(37, 99, 235, 0.25)" : "none",
+            }}
+          >
+            {selectedMeta.primaryButtonLabel}
+          </a>
+        </>
+      ) : (
+        <div style={{ marginTop: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div
+              role="status"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 8,
+                padding: "6px 12px",
+                borderRadius: 9999,
+                background: "rgba(148, 163, 184, 0.14)",
+                border: "1px solid rgba(148, 163, 184, 0.3)",
+                color: "#e2e8f0",
+                fontSize: 12,
+                fontWeight: 600,
+              }}
+            >
+              Desktop installer publishing soon
+            </div>
+            <button
+              type="button"
+              disabled={checkingRelease}
+              onClick={() => void fetchReleaseStatus(true)}
+              style={{
+                background: "#1e293b",
+                color: "#38bdf8",
+                border: "1px solid #334155",
+                borderRadius: 9999,
+                padding: "5px 11px",
+                fontSize: 11.5,
+                fontWeight: 600,
+                cursor: checkingRelease ? "wait" : "pointer",
+              }}
+            >
+              {checkingRelease ? "Checking..." : "Check Again"}
+            </button>
+          </div>
+          <p style={{ margin: "8px 0 0", fontSize: 12, color: "#cbd5e1", lineHeight: 1.45 }}>
+            {friendlyReason}{" "}
+            <span style={{ fontSize: 10.5, color: "#64748b" }}>(status: {reasonCode})</span>
+          </p>
+        </div>
+      )}
+    </div>
+  );
+
+  const launchInstalledCard = (isPrimary: boolean) => (
+    <div
+      key="launch-installed"
+      style={{
+        marginTop: 14,
+        background: "#111827",
+        border: `1px solid ${isPrimary ? "#2563eb" : "#1e293b"}`,
+        borderRadius: 12,
+        padding: 15,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          flexWrap: "wrap",
+        }}
+      >
+        <div>
+          <div style={{ fontSize: 13, fontWeight: 700, color: "#e2e8f0" }}>
+            {isPrimary ? "Welcome back — Launch Installed App" : "Already installed?"}
+          </div>
+          <div style={{ marginTop: 2, fontSize: 12, color: "#94a3b8" }}>
+            Click Open on the browser prompt to connect your tray companion automatically.
+          </div>
+        </div>
+        <a
+          href={launchUri}
+          onClick={handleLaunchClick}
+          style={{
+            display: "inline-block",
+            background: isPrimary ? "#2563eb" : "transparent",
+            border: isPrimary ? "none" : "1px solid #475569",
+            color: isPrimary ? "#ffffff" : "#e2e8f0",
+            textDecoration: "none",
+            borderRadius: 8,
+            padding: "9px 16px",
+            fontSize: 13,
+            fontWeight: 700,
+            whiteSpace: "nowrap",
+          }}
+        >
+          Launch Installed App
+        </a>
+      </div>
+
+      {protocolFallbackVisible && (
+        <div
+          role="status"
+          style={{
+            marginTop: 10,
+            fontSize: 12,
+            color: "#fde68a",
+            background: "rgba(251, 191, 36, 0.1)",
+            border: "1px solid rgba(251, 191, 36, 0.3)",
+            borderRadius: 8,
+            padding: "8px 10px",
+          }}
+        >
+          Didn&apos;t open? Beam Leap may not be installed on this laptop yet — download and install
+          it {desktopSeen ? "below" : "above"}.
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <div
@@ -201,7 +524,7 @@ export function ConnectLaptopModal({
         aria-labelledby="connect-local-system-title"
         style={{
           width: "100%",
-          maxWidth: 620,
+          maxWidth: 630,
           background: "#0f172a",
           border: "1px solid #334155",
           borderRadius: 16,
@@ -228,11 +551,11 @@ export function ConnectLaptopModal({
               Connect Beam Leap Desktop Companion
             </h2>
             <p style={{ margin: "6px 0 0", fontSize: 13, color: "#94a3b8", lineHeight: 1.45 }}>
-              Isolated session{" "}
+              Web Mode is ready for session{" "}
               <strong style={{ color: "#e2e8f0" }}>
                 {bootstrapSession?.pairCode ?? "initializing..."}
-              </strong>{" "}
-              connects directly to your own machine. No terminal commands or manual codes needed.
+              </strong>
+              . Connect the desktop app to unlock OS, hardware, and local file control.
             </p>
           </div>
           <button
@@ -258,8 +581,8 @@ export function ConnectLaptopModal({
             marginTop: 14,
             padding: "10px 12px",
             borderRadius: 10,
-            border: `1px solid ${bridgeOnline ? "#14532d" : "#78350f"}`,
-            background: bridgeOnline ? "rgba(20, 83, 45, 0.35)" : "rgba(120, 53, 15, 0.25)",
+            border: `1px solid ${bridgeOnline ? "#14532d" : "#334155"}`,
+            background: bridgeOnline ? "rgba(20, 83, 45, 0.35)" : "rgba(30, 41, 59, 0.55)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
@@ -273,12 +596,12 @@ export function ConnectLaptopModal({
                 width: 9,
                 height: 9,
                 borderRadius: "9999px",
-                background: bridgeOnline ? "#4ade80" : "#fbbf24",
+                background: bridgeOnline ? "#4ade80" : "#94a3b8",
                 display: "inline-block",
               }}
             />
-            <span style={{ color: bridgeOnline ? "#86efac" : "#fde68a" }}>
-              {bridgeOnline ? "Connected" : "Waiting for your laptop..."}
+            <span style={{ color: bridgeOnline ? "#86efac" : "#e2e8f0" }}>
+              {bridgeOnline ? "Desktop App Connected" : "Desktop App: Not connected (Web Mode ready)"}
             </span>
           </div>
 
@@ -324,9 +647,9 @@ export function ConnectLaptopModal({
             style={{
               marginTop: 10,
               fontSize: 12,
-              color: "#fecaca",
-              background: "rgba(239, 68, 68, 0.14)",
-              border: "1px solid rgba(239, 68, 68, 0.35)",
+              color: "#fde68a",
+              background: "rgba(120, 53, 15, 0.28)",
+              border: "1px solid rgba(251, 191, 36, 0.35)",
               borderRadius: 8,
               padding: "8px 10px",
             }}
@@ -335,150 +658,142 @@ export function ConnectLaptopModal({
           </div>
         )}
 
-        {/* Returning Users: Native Protocol Prompt */}
+        {/* Dynamic CTA Priority: First-Time Visitor vs Returning User */}
+        {desktopSeen ? (
+          <>
+            {launchInstalledCard(true)}
+            {firstTimeSetupCard(false)}
+          </>
+        ) : (
+          <>
+            {firstTimeSetupCard(true)}
+            {launchInstalledCard(false)}
+          </>
+        )}
+
+        {/* Prominent Windows CMD Connect Block (Zero-F12, Single-Use Bootstrap) */}
         <div
           style={{
-            marginTop: 14,
-            background: "#111827",
-            border: "1px solid #1e293b",
+            marginTop: 12,
+            background: "#0b1324",
+            border: "1px solid #0ea5e9",
             borderRadius: 12,
-            padding: 15,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 12,
-            flexWrap: "wrap",
+            padding: 14,
           }}
         >
-          <div>
-            <div style={{ fontSize: 13, fontWeight: 700, color: "#e2e8f0" }}>
-              Returning user? Launch Installed App
-            </div>
-            <div style={{ marginTop: 2, fontSize: 12, color: "#94a3b8" }}>
-              Click Open on the browser prompt to connect your system tray companion automatically.
-            </div>
-          </div>
-          <a
-            href={launchUri}
+          <div
             style={{
-              display: "inline-block",
-              background: "#2563eb",
-              color: "#ffffff",
-              textDecoration: "none",
-              borderRadius: 8,
-              padding: "9px 16px",
-              fontSize: 13,
-              fontWeight: 700,
-              whiteSpace: "nowrap",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              flexWrap: "wrap",
             }}
           >
-            Launch Installed App
-          </a>
-        </div>
-
-        {/* First-Time Visitors: Verified Release Download OR Clean Pending Status */}
-        <div
-          style={{
-            marginTop: 14,
-            background: "#111827",
-            border: "1px solid #1e293b",
-            borderRadius: 12,
-            padding: 16,
-          }}
-        >
-          <div style={{ fontSize: 13, fontWeight: 700, color: "#e2e8f0" }}>
-            First-Time Setup ({primaryMeta.name} detected)
+            <div style={{ fontSize: 13.5, fontWeight: 700, color: "#38bdf8" }}>
+              Connect with Windows CMD
+            </div>
+            <span style={{ fontSize: 11, color: "#94a3b8" }}>
+              Open Command Prompt (<code style={{ color: "#e2e8f0" }}>cmd</code>) and paste once — no
+              shared secrets required
+            </span>
           </div>
 
-          {checkingRelease && releaseStatus === null ? (
-            <p style={{ margin: "8px 0 0", fontSize: 12, color: "#94a3b8" }}>
-              Checking desktop installer availability...
-            </p>
-          ) : primaryRelease?.available && primaryRelease.url ? (
-            <>
-              <p style={{ margin: "4px 0 12px", fontSize: 12, color: "#94a3b8", lineHeight: 1.45 }}>
-                Download Beam Leap, grant desktop permission when prompted, and start running
-                multi-step automation.
-              </p>
-
-              <a
-                href={primaryRelease.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  width: "100%",
-                  boxSizing: "border-box",
-                  background: "linear-gradient(135deg, #0284c7, #2563eb)",
-                  color: "#ffffff",
-                  textDecoration: "none",
-                  borderRadius: 10,
-                  padding: "11px 16px",
-                  fontSize: 14,
-                  fontWeight: 700,
-                  boxShadow: "0 8px 20px rgba(37, 99, 235, 0.25)",
-                }}
-              >
-                Download Beam Leap ({primaryMeta.altLabel})
-              </a>
-
-              {otherReleases.length > 0 && (
+          <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 10 }}>
+            {[
+              {
+                id: "first-time",
+                title: "First-Time Connect (1 paste)",
+                command: firstTimeCmd,
+                fallbackText: isExpired
+                  ? "Link expired — click Refresh Link above to generate a fresh single-use command."
+                  : "Generating single-use session link...",
+                primaryCopy: true,
+              },
+              {
+                id: "reconnect",
+                title: "Reconnect Later",
+                command: reconnectCmd,
+                fallbackText: "",
+                primaryCopy: false,
+              },
+              {
+                id: "python",
+                title: "Install Python (only if missing)",
+                command: installPythonCmd,
+                fallbackText: "",
+                primaryCopy: false,
+              },
+            ].map((item) => {
+              const isCopied = copiedCommandId === item.id;
+              const canCopy = Boolean(item.command);
+              return (
                 <div
+                  key={item.id}
                   style={{
-                    marginTop: 10,
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 14,
-                    flexWrap: "wrap",
-                    fontSize: 12,
-                    color: "#94a3b8",
+                    background: "#060b16",
+                    border: "1px solid #1e293b",
+                    borderRadius: 8,
+                    padding: "8px 10px",
                   }}
                 >
-                  <span>Other platforms:</span>
-                  {otherReleases.map((item) => (
-                    <a
-                      key={item.meta.os}
-                      href={item.info?.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{ color: "#38bdf8", textDecoration: "none", fontWeight: 600 }}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      marginBottom: 6,
+                    }}
+                  >
+                    <span style={{ fontSize: 11.5, fontWeight: 700, color: "#cbd5e1" }}>
+                      {item.title}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!canCopy}
+                      onClick={() => void handleCopyCommand(item.id, item.command)}
+                      style={{
+                        background: isCopied
+                          ? "#15803d"
+                          : item.primaryCopy
+                            ? "#0284c7"
+                            : "#1e293b",
+                        color: "#ffffff",
+                        border: isCopied || item.primaryCopy ? "none" : "1px solid #475569",
+                        borderRadius: 6,
+                        padding: "4px 10px",
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        cursor: canCopy ? "pointer" : "not-allowed",
+                        opacity: canCopy ? 1 : 0.55,
+                        whiteSpace: "nowrap",
+                      }}
                     >
-                      {item.meta.altLabel}
-                    </a>
-                  ))}
+                      {isCopied ? "Copied!" : "Copy"}
+                    </button>
+                  </div>
+                  <pre
+                    style={{
+                      margin: 0,
+                      fontSize: 11,
+                      lineHeight: 1.45,
+                      color: canCopy ? "#e2e8f0" : "#94a3b8",
+                      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                      whiteSpace: "pre-wrap",
+                      wordBreak: "break-all",
+                      userSelect: canCopy ? "all" : "none",
+                    }}
+                  >
+                    {canCopy ? item.command : item.fallbackText}
+                  </pre>
                 </div>
-              )}
-            </>
-          ) : (
-            <div style={{ marginTop: 10 }}>
-              <div
-                role="status"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 8,
-                  padding: "7px 12px",
-                  borderRadius: 9999,
-                  background: "rgba(251, 191, 36, 0.12)",
-                  border: "1px solid rgba(251, 191, 36, 0.35)",
-                  color: "#fde68a",
-                  fontSize: 12,
-                  fontWeight: 600,
-                }}
-              >
-                Desktop installer publishing soon — Web Mode is active
-              </div>
-              <p style={{ margin: "8px 0 0", fontSize: 12, color: "#94a3b8", lineHeight: 1.45 }}>
-                You can continue in browser right now to use voice Q&amp;A, drafting, and web actions.
-              </p>
-            </div>
-          )}
+              );
+            })}
+          </div>
         </div>
 
-        {/* Permissions & Layers Checklist */}
+        {/* Honest Permissions & Layers Checklist */}
         <div
           style={{
             marginTop: 12,
@@ -489,11 +804,29 @@ export function ConnectLaptopModal({
           }}
         >
           <div style={{ fontSize: 12.5, fontWeight: 700, color: "#e2e8f0", marginBottom: 8 }}>
-            Permissions &amp; Execution Layers Checklist
+            Capabilities &amp; Permissions Checklist
           </div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 6 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 6 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                fontSize: 11.5,
+                padding: "5px 8px",
+                borderRadius: 6,
+                background: "#0b1120",
+                border: "1px solid #1e293b",
+              }}
+            >
+              <span style={{ color: "#e2e8f0" }}>Voice Q&amp;A &amp; Web Actions</span>
+              <span style={{ fontWeight: 700, color: webReady ? "#4ade80" : "#fbbf24" }}>
+                {webReady ? "Ready" : connected ? geminiLive : "Connecting"}
+              </span>
+            </div>
+
             {ALL_LAYERS.map((layer) => {
-              const ready = bridgeOnline && activeLayers.has(layer.id);
+              const active = bridgeOnline && activeLayers.has(layer.id);
               return (
                 <div
                   key={layer.id}
@@ -509,8 +842,8 @@ export function ConnectLaptopModal({
                   }}
                 >
                   <span style={{ color: "#cbd5e1" }}>{layer.label}</span>
-                  <span style={{ fontWeight: 700, color: ready ? "#4ade80" : "#94a3b8" }}>
-                    {ready ? "Ready" : "Pending"}
+                  <span style={{ fontWeight: 700, color: active ? "#4ade80" : "#94a3b8" }}>
+                    {active ? "Active" : "Needs Desktop App"}
                   </span>
                 </div>
               );
@@ -542,6 +875,78 @@ export function ConnectLaptopModal({
           <span style={{ color: "#e2e8f0" }}>Accessibility</span> and{" "}
           <span style={{ color: "#e2e8f0" }}>Screen Recording</span> permissions in{" "}
           <span style={{ color: "#e2e8f0" }}>System Settings → Privacy &amp; Security</span>.
+        </div>
+
+        {/* Optional Collapsed Remote-Device Accordion */}
+        <div style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            onClick={() => setRemoteAccordionOpen((v) => !v)}
+            style={{
+              background: "transparent",
+              border: "none",
+              color: "#94a3b8",
+              fontSize: 12,
+              cursor: "pointer",
+              padding: "4px 0",
+              textDecoration: "underline",
+            }}
+          >
+            {remoteAccordionOpen
+              ? "Hide remote laptop pairing"
+              : "Connecting to a different laptop?"}
+          </button>
+
+          {remoteAccordionOpen && (
+            <form
+              onSubmit={handleRemoteSubmit}
+              style={{
+                marginTop: 6,
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                flexWrap: "wrap",
+                background: "#0b1120",
+                border: "1px solid #1e293b",
+                borderRadius: 8,
+                padding: 10,
+              }}
+            >
+              <input
+                type="text"
+                value={remoteCodeInput}
+                onChange={(e) => setRemoteCodeInput(e.target.value.toUpperCase())}
+                placeholder="Enter remote laptop code (e.g. A7X-92K)"
+                maxLength={10}
+                style={{
+                  flex: 1,
+                  minWidth: 200,
+                  padding: "6px 10px",
+                  borderRadius: 7,
+                  border: "1px solid #334155",
+                  background: "#0f172a",
+                  color: "#f8fafc",
+                  fontSize: 12,
+                }}
+              />
+              <button
+                type="submit"
+                disabled={!remoteCodeInput.trim() || !connected}
+                style={{
+                  padding: "6px 12px",
+                  borderRadius: 7,
+                  border: "none",
+                  background: "#2563eb",
+                  color: "#ffffff",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: remoteCodeInput.trim() && connected ? "pointer" : "not-allowed",
+                }}
+              >
+                Connect Remote
+              </button>
+            </form>
+          )}
         </div>
 
         {/* Footer */}

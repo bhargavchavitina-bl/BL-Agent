@@ -75,7 +75,7 @@ export function OpenNotificationToast({
                 </strong>
               </span>
               <span>
-                OS Bridge:{" "}
+                Desktop App:{" "}
                 <strong style={{ color: bridgeOnline ? "#4ade80" : "#fbbf24" }}>
                   {bridgeOnline ? "Connected" : "Web Mode"}
                 </strong>

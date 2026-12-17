@@ -18,6 +18,9 @@ export interface TranscriptEntry {
   speaker: "user" | "assistant" | "system";
   text: string;
   timestampMs: number;
+  actionType?: "connect_desktop" | "open_url";
+  actionLabel?: string;
+  actionUrl?: string;
 }
 
 export type StepStatus =
@@ -127,5 +130,8 @@ export interface ServerEnvelope {
     pair_code?: string;
     capabilities?: CapabilitiesState | null;
   };
+  action_type?: "connect_desktop" | "open_url";
+  action_label?: string;
+  action_url?: string;
   timestamp_ms?: number;
 }

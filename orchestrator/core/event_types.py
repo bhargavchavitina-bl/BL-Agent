@@ -186,6 +186,9 @@ class OutboundMessage(BaseModel):
     rules: list[Any] | None = None
     telemetry: dict[str, Any] | None = None
     url: str | None = None
+    action_type: str | None = None
+    action_label: str | None = None
+    action_url: str | None = None
     layer: str | None = None
     verified: bool | None = None
     action_class: str | None = None

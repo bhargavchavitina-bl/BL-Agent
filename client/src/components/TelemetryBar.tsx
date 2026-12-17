@@ -93,11 +93,11 @@ export function TelemetryBar({
 
   const bridgeState = state.telemetry.osBridge;
   const bridgeOnline = bridgeState === "connected" || bridgeState === "ready";
-  const bridgeTone = bridgeOnline
+  const bridgeTone: "green" | "blue" | "amber" | "red" | "slate" = bridgeOnline
     ? "green"
-    : bridgeState === "offline" || bridgeState === "disconnected"
+    : state.hasBridgeEverConnected
       ? "red"
-      : "amber";
+      : "slate";
 
   const caps = state.telemetry.capabilities;
   const layerMap: Record<string, string> = {
@@ -119,9 +119,9 @@ export function TelemetryBar({
     ? state.pairCode
       ? `${state.pairCode} online (${state.telemetry.indexedApps} apps)`
       : `ready (${state.telemetry.indexedApps} apps)`
-    : state.pairCode
-      ? `${state.pairCode} (${bridgeState})`
-      : bridgeState;
+    : state.hasBridgeEverConnected
+      ? "Disconnected"
+      : "Not connected";
 
   const handleSubmitKey = (e: FormEvent) => {
     e.preventDefault();
@@ -163,8 +163,14 @@ export function TelemetryBar({
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
           <StatusChip
             label="WS"
-            value={state.connected ? "Connected" : "Offline"}
-            tone={state.connected ? "green" : "red"}
+            value={
+              state.connected
+                ? "Connected"
+                : state.serverWakingMessage
+                  ? "Waking server..."
+                  : "Connecting..."
+            }
+            tone={state.connected ? "green" : "amber"}
           />
           <StatusChip
             label="Gemini Live"
@@ -179,7 +185,7 @@ export function TelemetryBar({
             tone={state.micActive ? "green" : "slate"}
           />
           <StatusChip
-            label="OS Bridge"
+            label="Desktop App"
             value={bridgeLabel}
             tone={bridgeTone}
           />
