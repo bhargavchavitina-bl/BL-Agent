@@ -9,6 +9,8 @@ import shutil
 import subprocess
 from typing import Any
 
+from orchestrator.config import APP_NAME
+
 logger = logging.getLogger(__name__)
 
 
@@ -60,7 +62,7 @@ def detect_platform_capabilities() -> dict[str, Any]:
         guidance = (
             ""
             if ax_trusted
-            else "Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility for BeamLeap to enable keyboard/mouse automation."
+            else f"Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility for {APP_NAME} to enable keyboard/mouse automation."
         )
         return {
             "os": "Darwin",

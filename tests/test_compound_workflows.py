@@ -797,9 +797,9 @@ def test_release_status_head_check_and_5min_cache(monkeypatch: Any) -> None:
         d1 = r1.json()
         assert d1["available"] is False
         assert d1["reason"] == "missing_assets"
-        assert d1["windows"] == {"url": "https://example.com/releases/latest/download/BeamLeap-Setup-Windows.exe", "available": False}
-        assert d1["macos"] == {"url": "https://example.com/releases/latest/download/BeamLeap-macOS-arm64.dmg", "available": False}
-        assert d1["linux"] == {"url": "https://example.com/releases/latest/download/BeamLeap-Linux-x86_64.AppImage", "available": False}
+        assert d1["windows"] == {"url": "https://example.com/releases/latest/download/bl-agent-Setup-Windows.exe", "available": False}
+        assert d1["macos"] == {"url": "https://example.com/releases/latest/download/bl-agent-macOS-arm64.dmg", "available": False}
+        assert d1["linux"] == {"url": "https://example.com/releases/latest/download/bl-agent-Linux-x86_64.AppImage", "available": False}
         # Checks .exe, .dmg, .AppImage, then .tar.gz fallback for Linux
         assert len(head_calls) == 4
 
@@ -842,8 +842,8 @@ def test_release_status_head_check_and_5min_cache(monkeypatch: Any) -> None:
                 200,
                 {
                     "assets": [
-                        {"name": "BeamLeap-Setup-Windows.exe", "browser_download_url": "https://cdn.example/win.exe"},
-                        {"name": "BeamLeap-Linux-x86_64.tar.gz", "browser_download_url": "https://cdn.example/linux.tar.gz"},
+                        {"name": "bl-agent-Setup-Windows.exe", "browser_download_url": "https://cdn.example/win.exe"},
+                        {"name": "bl-agent-Linux-x86_64.tar.gz", "browser_download_url": "https://cdn.example/linux.tar.gz"},
                     ]
                 },
             )
@@ -910,7 +910,7 @@ async def test_four_layer_engine_routing_vision_loop_and_guardrails(tmp_path: Pa
         adapter = create_os_adapter(os_name)
         assert adapter.os_name == os_name
         paths = get_beamleap_paths(os_name)
-        assert "BeamLeap" in str(paths.data_dir)
+        assert "bl-agent" in str(paths.data_dir)
     assert callable(create_os_adapter("Linux").discover_environment)
 
     # 3. Observe -> Plan -> Act -> Verify loop (done + coordinate scaling + WorkflowMemory)
@@ -1193,7 +1193,11 @@ async def test_local_loopback_origin_security_and_browser_relay(tmp_path: Path, 
         stop_ev.set()
         await asyncio.wait_for(srv_task, timeout=5.0)
 
-    # 4. Browser-tab relay on /ws/client routes tool calls & returns local_connected telemetry
+
+def test_browser_tab_relay_on_ws_client() -> None:
+    """Verify browser-tab relay on /ws/client routes tool calls & returns local_connected telemetry."""
+    from orchestrator import cloud_server as cs
+
     cloud_app = cs.create_cloud_app()
     with TestClient(cloud_app) as client:
         with client.websocket_connect("/ws/client") as cws:
@@ -1244,6 +1248,307 @@ async def test_local_loopback_origin_security_and_browser_relay(tmp_path: Path, 
                         break
             fp_msgs = _recv_until(cws, lambda m: m.get("type") == "FAST_PATH_EXECUTED")
             assert fp_msgs[-1]["result"]["data"]["relayed"] is True
+
+
+@pytest.mark.asyncio
+async def test_one_click_protocol_ipc_reconnect_and_connect_cmd(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify strict beamleap://pair URI validation, IPC reconnect on new bootstrap, and /download/connect.cmd."""
+    import local_bridge as lb
+    from orchestrator import cloud_server as cs
+
+    # 1. Quoted HKCU command handles spaces in Windows usernames and both frozen / python modes
+    cmd_py = lb.build_protocol_command(
+        executable_path=r"C:\Users\SIVA REDDY\AppData\Local\Programs\Python\Python313\pythonw.exe",
+        script_path=r"C:\Users\SIVA REDDY\BeamLeap\local_bridge.py",
+        frozen=False,
+    )
+    assert cmd_py.startswith('"C:\\Users\\SIVA REDDY\\') and '--uri "%1"' in cmd_py
+    cmd_exe = lb.build_protocol_command(
+        executable_path=r"C:\Users\SIVA REDDY\AppData\Local\Programs\BeamLeap\BeamLeap-Agent.exe",
+        frozen=True,
+    )
+    assert cmd_exe == r'"C:\Users\SIVA REDDY\AppData\Local\Programs\BeamLeap\BeamLeap-Agent.exe" --uri "%1"'
+
+    # 2. Strict beamleap://pair validation rejects bad schemes, non-allowlisted servers, bad bootstrap, & unknown params
+    for bad_uri in (
+        "https://bl-agent.onrender.com/?bootstrap=validBootstrap123456",
+        "voiceos://pair?bootstrap=validBootstrap123456&server=https://bl-agent.onrender.com",
+        "beamleap://evil?bootstrap=validBootstrap123456&server=https://bl-agent.onrender.com",
+        "beamleap://pair?bootstrap=validBootstrap123456&server=https://rogue.attacker.example",
+        "beamleap://pair?bootstrap=short&server=https://bl-agent.onrender.com",
+        "beamleap://pair?bootstrap=validBootstrap123456&server=https://bl-agent.onrender.com&token=secret",
+        "beamleap://pair?bootstrap=bad%26whoami1234567&server=https://bl-agent.onrender.com",
+    ):
+        with pytest.raises(ValueError):
+            lb.parse_and_validate_pair_uri(bad_uri)
+
+    parsed_ok = lb.parse_and_validate_pair_uri(
+        "beamleap://pair?bootstrap=validBootstrap_123456&server=https%3A%2F%2Fbl-agent.onrender.com"
+    )
+    assert parsed_ok == {
+        "action": "pair",
+        "bootstrap_id": "validBootstrap_123456",
+        "server": "https://bl-agent.onrender.com",
+    }
+
+    # 3. Single-instance IPC forwarding triggers reconnect with new bootstrap claim & rejects rogue servers
+    cfg = tmp_path / "bridge_config.json"
+    lb.write_bridge_config({"desktop_consent": True}, cfg)
+    ipc_file = tmp_path / "bridge_ipc.json"
+    ctrl = lb.BridgeRuntimeController(
+        server_url="wss://bl-agent.onrender.com/ws/bridge",
+        token="old-tok",
+        pair_code="OLD-111",
+        config_path=cfg,
+        ipc_path=ipc_file,
+    )
+    ctrl.loop = asyncio.get_running_loop()
+    ctrl.reconnect_event = asyncio.Event()
+
+    class _FakeWs:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.closed = True
+
+    fake_old_ws = _FakeWs()
+    ctrl.active_ws = fake_old_ws
+
+    def _fake_claim(bid: str, srv: str, **_kw: Any) -> tuple[str, str, str]:
+        assert bid == "freshBootstrap_987654321"
+        assert srv == "https://bl-agent.onrender.com"
+        return "wss://bl-agent.onrender.com/ws/bridge", "NEW-999", "new-device-tok"
+
+    monkeypatch.setattr(lb, "claim_bootstrap_session", _fake_claim)
+
+    ipc_srv, _ = await lb._start_single_instance_ipc(ctrl)
+    try:
+        bad_fwd = await asyncio.to_thread(
+            lb.try_forward_to_running_instance,
+            {"action": "pair", "bootstrap_id": "freshBootstrap_987654321", "server": "https://rogue.example"},
+            ipc_path=ipc_file,
+        )
+        assert bad_fwd is False
+
+        ok_fwd = await asyncio.to_thread(
+            lb.try_forward_to_running_instance,
+            {"action": "pair", "bootstrap_id": "freshBootstrap_987654321", "server": "https://bl-agent.onrender.com"},
+            ipc_path=ipc_file,
+        )
+        await asyncio.sleep(0.05)
+        assert ok_fwd is True
+        assert ctrl.pair_code == "NEW-999"
+        assert ctrl.token == "new-device-tok"
+        assert ctrl.reconnect_event.is_set() is True
+        assert fake_old_ws.closed is True
+    finally:
+        if ipc_srv is not None:
+            ipc_srv.close()
+            await ipc_srv.wait_closed()
+
+    # 4. GET /download/connect.cmd validates bootstrap_id & emits clean CRLF batch without secrets
+    monkeypatch.setenv("BRIDGE_TOKEN", "master-secret-never-leak-777")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://bl-agent.onrender.com")
+    cloud_app = cs.create_cloud_app()
+    with TestClient(cloud_app) as client:
+        for bad_bid in ("", "short", "bad&whoami1234567890", "id with spaces 12345"):
+            assert client.get(f"/download/connect.cmd?bootstrap_id={bad_bid}").status_code == 400
+
+        cmd_resp = client.get("/download/connect.cmd?bootstrap_id=validBootstrap_1234567890")
+        assert cmd_resp.status_code == 200
+        assert 'filename="bl-agent-Connect.cmd"' in cmd_resp.headers.get("content-disposition", "")
+        raw_bytes = cmd_resp.content
+        assert b"\r\n" in raw_bytes
+        body = raw_bytes.decode("utf-8")
+        assert "master-secret-never-leak-777" not in body
+        assert "BRIDGE_TOKEN" not in body
+        assert "powershell" not in body.lower()
+        assert "ExecutionPolicy" not in body
+        assert "irm " not in body.lower() and "iex" not in body.lower()
+        assert "python -m pip install -r" in body and "pip install -q" not in body
+        assert "--register-protocol" in body
+        assert '--bootstrap "validBootstrap_1234567890"' in body
+        assert "winget install -e --id Python.Python.3.13" in body
+
+
+def test_rfc8628_device_code_flow_auth_rate_limit_and_reset(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify RFC 8628 device-code start/approve/poll, normalization, rate-limiting, ws/bridge auth, and --pair-reset."""
+    from starlette.websockets import WebSocketDisconnect as StarletteWsDisconnect
+    import local_bridge as lb
+    from orchestrator import cloud_server as cs
+
+    monkeypatch.setenv("BRIDGE_TOKEN", "master-secret-never-returned-999")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://bl-agent.onrender.com")
+
+    # 1. user_code normalization & unambiguous charset checks
+    assert cs.normalize_user_code(" bcd-234 ") == "BCD234"
+    assert cs.normalize_user_code("bc--d 2 34") == "BCD234"
+    assert set(cs.DEVICE_USER_CODE_ALPHABET).isdisjoint({"0", "O", "1", "I", "L", "A", "E", "U"})
+
+    fake_now = {"t": 5000.0}
+    monkeypatch.setattr(cs.time, "time", lambda: fake_now["t"])
+
+    cloud_app = cs.create_cloud_app()
+    with TestClient(cloud_app) as client:
+        # 2. Proxy-aware IP rate limit & collision-free start
+        s1 = client.post("/api/device/start", headers={"X-Forwarded-For": "203.0.113.10, 10.0.0.1"})
+        assert s1.status_code == 200
+        d1 = s1.json()
+        assert d1["device_code"] and len(d1["device_code"]) >= 32
+        assert len(cs.normalize_user_code(d1["user_code"])) == 6
+        assert "-" in d1["user_code"]
+        assert d1["verification_uri"] == "https://bl-agent.onrender.com/"
+        assert d1["expires_in"] == 600 and d1["interval"] == 5
+
+        # authorization_pending while waiting
+        p_pend = client.post("/api/device/poll", json={"device_code": d1["device_code"]})
+        assert p_pend.status_code == 400 and p_pend.json()["error"] == "authorization_pending"
+
+        # slow_down when polled faster than (interval - 0.75s) jitter buffer
+        fake_now["t"] += 2.0
+        p_fast = client.post("/api/device/poll", json={"device_code": d1["device_code"]})
+        assert p_fast.status_code == 400 and p_fast.json()["error"] == "slow_down"
+
+        # Approve rejects inactive / unknown pair_code
+        bad_sess = client.post(
+            "/api/device/approve",
+            json={"user_code": d1["user_code"], "pair_code": "NO-ACT"},
+            headers={"X-Forwarded-For": "198.51.100.5"},
+        )
+        assert bad_sess.status_code == 400
+
+        # Active browser WS session registers pair_code & approves with normalized (lowercase, no-hyphen) user_code
+        boot = client.post("/api/bootstrap-session").json()
+        active_code = boot["pair_code"]
+        with client.websocket_connect("/ws/client") as cws:
+            _ = [cws.receive_json() for _ in range(3)]
+            cws.send_json({"type": "pair_session", "pair_code": active_code})
+            _recv_until(cws, lambda m: m.get("type") == "TRANSCRIPT")
+
+            # Rate-limiting failed approval attempts from an attacker IP doesn't block victim IP
+            for _ in range(8):
+                r_fail = client.post(
+                    "/api/device/approve",
+                    json={"user_code": "ZZZ-999", "pair_code": active_code},
+                    headers={"X-Forwarded-For": "198.51.100.99"},
+                )
+                assert r_fail.status_code == 400
+            r_limited = client.post(
+                "/api/device/approve",
+                json={"user_code": "ZZZ-999", "pair_code": active_code},
+                headers={"X-Forwarded-For": "198.51.100.99"},
+            )
+            assert r_limited.status_code == 429
+
+            # Clear pair limiter noise from attacker test so victim's valid session approves cleanly
+            cloud_app.state.runtime.bridge_hub.device_approve_pair_limiter._hits.clear()
+
+            raw_no_hyphen = cs.normalize_user_code(d1["user_code"]).lower()
+            r_ok = client.post(
+                "/api/device/approve",
+                json={"user_code": f" {raw_no_hyphen[:3]} {raw_no_hyphen[3:]} ", "pair_code": active_code},
+                headers={"X-Forwarded-For": "203.0.113.10"},
+            )
+            assert r_ok.status_code == 200
+            assert r_ok.json()["status"] == "approved"
+            assert "master-secret-never-returned-999" not in r_ok.text
+
+            # Poll after waiting interval returns scoped device_token once, then invalidates replay
+            fake_now["t"] += 5.0
+            p_ok = client.post("/api/device/poll", json={"device_code": d1["device_code"]})
+            assert p_ok.status_code == 200
+            tok_data = p_ok.json()
+            assert tok_data["status"] == "approved"
+            assert tok_data["pair_code"] == active_code
+            assert tok_data["ws_url"] == "wss://bl-agent.onrender.com/ws/bridge"
+            scoped_token = tok_data["device_token"]
+            assert scoped_token and scoped_token != "master-secret-never-returned-999"
+
+            # Replaying poll returns expired_token
+            p_replay = client.post("/api/device/poll", json={"device_code": d1["device_code"]})
+            assert p_replay.status_code == 400 and p_replay.json()["error"] == "expired_token"
+
+            # Re-using user_code returns error
+            r_reuse = client.post(
+                "/api/device/approve",
+                json={"user_code": d1["user_code"], "pair_code": active_code},
+                headers={"X-Forwarded-For": "203.0.113.10"},
+            )
+            assert r_reuse.status_code == 400
+
+            # /ws/bridge accepts scoped_token for matching pair_code (and rejects different pair_code)
+            with pytest.raises(StarletteWsDisconnect) as exc_mismatch:
+                with client.websocket_connect("/ws/bridge") as bad_ws:
+                    bad_ws.send_json({"type": "BRIDGE_HELLO", "pair_code": "OTH-123", "token": scoped_token})
+                    bad_ws.receive_text()
+            assert exc_mismatch.value.code == 1008
+
+            with client.websocket_connect("/ws/bridge") as ok_ws:
+                ok_ws.send_json({"type": "BRIDGE_HELLO", "pair_code": active_code, "token": scoped_token, "indexed_apps": 9})
+                tel = _recv_until(
+                    cws,
+                    lambda m: m.get("type") == "TELEMETRY" and m.get("telemetry", {}).get("os_bridge") == "connected",
+                )
+                assert tel[-1]["telemetry"]["pair_code"] == active_code
+
+        # Expired token test
+        s_exp = client.post("/api/device/start", headers={"X-Forwarded-For": "203.0.113.77"}).json()
+        fake_now["t"] += 650.0
+        p_exp = client.post("/api/device/poll", json={"device_code": s_exp["device_code"]})
+        assert p_exp.status_code == 400 and p_exp.json()["error"] == "expired_token"
+
+    # 3. local_bridge.py clear_saved_credentials / --pair-reset IPC takeover & stale 403 recovery
+    cfg = tmp_path / "device_session.json"
+    lb.write_bridge_config(
+        {
+            "desktop_consent": True,
+            "device_token": "stale-tok",
+            "bridge_token": "stale-tok",
+            "pair_code": "OLD-777",
+            "cloud_ws_url": "wss://bl-agent.onrender.com/ws/bridge",
+        },
+        cfg,
+    )
+    assert lb.has_saved_device_token(cfg) is True
+    lb.clear_saved_credentials(cfg)
+    assert lb.has_saved_device_token(cfg) is False
+    assert lb.read_bridge_config(cfg).get("desktop_consent") is True
+
+    # IPC takeover + status query check
+    async def _verify_ipc_takeover() -> None:
+        ipc_file = tmp_path / "bridge_ipc.json"
+        ctrl = lb.BridgeRuntimeController(
+            server_url="wss://bl-agent.onrender.com/ws/bridge",
+            token="tok",
+            pair_code="RUN-111",
+            config_path=cfg,
+            ipc_path=ipc_file,
+        )
+        ctrl.loop = asyncio.get_running_loop()
+        ctrl.stop_event = asyncio.Event()
+        ctrl.reconnect_event = asyncio.Event()
+        srv, _ = await lb._start_single_instance_ipc(ctrl)
+        try:
+            st = await asyncio.to_thread(lb.query_running_instance_status, ipc_path=ipc_file)
+            assert st is not None and st["pair_code"] == "RUN-111"
+            assert ctrl.stop_event.is_set() is False
+
+            # Simulate --pair-reset calling shutdown takeover
+            sent = await asyncio.to_thread(
+                lb.try_forward_to_running_instance, {"action": "shutdown"}, ipc_path=ipc_file
+            )
+            await asyncio.sleep(0.05)
+            assert sent is True
+            assert ctrl.stop_event.is_set() is True
+        finally:
+            if srv is not None:
+                srv.close()
+                await srv.wait_closed()
+
+    asyncio.run(_verify_ipc_takeover())
+
+
 
 
 

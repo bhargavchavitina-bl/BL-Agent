@@ -14,6 +14,8 @@ from typing import Any, Awaitable, Callable, Literal
 
 from pydantic import BaseModel, Field
 
+from orchestrator.config import APP_NAME
+
 from orchestrator.core.event_types import (
     AgentMode,
     OutboundMessage,
@@ -167,7 +169,7 @@ class GeminiVisionPlanner:
 
         client = genai.Client(api_key=self.api_key)
         prompt = (
-            "You are the BeamLeap Vision GUI planner inside an Observe -> Plan -> Act -> Verify loop.\n"
+            f"You are the {APP_NAME} Vision GUI planner inside an Observe -> Plan -> Act -> Verify loop.\n"
             f"Goal: {goal}\n"
             f"Step: {step_index}\n"
             f"Active Window: {observation.window_title or 'Unknown'}\n"

@@ -1,4 +1,5 @@
 import { RingBufferAudioPlayer } from "../audio/audioPlayer";
+import { APP_NAME, DESKTOP_SEEN_KEY } from "../config/appBrand";
 import { agentStore } from "../state/agentStore";
 import type { CapabilitiesState, GuardrailRule, ServerEnvelope } from "../types/events";
 
@@ -66,7 +67,7 @@ export class OrchestratorWsClient {
     this.clearColdStartTimer();
     this.coldStartTimer = window.setTimeout(() => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        const msg = "Waking Beam Leap server (can take ~1 min on cold start)...";
+        const msg = `Waking ${APP_NAME} server (can take ~1 min on cold start)...`;
         agentStore.setState({
           serverWakingMessage: msg,
           lastAction: msg,
@@ -102,7 +103,7 @@ export class OrchestratorWsClient {
     ws.onclose = () => {
       this.clearColdStartTimer();
       const prevState = agentStore.getState();
-      const waking = "Waking Beam Leap server (can take ~1 min on cold start)...";
+      const waking = `Waking ${APP_NAME} server (can take ~1 min on cold start)...`;
       agentStore.setState({
         connected: false,
         serverWakingMessage: !this.hasOpenedOnce ? waking : prevState.serverWakingMessage,
@@ -118,11 +119,11 @@ export class OrchestratorWsClient {
     };
 
     ws.onerror = () => {
-      const waking = "Waking Beam Leap server (can take ~1 min on cold start)...";
+      const waking = `Waking ${APP_NAME} server (can take ~1 min on cold start)...`;
       if (!this.hasOpenedOnce) {
         agentStore.setState({ serverWakingMessage: waking, lastAction: waking });
       } else {
-        agentStore.setState({ error: "Reconnecting to Beam Leap orchestrator..." });
+        agentStore.setState({ error: `Reconnecting to ${APP_NAME} orchestrator...` });
       }
     };
 
@@ -195,7 +196,7 @@ export class OrchestratorWsClient {
             nextBridge === "connected" || nextBridge === "ready" || nextBridge === "local_connected";
           if (bridgeNowOnline) {
             try {
-              localStorage.setItem("beamleap_desktop_seen", "true");
+              localStorage.setItem(DESKTOP_SEEN_KEY, "true");
             } catch {
               // Ignore storage error
             }
@@ -667,7 +668,7 @@ export class OrchestratorWsClient {
         const capabilities = (data.capabilities as CapabilitiesState | undefined) ?? null;
         this.localAgentInfo = { indexedApps, platform, capabilities };
         try {
-          localStorage.setItem("beamleap_desktop_seen", "true");
+          localStorage.setItem(DESKTOP_SEEN_KEY, "true");
         } catch {
           // Ignore storage failures
         }

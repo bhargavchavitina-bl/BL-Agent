@@ -43,13 +43,13 @@ jobs:
           $IsccPath = if ($Iscc) { $Iscc.Source } else { "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
           & $IsccPath installer/BeamLeap.iss
           New-Item -ItemType Directory -Force -Path release | Out-Null
-          Copy-Item dist/BeamLeap-Setup.exe release/BeamLeap-Setup-Windows.exe -Force
+          Copy-Item dist/bl-agent-Setup.exe release/bl-agent-Setup-Windows.exe -Force
 
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v7
         with:
-          name: BeamLeap-Setup-Windows
-          path: release/BeamLeap-Setup-Windows.exe
+          name: bl-agent-Setup-Windows
+          path: release/bl-agent-Setup-Windows.exe
 
   build-macos:
     runs-on: macos-latest
@@ -75,13 +75,13 @@ jobs:
       - name: Package macOS DMG
         run: |
           mkdir -p release
-          hdiutil create -volname "BeamLeap" -srcfolder dist/BeamLeap-Agent.app -ov -format UDZO release/BeamLeap-macOS-arm64.dmg
+          hdiutil create -volname "Desktop Agent" -srcfolder dist/bl-agent.app -ov -format UDZO release/bl-agent-macOS-arm64.dmg
 
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v7
         with:
-          name: BeamLeap-macOS-arm64
-          path: release/BeamLeap-macOS-arm64.dmg
+          name: bl-agent-macOS-arm64
+          path: release/bl-agent-macOS-arm64.dmg
 
   build-linux:
     runs-on: ubuntu-latest
@@ -111,39 +111,39 @@ jobs:
 
       - name: Package Linux AppImage (with tarball fallback)
         run: |
-          mkdir -p release BeamLeap.AppDir/usr/bin
-          cp -r dist/BeamLeap-Agent/* BeamLeap.AppDir/usr/bin/
-          cp assets/icon.png BeamLeap.AppDir/beamleap.png
-          cat > BeamLeap.AppDir/BeamLeap.desktop << 'EOF'
+          mkdir -p release bl-agent.AppDir/usr/bin
+          cp -r dist/bl-agent/* bl-agent.AppDir/usr/bin/
+          cp assets/icon.png bl-agent.AppDir/bl-agent.png
+          cat > bl-agent.AppDir/bl-agent.desktop << 'EOF'
           [Desktop Entry]
           Type=Application
-          Name=BeamLeap
-          Exec=BeamLeap-Agent %u
-          Icon=beamleap
+          Name=Desktop Agent
+          Exec=bl-agent %u
+          Icon=bl-agent
           Categories=Utility;
-          MimeType=x-scheme-handler/beamleap;
+          MimeType=x-scheme-handler/bl-agent;
           Terminal=false
           EOF
-          cat > BeamLeap.AppDir/AppRun << 'EOF'
+          cat > bl-agent.AppDir/AppRun << 'EOF'
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
-          exec "$HERE/usr/bin/BeamLeap-Agent" "$@"
+          exec "$HERE/usr/bin/bl-agent" "$@"
           EOF
-          chmod +x BeamLeap.AppDir/AppRun
+          chmod +x bl-agent.AppDir/AppRun
 
           APPIMAGETOOL_URL="https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"
           if curl -fsSL "$APPIMAGETOOL_URL" -o appimagetool && chmod +x appimagetool; then
-            ARCH=x86_64 ./appimagetool --appimage-extract-and-run BeamLeap.AppDir release/BeamLeap-Linux-x86_64.AppImage
+            ARCH=x86_64 ./appimagetool --appimage-extract-and-run bl-agent.AppDir release/bl-agent-Linux-x86_64.AppImage
           else
             echo "appimagetool unavailable; creating portable tar.gz fallback"
-            tar -czf release/BeamLeap-Linux-x86_64.tar.gz -C dist BeamLeap-Agent
+            tar -czf release/bl-agent-Linux-x86_64.tar.gz -C dist bl-agent
           fi
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v7
         with:
-          name: BeamLeap-Linux-x86_64
-          path: release/BeamLeap-Linux-x86_64.*
+          name: bl-agent-Linux-x86_64
+          path: release/bl-agent-Linux-x86_64.*
 
   release:
     needs: [build-windows, build-macos, build-linux]

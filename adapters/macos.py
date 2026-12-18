@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from adapters.base import (
+    APP_NAME,
     EnvironmentCapabilities,
     MonitorInfo,
     OSAdapter,
@@ -229,7 +230,7 @@ class MacOSAdapter(OSAdapter):
         if sys.platform != "darwin":
             raise RuntimeError("macOS capture_screen requires Darwin.")
         if not check_macos_screen_recording_granted():
-            raise PermissionError("Grant Screen Recording permission for BeamLeap in System Settings.")
+            raise PermissionError(f"Grant Screen Recording permission for {APP_NAME} in System Settings.")
         from PIL import Image
 
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:

@@ -16,9 +16,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+APP_SLUG = "bl-agent"
+APP_NAME = os.environ.get("APP_NAME", "").strip() or "Desktop Agent"
+
 
 @dataclass(frozen=True, slots=True)
-class BeamLeapPaths:
+class AppPaths:
     data_dir: Path
     config_dir: Path
     log_file: Path
@@ -27,35 +30,41 @@ class BeamLeapPaths:
     workflows_file: Path
 
 
-def get_beamleap_paths(system_override: str | None = None) -> BeamLeapPaths:
+BeamLeapPaths = AppPaths
+
+
+def get_app_paths(system_override: str | None = None) -> AppPaths:
     """Resolve standard per-OS user data, config, log, and workflow memory directories."""
     system = system_override or platform.system()
     if system == "Windows":
         local = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-        data_dir = local / "BeamLeap"
+        data_dir = local / APP_SLUG
         config_dir = data_dir
         log_file = data_dir / "bridge.log"
     elif system == "Darwin":
-        app_support = Path.home() / "Library" / "Application Support" / "BeamLeap"
+        app_support = Path.home() / "Library" / "Application Support" / APP_SLUG
         data_dir = app_support
         config_dir = app_support
-        log_file = Path.home() / "Library" / "Logs" / "BeamLeap" / "bridge.log"
+        log_file = Path.home() / "Library" / "Logs" / APP_SLUG / "bridge.log"
     else:
         xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
         xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
         xdg_state = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
-        data_dir = xdg_data / "BeamLeap"
-        config_dir = xdg_cfg / "BeamLeap"
-        log_file = xdg_state / "BeamLeap" / "bridge.log"
+        data_dir = xdg_data / APP_SLUG
+        config_dir = xdg_cfg / APP_SLUG
+        log_file = xdg_state / APP_SLUG / "bridge.log"
 
-    return BeamLeapPaths(
+    return AppPaths(
         data_dir=data_dir,
         config_dir=config_dir,
         log_file=log_file,
-        config_file=config_dir / "bridge_config.json",
+        config_file=config_dir / "device_session.json",
         ipc_file=config_dir / "bridge_ipc.json",
         workflows_file=data_dir / "workflows.json",
     )
+
+
+get_beamleap_paths = get_app_paths
 
 
 @dataclass(slots=True)
@@ -280,12 +289,12 @@ def move_path_to_trash(target: Path) -> tuple[bool, str]:
         if proc.returncode == 0:
             return True, f"Moved '{target}' to Trash."
 
-    # Fallback: move into BeamLeap local trash holding directory before permanent removal
-    trash_dir = get_beamleap_paths().data_dir / "Trash"
+    # Fallback: move into local trash holding directory before permanent removal
+    trash_dir = get_app_paths().data_dir / "Trash"
     trash_dir.mkdir(parents=True, exist_ok=True)
     dest = trash_dir / f"{int(time.time())}_{target.name}"
     shutil.move(str(target), str(dest))
-    return True, f"Moved '{target}' to recoverable BeamLeap Trash ({dest})."
+    return True, f"Moved '{target}' to recoverable {APP_NAME} Trash ({dest})."
 
 
 def execute_script_isolated(
@@ -297,7 +306,7 @@ def execute_script_isolated(
     """Execute an approved Python/PowerShell/sh script inside an isolated temp directory."""
     lang = language.strip().lower()
     t0 = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="beamleap_script_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="bl_agent_script_") as tmpdir:
         tmp_path = Path(tmpdir)
         if lang in {"py", "python"}:
             script_file = tmp_path / "task.py"

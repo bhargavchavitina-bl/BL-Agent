@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from adapters.base import get_beamleap_paths
+from adapters.base import get_app_paths
 
 _SENSITIVE_ARG_KEYS = frozenset(
     {
@@ -75,7 +75,7 @@ class WorkflowMemory:
     """Stores abstract successful multi-step workflows locally without sensitive payloads."""
 
     def __init__(self, storage_path: Path | None = None, *, max_entries: int = 100) -> None:
-        self.storage_path = storage_path or get_beamleap_paths().workflows_file
+        self.storage_path = storage_path or get_app_paths().workflows_file
         self.max_entries = max_entries
 
     def _load_raw(self) -> list[dict[str, Any]]:

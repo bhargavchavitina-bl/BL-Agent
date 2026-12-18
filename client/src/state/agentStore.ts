@@ -63,16 +63,6 @@ function getOrCreateSessionId(): string {
   return generateSessionCode();
 }
 
-function readInitialPairCode(fallbackSessionId: string): string {
-  try {
-    const saved = typeof localStorage !== "undefined" ? localStorage.getItem("voiceos_pair_code") : "";
-    if (saved && saved.trim()) return saved.trim().toUpperCase();
-  } catch {
-    // Ignore storage errors
-  }
-  return fallbackSessionId;
-}
-
 const initialSessionId = getOrCreateSessionId();
 
 const initialState: AgentStoreState = {
@@ -90,7 +80,7 @@ const initialState: AgentStoreState = {
   localBridgeError: null,
   blockedPopup: null,
   sessionId: initialSessionId,
-  pairCode: readInitialPairCode(initialSessionId),
+  pairCode: "",
   telemetry: {
     geminiLive: "standby",
     indexedApps: 0,
@@ -129,7 +119,21 @@ class AgentStore {
 
   appendTranscript(entry: Omit<TranscriptEntry, "id">): void {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const next = [...this.state.transcripts.slice(-49), { ...entry, id }];
+    const isSessionSystemNotice =
+      entry.speaker === "system" &&
+      (entry.text.startsWith("Web Mode ready (session ") ||
+        entry.text.startsWith("Connected to "));
+    const baseList = isSessionSystemNotice
+      ? this.state.transcripts.filter(
+          (item) =>
+            !(
+              item.speaker === "system" &&
+              (item.text.startsWith("Web Mode ready (session ") ||
+                item.text.startsWith("Connected to "))
+            )
+        )
+      : this.state.transcripts;
+    const next = [...baseList.slice(-49), { ...entry, id }];
     this.setState({ transcripts: next });
   }
 

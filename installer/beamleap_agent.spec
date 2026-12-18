@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller --onedir + --windowed spec for BeamLeap Desktop Agent."""
+"""PyInstaller --onedir + --windowed spec for Desktop Agent (bl-agent)."""
 
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="BeamLeap-Agent",
+    name="bl-agent",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -145,25 +145,25 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="BeamLeap-Agent",
+    name="bl-agent",
 )
 
 if sys.platform == "darwin":
     app = BUNDLE(
         coll,
-        name="BeamLeap-Agent.app",
+        name="bl-agent.app",
         icon=ICON_PATH,
-        bundle_identifier="com.beamleap.agent",
+        bundle_identifier="com.bl-agent.desktop",
         info_plist={
-            "CFBundleDisplayName": "BeamLeap Desktop Agent",
-            "CFBundleName": "BeamLeap-Agent",
+            "CFBundleDisplayName": "Desktop Agent",
+            "CFBundleName": "bl-agent",
             "CFBundleShortVersionString": "1.0.0",
             "LSUIElement": True,
             "NSHighResolutionCapable": True,
             "CFBundleURLTypes": [
                 {
-                    "CFBundleURLName": "com.beamleap.agent",
-                    "CFBundleURLSchemes": ["beamleap"],
+                    "CFBundleURLName": "com.bl-agent.desktop",
+                    "CFBundleURLSchemes": ["bl-agent"],
                 }
             ],
         },

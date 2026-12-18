@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { APP_NAME } from "../config/appBrand";
 
 interface StartupLoaderProps {
   connected: boolean;
@@ -111,7 +112,7 @@ export function StartupLoader({ connected, onFinish }: StartupLoaderProps) {
               padding: "6px 10px",
             }}
           >
-            Waking Beam Leap server (can take ~1 min on cold start)...
+            Waking {APP_NAME} server (can take ~1 min on cold start)...
           </p>
         )}
       </div>

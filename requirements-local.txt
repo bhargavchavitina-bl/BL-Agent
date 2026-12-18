@@ -1,4 +1,4 @@
-# Local desktop agent dependencies for BeamLeap compiled & local execution
+# Local desktop agent dependencies for bl-agent compiled & local execution
 websockets>=14.0
 pydantic>=2.9.0
 pydantic-settings>=2.6.0

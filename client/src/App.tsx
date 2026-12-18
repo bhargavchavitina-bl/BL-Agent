@@ -13,6 +13,7 @@ import { TaskTimeline } from "./components/TaskTimeline";
 import { TelemetryBar } from "./components/TelemetryBar";
 import { TranscriptPanel } from "./components/TranscriptPanel";
 import { VoiceHudController } from "./components/VoiceHudController";
+import { APP_NAME } from "./config/appBrand";
 import {
   resolveApiBaseUrl,
   type BootstrapSessionData,
@@ -20,6 +21,10 @@ import {
 import { OrchestratorWsClient } from "./network/wsClient";
 import { agentStore, useAgentStore } from "./state/agentStore";
 import type { GuardrailRule } from "./types/events";
+
+// Module-level lock prevents StrictMode double-mounts from minting two competing sessions
+let moduleBootstrapPromise: Promise<BootstrapSessionData | null> | null = null;
+let moduleBootstrapSession: BootstrapSessionData | null = null;
 
 const WS_URL =
   (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_WS_URL ??
@@ -170,15 +175,26 @@ export function App() {
 
   const requestBootstrapSession = useCallback(
     async (forceRefresh = false): Promise<BootstrapSessionData | null> => {
-      const current = bootstrapRef.current;
+      const current = bootstrapRef.current ?? moduleBootstrapSession;
       if (!forceRefresh && current && current.expiresAtMs - Date.now() > 15_000) {
+        bootstrapRef.current = current;
+        setBootstrapSession(current);
         if (agentStore.getState().pairCode !== current.pairCode) {
           wsRef.current?.sendPairSession(current.pairCode);
         }
         return current;
       }
-      if (!forceRefresh && bootstrapInFlightRef.current) {
-        return bootstrapInFlightRef.current;
+      if (!forceRefresh && (bootstrapInFlightRef.current || moduleBootstrapPromise)) {
+        const pending = bootstrapInFlightRef.current ?? moduleBootstrapPromise;
+        const resolved = await pending;
+        if (resolved) {
+          bootstrapRef.current = resolved;
+          setBootstrapSession(resolved);
+          if (agentStore.getState().pairCode !== resolved.pairCode) {
+            wsRef.current?.sendPairSession(resolved.pairCode);
+          }
+        }
+        return resolved;
       }
 
       const apiBase = resolveApiBaseUrl(WS_URL);
@@ -206,6 +222,7 @@ export function App() {
             expiresInSeconds: raw.expires_in_seconds || 600,
             expiresAtMs: Date.now() + (raw.expires_in_seconds || 600) * 1000,
           };
+          moduleBootstrapSession = mapped;
           bootstrapRef.current = mapped;
           setBootstrapSession(mapped);
           wsRef.current?.sendPairSession(mapped.pairCode);
@@ -218,10 +235,12 @@ export function App() {
         } finally {
           setLoadingBootstrap(false);
           bootstrapInFlightRef.current = null;
+          moduleBootstrapPromise = null;
         }
       })();
 
       bootstrapInFlightRef.current = task;
+      moduleBootstrapPromise = task;
       return task;
     },
     [],
@@ -320,7 +339,7 @@ export function App() {
             }}
           >
             <span>
-              Web Mode active — Install the Beam Leap Desktop App for full OS &amp; system control
+              Web Mode active — Install {APP_NAME} for full OS &amp; system control
             </span>
             <button
               type="button"
@@ -448,6 +467,7 @@ export function App() {
         connected={state.connected}
         geminiLive={state.telemetry.geminiLive}
         bridgeOnline={bridgeOnline}
+        activePairCode={state.pairCode}
         localBridgeStatus={state.localBridgeStatus}
         localBridgeError={state.localBridgeError}
         capabilities={state.telemetry.capabilities}

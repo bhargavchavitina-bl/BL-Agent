@@ -14,6 +14,8 @@ ORCHESTRATOR_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ORCHESTRATOR_DIR.parent
 ROOT_ENV_PATH = REPO_ROOT / ".env"
 ORCHESTRATOR_ENV_PATH = ORCHESTRATOR_DIR / ".env"
+APP_SLUG = "bl-agent"
+APP_NAME = os.environ.get("APP_NAME", "").strip() or "Desktop Agent"
 
 
 def load_env_files() -> list[Path]:

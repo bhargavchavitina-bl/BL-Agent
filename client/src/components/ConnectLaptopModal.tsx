@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { APP_NAME, APP_SLUG, DESKTOP_SEEN_KEY } from "../config/appBrand";
 import {
   detectVisitorOS,
   resolveApiBaseUrl,
@@ -14,6 +15,7 @@ interface ConnectLaptopModalProps {
   connected: boolean;
   geminiLive: string;
   bridgeOnline: boolean;
+  activePairCode: string;
   localBridgeStatus: "idle" | "connecting" | "connected" | "denied" | "error";
   localBridgeError: string | null;
   capabilities?: CapabilitiesState | null;
@@ -28,7 +30,6 @@ interface ConnectLaptopModalProps {
 }
 
 const HIDE_MODAL_STORAGE_KEY = "voiceos_hide_connect_modal";
-const DESKTOP_SEEN_KEY = "beamleap_desktop_seen";
 
 interface InstallerMeta {
   os: VisitorOS;
@@ -41,19 +42,19 @@ const INSTALLERS: Record<VisitorOS, InstallerMeta> = {
   windows: {
     os: "windows",
     name: "Windows",
-    primaryButtonLabel: "Download Beam Leap for Windows (.exe)",
+    primaryButtonLabel: `Download ${APP_NAME} for Windows (.exe)`,
     shortLabel: "Windows",
   },
   macos: {
     os: "macos",
     name: "macOS",
-    primaryButtonLabel: "Download Beam Leap for macOS (.dmg)",
+    primaryButtonLabel: `Download ${APP_NAME} for macOS (.dmg)`,
     shortLabel: "macOS",
   },
   linux: {
     os: "linux",
     name: "Linux",
-    primaryButtonLabel: "Download Beam Leap for Linux (.AppImage)",
+    primaryButtonLabel: `Download ${APP_NAME} for Linux (.AppImage)`,
     shortLabel: "Linux",
   },
 };
@@ -87,6 +88,7 @@ export function ConnectLaptopModal({
   connected,
   geminiLive,
   bridgeOnline,
+  activePairCode,
   localBridgeStatus,
   localBridgeError,
   capabilities,
@@ -105,7 +107,14 @@ export function ConnectLaptopModal({
   const [releaseStatus, setReleaseStatus] = useState<ReleaseStatusData | null>(null);
   const [checkingRelease, setCheckingRelease] = useState<boolean>(false);
   const [protocolFallbackVisible, setProtocolFallbackVisible] = useState<boolean>(false);
+  const [revealFirstTimeSetup, setRevealFirstTimeSetup] = useState<boolean>(false);
   const [copiedCommandId, setCopiedCommandId] = useState<string | null>(null);
+  const [deviceCodeInput, setDeviceCodeInput] = useState<string>("");
+  const [approvingDevice, setApprovingDevice] = useState<boolean>(false);
+  const [deviceApproveFeedback, setDeviceApproveFeedback] = useState<{
+    tone: "ok" | "error" | "warn";
+    message: string;
+  } | null>(null);
   const [remoteAccordionOpen, setRemoteAccordionOpen] = useState<boolean>(false);
   const [remoteCodeInput, setRemoteCodeInput] = useState<string>("");
   const [dontShowAgain, setDontShowAgain] = useState<boolean>(() => {
@@ -131,6 +140,7 @@ export function ConnectLaptopModal({
   }, [bridgeOnline, open]);
 
   const apiBase = bootstrapSession?.apiBaseUrl ?? resolveApiBaseUrl(wsUrl);
+  const resolvedPairCode = (activePairCode || bootstrapSession?.pairCode || "").trim();
 
   const fetchReleaseStatus = useCallback(
     async (forceRefresh = false) => {
@@ -172,6 +182,7 @@ export function ConnectLaptopModal({
         copyTimerRef.current = null;
       }
       setProtocolFallbackVisible(false);
+      setRevealFirstTimeSetup(false);
       setCopiedCommandId(null);
       return;
     }
@@ -208,12 +219,15 @@ export function ConnectLaptopModal({
   const selectedRelease = releaseStatus?.[selectedOS];
   const bootstrapId = bootstrapSession?.bootstrapId ?? "";
   const launchUri = bootstrapId
-    ? `beamleap://pair?bootstrap=${encodeURIComponent(bootstrapId)}&server=${encodeURIComponent(
+    ? `${APP_SLUG}://pair?bootstrap=${encodeURIComponent(bootstrapId)}&server=${encodeURIComponent(
         apiBase,
       )}`
-    : `beamleap://pair?server=${encodeURIComponent(apiBase)}`;
+    : `${APP_SLUG}://pair?server=${encodeURIComponent(apiBase)}`;
+  const connectCmdUrl = bootstrapId
+    ? `${apiBase}/download/connect.cmd?bootstrap_id=${encodeURIComponent(bootstrapId)}`
+    : "";
 
-  const handleLaunchClick = () => {
+  const startProtocolWatcher = () => {
     setProtocolFallbackVisible(false);
     if (protocolTimerRef.current !== null) {
       window.clearTimeout(protocolTimerRef.current);
@@ -236,8 +250,89 @@ export function ConnectLaptopModal({
       document.removeEventListener("visibilitychange", onVisibility);
       if (!appOpened && !bridgeOnlineRef.current) {
         setProtocolFallbackVisible(true);
+        setRevealFirstTimeSetup(true);
       }
     }, 2500);
+  };
+
+  const handleLaunchClick = () => {
+    startProtocolWatcher();
+  };
+
+  const handleOneClickConnect = async () => {
+    let activeSession = bootstrapSession;
+    if (!activeSession || remainingSeconds <= 0) {
+      activeSession = await onEnsureBootstrap();
+    }
+    const activeBid = activeSession?.bootstrapId ?? "";
+    const activeBase = activeSession?.apiBaseUrl ?? apiBase;
+    if (desktopSeen && activeBid) {
+      const targetUri = `${APP_SLUG}://pair?bootstrap=${encodeURIComponent(
+        activeBid,
+      )}&server=${encodeURIComponent(activeBase)}`;
+      startProtocolWatcher();
+      window.location.href = targetUri;
+      return;
+    }
+    setRevealFirstTimeSetup(true);
+  };
+
+  const handleApproveDeviceSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanedUserCode = deviceCodeInput.trim().toUpperCase();
+    if (!cleanedUserCode) return;
+    const sessionCode = resolvedPairCode;
+    if (!sessionCode) {
+      setDeviceApproveFeedback({
+        tone: "warn",
+        message: "Browser session is still initializing. Wait a moment and retry.",
+      });
+      return;
+    }
+
+    setApprovingDevice(true);
+    setDeviceApproveFeedback(null);
+    try {
+      const resp = await fetch(`${apiBase}/api/device/approve`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          user_code: cleanedUserCode,
+          pair_code: sessionCode,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        detail?: string;
+        status?: string;
+        user_code?: string;
+      };
+      if (!resp.ok) {
+        setDeviceApproveFeedback({
+          tone: resp.status === 429 ? "warn" : "error",
+          message:
+            data.detail ??
+            (resp.status === 429
+              ? "Too many attempts. Wait a minute before retrying."
+              : "Invalid, expired, or already used code."),
+        });
+        return;
+      }
+      setDeviceCodeInput("");
+      setDeviceApproveFeedback({
+        tone: "ok",
+        message: `Approved ${data.user_code ?? cleanedUserCode}! Waiting for laptop to finish connecting...`,
+      });
+    } catch {
+      setDeviceApproveFeedback({
+        tone: "error",
+        message: "Could not reach server to approve code.",
+      });
+    } finally {
+      setApprovingDevice(false);
+    }
   };
 
   const handleToggleDontShow = (checked: boolean) => {
@@ -295,8 +390,15 @@ export function ConnectLaptopModal({
   };
 
   const isExpired = Boolean(bootstrapSession && remainingSeconds <= 0);
-  const firstTimeCmd = `if not exist "%LOCALAPPDATA%\\BeamLeap" mkdir "%LOCALAPPDATA%\\BeamLeap" && curl.exe -fsSL ${apiBase}/download/bridge.zip -o "%LOCALAPPDATA%\\BeamLeap\\bridge.zip" && tar -xf "%LOCALAPPDATA%\\BeamLeap\\bridge.zip" -C "%LOCALAPPDATA%\\BeamLeap" && python -m pip install -r "%LOCALAPPDATA%\\BeamLeap\\requirements-local.txt" && python "%LOCALAPPDATA%\\BeamLeap\\local_bridge.py" --local`;
-  const reconnectCmd = 'python "%LOCALAPPDATA%\\BeamLeap\\local_bridge.py" --local';
+  const firstTimeCmdLines = [
+    `if not exist "%LOCALAPPDATA%\\${APP_SLUG}" mkdir "%LOCALAPPDATA%\\${APP_SLUG}"`,
+    `curl.exe -fsSL ${apiBase}/download/bridge.zip -o "%LOCALAPPDATA%\\${APP_SLUG}\\bridge.zip"`,
+    `tar -xf "%LOCALAPPDATA%\\${APP_SLUG}\\bridge.zip" -C "%LOCALAPPDATA%\\${APP_SLUG}"`,
+    `python -m pip install -r "%LOCALAPPDATA%\\${APP_SLUG}\\requirements-local.txt"`,
+    `python "%LOCALAPPDATA%\\${APP_SLUG}\\local_bridge.py"`,
+  ].join("\n");
+  const reconnectCmd = `python "%LOCALAPPDATA%\\${APP_SLUG}\\local_bridge.py"`;
+  const switchSessionCmd = `python "%LOCALAPPDATA%\\${APP_SLUG}\\local_bridge.py" --pair-reset`;
   const installPythonCmd = "winget install -e --id Python.Python.3.13";
   const activeLayers = new Set(capabilities?.available_layers ?? []);
   const missingPermissions = capabilities?.missing_permissions ?? [];
@@ -363,7 +465,7 @@ export function ConnectLaptopModal({
       ) : selectedRelease?.available && selectedRelease.url ? (
         <>
           <p style={{ margin: "6px 0 12px", fontSize: 12, color: "#94a3b8", lineHeight: 1.45 }}>
-            Download Beam Leap for your computer, allow desktop access when prompted, and execute
+            Download {APP_NAME} for your computer, allow desktop access when prompted, and execute
             full OS automation.
           </p>
           <a
@@ -391,6 +493,17 @@ export function ConnectLaptopModal({
           >
             {selectedMeta.primaryButtonLabel}
           </a>
+          {selectedOS === "windows" && connectCmdUrl && !isExpired && (
+            <div style={{ marginTop: 8, textAlign: "center" }}>
+              <a
+                href={connectCmdUrl}
+                download={`${APP_SLUG}-Connect.cmd`}
+                style={{ fontSize: 11.5, color: "#38bdf8", textDecoration: "underline" }}
+              >
+                Or download lightweight {APP_SLUG}-Connect.cmd launcher
+              </a>
+            </div>
+          )}
         </>
       ) : (
         <div style={{ marginTop: 10 }}>
@@ -434,6 +547,33 @@ export function ConnectLaptopModal({
             {friendlyReason}{" "}
             <span style={{ fontSize: 10.5, color: "#64748b" }}>(status: {reasonCode})</span>
           </p>
+          {selectedOS === "windows" && connectCmdUrl && !isExpired && (
+            <div style={{ marginTop: 10 }}>
+              <a
+                href={connectCmdUrl}
+                download={`${APP_SLUG}-Connect.cmd`}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  width: "100%",
+                  boxSizing: "border-box",
+                  background: "linear-gradient(135deg, #0284c7, #2563eb)",
+                  color: "#ffffff",
+                  textDecoration: "none",
+                  borderRadius: 10,
+                  padding: "10px 14px",
+                  fontSize: 13,
+                  fontWeight: 700,
+                }}
+              >
+                Download One-Click Connector ({APP_SLUG}-Connect.cmd)
+              </a>
+              <p style={{ margin: "6px 0 0", fontSize: 11, color: "#94a3b8" }}>
+                Downloads bridge, installs requirements, registers <code style={{ color: "#cbd5e1" }}>{APP_SLUG}://</code>, and connects automatically. Windows/browsers may prompt once for unsigned files.
+              </p>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -464,7 +604,7 @@ export function ConnectLaptopModal({
             {isPrimary ? "Welcome back — Launch Installed App" : "Already installed?"}
           </div>
           <div style={{ marginTop: 2, fontSize: 12, color: "#94a3b8" }}>
-            Click Open on the browser prompt to connect your tray companion automatically.
+            Click Open on the browser prompt to connect {APP_NAME} automatically.
           </div>
         </div>
         <a
@@ -500,7 +640,7 @@ export function ConnectLaptopModal({
             padding: "8px 10px",
           }}
         >
-          Didn&apos;t open? Beam Leap may not be installed on this laptop yet — download and install
+          Didn&apos;t open? {APP_NAME} may not be installed on this laptop yet — download and install
           it {desktopSeen ? "below" : "above"}.
         </div>
       )}
@@ -527,7 +667,7 @@ export function ConnectLaptopModal({
         aria-labelledby="connect-local-system-title"
         style={{
           width: "100%",
-          maxWidth: 630,
+          maxWidth: 650,
           background: "#0f172a",
           border: "1px solid #334155",
           borderRadius: 16,
@@ -551,14 +691,14 @@ export function ConnectLaptopModal({
               id="connect-local-system-title"
               style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "#f8fafc" }}
             >
-              Connect Beam Leap Desktop Companion
+              Connect {APP_NAME}
             </h2>
             <p style={{ margin: "6px 0 0", fontSize: 13, color: "#94a3b8", lineHeight: 1.45 }}>
-              Web Mode is ready for session{" "}
-              <strong style={{ color: "#e2e8f0" }}>
-                {bootstrapSession?.pairCode ?? "initializing..."}
+              Active Browser Session Code:{" "}
+              <strong style={{ color: "#38bdf8", fontFamily: "monospace", letterSpacing: 0.8 }}>
+                {resolvedPairCode || "initializing..."}
               </strong>
-              . Connect the desktop app to unlock OS, hardware, and local file control.
+              . Connect your laptop to unlock full OS, hardware, and file control.
             </p>
           </div>
           <button
@@ -607,8 +747,8 @@ export function ConnectLaptopModal({
               {localBridgeStatus === "connected"
                 ? "OS Bridge: Local: Connected"
                 : bridgeOnline
-                  ? "Desktop App Connected"
-                  : "Desktop App: Not connected (Web Mode ready)"}
+                  ? `${APP_NAME} Connected (${resolvedPairCode})`
+                  : `${APP_NAME}: Not connected (Web Mode ready)`}
             </span>
           </div>
 
@@ -621,11 +761,11 @@ export function ConnectLaptopModal({
               }}
             >
               {loadingBootstrap
-                ? "Preparing link..."
+                ? "Preparing session..."
                 : bootstrapSession
                   ? isExpired
-                    ? "Link expired (00:00)"
-                    : `Link valid for ${formatCountdown(remainingSeconds)}`
+                    ? "Session link expired (00:00)"
+                    : `Session link valid for ${formatCountdown(remainingSeconds)}`
                   : "Session pending"}
             </span>
             <button
@@ -665,20 +805,121 @@ export function ConnectLaptopModal({
           </div>
         )}
 
-        {/* Dynamic CTA Priority: First-Time Visitor vs Returning User */}
-        {desktopSeen ? (
-          <>
-            {launchInstalledCard(true)}
-            {firstTimeSetupCard(false)}
-          </>
-        ) : (
-          <>
-            {firstTimeSetupCard(true)}
-            {launchInstalledCard(false)}
-          </>
-        )}
+        {/* RFC 8628-Style Enter Device Code Approval Card */}
+        <div
+          style={{
+            marginTop: 12,
+            background: "linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(14, 165, 233, 0.12))",
+            border: "1px solid rgba(16, 185, 129, 0.45)",
+            borderRadius: 12,
+            padding: 15,
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ fontSize: 14, fontWeight: 700, color: "#6ee7b7" }}>
+              Enter Device Code (No Key Needed)
+            </div>
+            <span style={{ fontSize: 11.5, color: "#cbd5e1" }}>
+              Binds directly to session{" "}
+              <strong style={{ color: "#f8fafc", fontFamily: "monospace" }}>
+                {resolvedPairCode || "..."}
+              </strong>
+            </span>
+          </div>
+          <p style={{ margin: "4px 0 10px", fontSize: 12, color: "#cbd5e1", lineHeight: 1.45 }}>
+            Run the CMD command below on any Windows laptop and enter the 6-character code printed
+            in your terminal. No secrets or environment variables needed.
+          </p>
 
-        {/* Prominent Windows CMD Connect Block (Token-Free --local Mode) */}
+          <form
+            onSubmit={(e) => void handleApproveDeviceSubmit(e)}
+            style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+          >
+            <input
+              type="text"
+              value={deviceCodeInput}
+              onChange={(e) =>
+                setDeviceCodeInput(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ""))
+              }
+              placeholder="Enter 6-char code (e.g. BCD-234)"
+              maxLength={10}
+              aria-label="Device code"
+              style={{
+                flex: 1,
+                minWidth: 210,
+                padding: "9px 12px",
+                borderRadius: 8,
+                border: "1px solid #334155",
+                background: "#060b16",
+                color: "#f8fafc",
+                fontSize: 14,
+                fontWeight: 700,
+                letterSpacing: 1.5,
+                fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+              }}
+            />
+            <button
+              type="submit"
+              disabled={!deviceCodeInput.trim() || approvingDevice || !resolvedPairCode}
+              style={{
+                background:
+                  !deviceCodeInput.trim() || approvingDevice || !resolvedPairCode
+                    ? "#334155"
+                    : "linear-gradient(135deg, #10b981, #059669)",
+                color: "#ffffff",
+                border: "none",
+                borderRadius: 8,
+                padding: "9px 16px",
+                fontSize: 13,
+                fontWeight: 700,
+                cursor:
+                  !deviceCodeInput.trim() || approvingDevice || !resolvedPairCode
+                    ? "not-allowed"
+                    : "pointer",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {approvingDevice ? "Approving..." : "Approve & Connect"}
+            </button>
+          </form>
+
+          <div style={{ marginTop: 7, fontSize: 11, color: "#fbbf24" }}>
+            Caution: Only approve a code shown on a laptop you physically control.
+          </div>
+
+          {(deviceApproveFeedback || bridgeOnline) && (
+            <div
+              role="status"
+              style={{
+                marginTop: 8,
+                fontSize: 12,
+                padding: "7px 10px",
+                borderRadius: 8,
+                color: bridgeOnline
+                  ? "#86efac"
+                  : deviceApproveFeedback?.tone === "ok"
+                    ? "#86efac"
+                    : deviceApproveFeedback?.tone === "warn"
+                      ? "#fde68a"
+                      : "#fca5a5",
+                background: bridgeOnline
+                  ? "rgba(22, 163, 74, 0.16)"
+                  : deviceApproveFeedback?.tone === "ok"
+                    ? "rgba(22, 163, 74, 0.16)"
+                    : deviceApproveFeedback?.tone === "warn"
+                      ? "rgba(245, 158, 11, 0.14)"
+                      : "rgba(239, 68, 68, 0.14)",
+                border: "1px solid rgba(148, 163, 184, 0.22)",
+              }}
+            >
+              {bridgeOnline
+                ? `Connected! Laptop is paired to session ${resolvedPairCode}.`
+                : deviceApproveFeedback?.message}
+            </div>
+          )}
+        </div>
+
+        {/* Multi-Line Windows CMD Setup Block (%LOCALAPPDATA%\bl-agent, no -q on pip) */}
         <div
           style={{
             marginTop: 12,
@@ -699,12 +940,11 @@ export function ConnectLaptopModal({
           >
             <div>
               <div style={{ fontSize: 13.5, fontWeight: 700, color: "#38bdf8" }}>
-                Connect with Windows CMD (No Token Required)
+                Windows CMD Setup (No Secret Key Required)
               </div>
               <span style={{ fontSize: 11, color: "#94a3b8" }}>
-                Run in Command Prompt (<code style={{ color: "#e2e8f0" }}>cmd</code>), accept{" "}
-                <code style={{ color: "#e2e8f0" }}>[Y/n]</code>, then click{" "}
-                <strong style={{ color: "#e2e8f0" }}>Connect Local Agent</strong>
+                Run in Command Prompt (<code style={{ color: "#e2e8f0" }}>cmd</code>), then enter the
+                6-character code above
               </span>
             </div>
             <button
@@ -713,14 +953,12 @@ export function ConnectLaptopModal({
               onClick={onConnectLocalAgent}
               style={{
                 background:
-                  localBridgeStatus === "connected"
-                    ? "#15803d"
-                    : "linear-gradient(135deg, #0284c7, #2563eb)",
+                  localBridgeStatus === "connected" ? "#15803d" : "#1e293b",
                 color: "#ffffff",
-                border: "none",
+                border: localBridgeStatus === "connected" ? "none" : "1px solid #475569",
                 borderRadius: 8,
-                padding: "8px 14px",
-                fontSize: 12.5,
+                padding: "6px 12px",
+                fontSize: 11.5,
                 fontWeight: 700,
                 cursor:
                   localBridgeStatus === "connecting" || localBridgeStatus === "connected"
@@ -733,7 +971,7 @@ export function ConnectLaptopModal({
                 ? "Local: Connected"
                 : localBridgeStatus === "connecting"
                   ? "Connecting..."
-                  : "Connect Local Agent"}
+                  : "Connect Local Agent (--local)"}
             </button>
           </div>
 
@@ -758,28 +996,30 @@ export function ConnectLaptopModal({
             {[
               {
                 id: "first-time",
-                title: "First-Time Connect (1 paste, no token)",
-                command: firstTimeCmd,
-                fallbackText: "",
+                title: "First-Time Setup & Pair (multi-line CMD — visible install progress)",
+                command: firstTimeCmdLines,
                 primaryCopy: true,
               },
               {
                 id: "reconnect",
                 title: "Reconnect Later",
                 command: reconnectCmd,
-                fallbackText: "",
+                primaryCopy: false,
+              },
+              {
+                id: "pair-reset",
+                title: "Switch Browser Tab / Account",
+                command: switchSessionCmd,
                 primaryCopy: false,
               },
               {
                 id: "python",
                 title: "Install Python (only if missing)",
                 command: installPythonCmd,
-                fallbackText: "",
                 primaryCopy: false,
               },
             ].map((item) => {
               const isCopied = copiedCommandId === item.id;
-              const canCopy = Boolean(item.command);
               return (
                 <div
                   key={item.id}
@@ -804,7 +1044,6 @@ export function ConnectLaptopModal({
                     </span>
                     <button
                       type="button"
-                      disabled={!canCopy}
                       onClick={() => void handleCopyCommand(item.id, item.command)}
                       style={{
                         background: isCopied
@@ -818,8 +1057,7 @@ export function ConnectLaptopModal({
                         padding: "4px 10px",
                         fontSize: 11.5,
                         fontWeight: 700,
-                        cursor: canCopy ? "pointer" : "not-allowed",
-                        opacity: canCopy ? 1 : 0.55,
+                        cursor: "pointer",
                         whiteSpace: "nowrap",
                       }}
                     >
@@ -830,21 +1068,79 @@ export function ConnectLaptopModal({
                     style={{
                       margin: 0,
                       fontSize: 11,
-                      lineHeight: 1.45,
-                      color: canCopy ? "#e2e8f0" : "#94a3b8",
+                      lineHeight: 1.5,
+                      color: "#e2e8f0",
                       fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
                       whiteSpace: "pre-wrap",
                       wordBreak: "break-all",
-                      userSelect: canCopy ? "all" : "none",
+                      userSelect: "all",
                     }}
                   >
-                    {canCopy ? item.command : item.fallbackText}
+                    {item.command}
                   </pre>
                 </div>
               );
             })}
           </div>
         </div>
+
+        {/* 1-Click Protocol Auto-Connect */}
+        <div
+          style={{
+            marginTop: 12,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+            padding: "12px 14px",
+            borderRadius: 12,
+            background: "rgba(30, 41, 59, 0.55)",
+            border: "1px solid #334155",
+          }}
+        >
+          <div>
+            <div style={{ fontSize: 13, fontWeight: 700, color: "#f8fafc" }}>
+              1-Click Protocol Auto-Connect
+            </div>
+            <div style={{ fontSize: 11.5, color: "#94a3b8", marginTop: 2 }}>
+              {desktopSeen
+                ? `Opens your installed ${APP_NAME} automatically via ${APP_SLUG}://pair.`
+                : "Try launching an installed companion, or open First-Time Setup below."}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={loadingBootstrap}
+            onClick={() => void handleOneClickConnect()}
+            style={{
+              background: "#1e293b",
+              color: "#e2e8f0",
+              border: "1px solid #475569",
+              borderRadius: 8,
+              padding: "8px 14px",
+              fontSize: 12.5,
+              fontWeight: 700,
+              cursor: loadingBootstrap ? "wait" : "pointer",
+              whiteSpace: "nowrap",
+            }}
+          >
+            Connect This Laptop
+          </button>
+        </div>
+
+        {/* Dynamic CTA Priority: First-Time Visitor vs Returning User */}
+        {desktopSeen ? (
+          <>
+            {launchInstalledCard(true)}
+            {(revealFirstTimeSetup || protocolFallbackVisible) && firstTimeSetupCard(false)}
+          </>
+        ) : (
+          <>
+            {firstTimeSetupCard(true)}
+            {launchInstalledCard(false)}
+          </>
+        )}
 
         {/* Honest Permissions & Layers Checklist */}
         <div

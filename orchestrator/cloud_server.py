@@ -34,7 +34,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from orchestrator.config import Settings, get_settings, persist_api_key
+from orchestrator.config import APP_NAME, APP_SLUG, Settings, get_settings, persist_api_key
 from orchestrator.core.event_types import (
     AgentMode,
     ClientMessageType,
@@ -65,6 +65,10 @@ _GITHUB_RELEASE_RE = re.compile(
     r"^https?://github\.com/([^/]+)/([^/]+)/releases(?:/|$)", re.IGNORECASE
 )
 _PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+DEVICE_USER_CODE_ALPHABET = "BCDFGHJKMNPQRSTVWXZ23456789"
+DEVICE_CODE_TTL_SECONDS = 600
+DEVICE_POLL_INTERVAL_SECONDS = 5
+DEVICE_POLL_JITTER_GRACE_SECONDS = 0.75
 BOOTSTRAP_TTL_SECONDS = 600
 BOOTSTRAP_MAX_PENDING = 200
 NONCE_CACHE_MAXLEN = 2000
@@ -184,7 +188,7 @@ def _check_non_github_asset(url: str, timeout_s: float = 4.0) -> bool:
     head_req = urllib.request.Request(
         url,
         method="HEAD",
-        headers={"User-Agent": "BeamLeap-ReleaseCheck/1.0"},
+        headers={"User-Agent": f"{APP_SLUG}-ReleaseCheck/1.0"},
     )
     try:
         with opener.open(head_req, timeout=timeout_s) as resp:
@@ -199,7 +203,7 @@ def _check_non_github_asset(url: str, timeout_s: float = 4.0) -> bool:
     get_req = urllib.request.Request(
         url,
         method="GET",
-        headers={"User-Agent": "BeamLeap-ReleaseCheck/1.0", "Range": "bytes=0-1023"},
+        headers={"User-Agent": f"{APP_SLUG}-ReleaseCheck/1.0", "Range": "bytes=0-1023"},
     )
     try:
         with opener.open(get_req, timeout=timeout_s) as resp:
@@ -224,12 +228,12 @@ def _fetch_github_release_status(owner: str, repo: str, release_base: str) -> di
     """Query GitHub Releases API for latest uploaded installer assets without triggering CDN 403s."""
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "BeamLeap-Server",
+        "User-Agent": f"{APP_SLUG}-Server",
     }
     api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
-    win_default = f"{release_base}/BeamLeap-Setup-Windows.exe"
-    mac_default = f"{release_base}/BeamLeap-macOS-arm64.dmg"
-    lin_default = f"{release_base}/BeamLeap-Linux-x86_64.AppImage"
+    win_default = f"{release_base}/{APP_SLUG}-Setup-Windows.exe"
+    mac_default = f"{release_base}/{APP_SLUG}-macOS-arm64.dmg"
+    lin_default = f"{release_base}/{APP_SLUG}-Linux-x86_64.AppImage"
 
     try:
         status_code, data = _http_get_json(api_url, headers=headers)
@@ -242,17 +246,17 @@ def _fetch_github_release_status(owner: str, repo: str, release_base: str) -> di
             for item in (data.get("assets") or [])
             if isinstance(item, dict) and item.get("name")
         }
-        win_url = assets.get("BeamLeap-Setup-Windows.exe") or win_default
-        mac_url = assets.get("BeamLeap-macOS-arm64.dmg") or mac_default
-        win_ok = "BeamLeap-Setup-Windows.exe" in assets
-        mac_ok = "BeamLeap-macOS-arm64.dmg" in assets
+        win_url = assets.get(f"{APP_SLUG}-Setup-Windows.exe") or win_default
+        mac_url = assets.get(f"{APP_SLUG}-macOS-arm64.dmg") or mac_default
+        win_ok = f"{APP_SLUG}-Setup-Windows.exe" in assets
+        mac_ok = f"{APP_SLUG}-macOS-arm64.dmg" in assets
 
-        if "BeamLeap-Linux-x86_64.AppImage" in assets:
+        if f"{APP_SLUG}-Linux-x86_64.AppImage" in assets:
             lin_ok = True
-            lin_url = assets["BeamLeap-Linux-x86_64.AppImage"] or lin_default
-        elif "BeamLeap-Linux-x86_64.tar.gz" in assets:
+            lin_url = assets[f"{APP_SLUG}-Linux-x86_64.AppImage"] or lin_default
+        elif f"{APP_SLUG}-Linux-x86_64.tar.gz" in assets:
             lin_ok = True
-            lin_url = assets["BeamLeap-Linux-x86_64.tar.gz"] or f"{release_base}/BeamLeap-Linux-x86_64.tar.gz"
+            lin_url = assets[f"{APP_SLUG}-Linux-x86_64.tar.gz"] or f"{release_base}/{APP_SLUG}-Linux-x86_64.tar.gz"
         else:
             lin_ok = False
             lin_url = lin_default
@@ -299,6 +303,58 @@ def normalize_pair_code(raw: str | None) -> str:
 
 def _hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def normalize_user_code(raw: str | None) -> str:
+    """Strip spaces, hyphens, and non-alphanumerics, then uppercase for RFC 8628 user_code."""
+    return _PAIR_CLEAN_RE.sub("", (raw or "").strip().upper())
+
+
+def format_user_code(norm_code: str) -> str:
+    return f"{norm_code[:3]}-{norm_code[3:]}" if len(norm_code) == 6 else norm_code
+
+
+def resolve_client_ip(request: Request) -> str:
+    """Extract visitor IP safely behind Render's reverse proxy (X-Forwarded-For)."""
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        first_ip = xff.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    x_real = request.headers.get("x-real-ip", "").strip()
+    if x_real:
+        return x_real
+    return request.client.host if request.client else "unknown"
+
+
+class SlidingWindowRateLimiter:
+    """Simple per-key sliding-window rate limiter for device-code endpoints."""
+
+    def __init__(self, *, max_hits: int, window_seconds: float) -> None:
+        self.max_hits = max_hits
+        self.window_seconds = window_seconds
+        self._hits: dict[str, deque[float]] = {}
+
+    def _prune(self, key: str, now: float) -> deque[float]:
+        dq = self._hits.setdefault(key, deque())
+        cutoff = now - self.window_seconds
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        return dq
+
+    def is_limited(self, key: str, now: float | None = None) -> bool:
+        ts = time.time() if now is None else now
+        dq = self._prune(key, ts)
+        return len(dq) >= self.max_hits
+
+    def record(self, key: str, now: float | None = None) -> bool:
+        """Record one event; return True if allowed, False if limit already reached."""
+        ts = time.time() if now is None else now
+        dq = self._prune(key, ts)
+        if len(dq) >= self.max_hits:
+            return False
+        dq.append(ts)
+        return True
 
 
 _BRIDGE_ZIP_CACHE: dict[str, Any] = {"sig": None, "bytes": b""}
@@ -404,6 +460,22 @@ class BootstrapSession:
 
 
 @dataclass
+class DeviceAuthRecord:
+    """In-memory RFC 8628 device authorization state (--workers 1; resets on restart)."""
+
+    device_code: str
+    user_code_norm: str
+    user_code: str
+    created_at: float
+    expires_at: float
+    interval: int = DEVICE_POLL_INTERVAL_SECONDS
+    status: str = "pending"
+    session_pair_code: str | None = None
+    device_token: str | None = None
+    last_poll_at: float | None = None
+
+
+@dataclass
 class BridgeSession:
     pair_code: str
     ws: WebSocket
@@ -415,7 +487,10 @@ class BridgeSession:
 
 
 class RemoteBridgeHub:
-    """Multi-user registry mapping pair_code -> connected desktop agent with stateless HMAC recovery."""
+    """Multi-user registry mapping pair_code -> connected desktop agent with RFC 8628 device-code auth.
+
+    Note: Pending device-code records are held in memory (--workers 1) and reset on Render restarts/redeploys.
+    """
 
     def __init__(self, bridge_token: str = "", database_url: str | None = None) -> None:
         self.bridge_token = bridge_token.strip()
@@ -425,7 +500,140 @@ class RemoteBridgeHub:
         self.pending_bootstraps: dict[str, BootstrapSession] = {}
         self._retired_bootstrap_ids: deque[str] = deque(maxlen=500)
         self.active_bridge_tokens: dict[str, str] = {}
+        self.revoked_token_hashes: set[str] = set()
         self.nonce_store = ConsumedNonceStore(database_url=database_url)
+        # RFC 8628-style device-code pairing state (requires --workers 1 in single-process deploys)
+        self.device_records: dict[str, DeviceAuthRecord] = {}
+        self.device_by_user_code: dict[str, str] = {}
+        self.active_client_sessions: dict[str, int] = {}
+        self.device_start_limiter = SlidingWindowRateLimiter(max_hits=20, window_seconds=60.0)
+        self.device_approve_ip_limiter = SlidingWindowRateLimiter(max_hits=8, window_seconds=120.0)
+        self.device_approve_pair_limiter = SlidingWindowRateLimiter(max_hits=8, window_seconds=120.0)
+
+    def register_client_session(self, pair_code: str) -> None:
+        norm = normalize_pair_code(pair_code)
+        if not norm:
+            return
+        self.active_client_sessions[norm] = self.active_client_sessions.get(norm, 0) + 1
+
+    def unregister_client_session(self, pair_code: str) -> None:
+        norm = normalize_pair_code(pair_code)
+        if not norm:
+            return
+        cur = self.active_client_sessions.get(norm, 0)
+        if cur <= 1:
+            self.active_client_sessions.pop(norm, None)
+        else:
+            self.active_client_sessions[norm] = cur - 1
+
+    def is_client_session_active(self, pair_code: str) -> bool:
+        norm = normalize_pair_code(pair_code)
+        return bool(norm and self.active_client_sessions.get(norm, 0) > 0)
+
+    def _prune_device_records(self, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        for dcode, rec in list(self.device_records.items()):
+            if ts >= rec.expires_at:
+                self.device_records.pop(dcode, None)
+                if self.device_by_user_code.get(rec.user_code_norm) == dcode:
+                    self.device_by_user_code.pop(rec.user_code_norm, None)
+
+    def _unique_user_code(self) -> tuple[str, str]:
+        taken_norms = set(self.device_by_user_code.keys())
+        for _ in range(64):
+            chars = "".join(secrets.choice(DEVICE_USER_CODE_ALPHABET) for _ in range(6))
+            if chars not in taken_norms:
+                return format_user_code(chars), chars
+        raise RuntimeError("Unable to allocate unique user_code")
+
+    def create_device_authorization(self, now: float | None = None) -> DeviceAuthRecord:
+        ts = time.time() if now is None else now
+        self._prune_device_records(ts)
+        user_code, user_code_norm = self._unique_user_code()
+        device_code = secrets.token_urlsafe(32)
+        rec = DeviceAuthRecord(
+            device_code=device_code,
+            user_code_norm=user_code_norm,
+            user_code=user_code,
+            created_at=ts,
+            expires_at=ts + DEVICE_CODE_TTL_SECONDS,
+            interval=DEVICE_POLL_INTERVAL_SECONDS,
+            status="pending",
+        )
+        self.device_records[device_code] = rec
+        self.device_by_user_code[user_code_norm] = device_code
+        return rec
+
+    def approve_device_code(self, raw_user_code: str, raw_pair_code: str) -> tuple[DeviceAuthRecord | None, str]:
+        now = time.time()
+        self._prune_device_records(now)
+        norm_user = normalize_user_code(raw_user_code)
+        norm_pair = normalize_pair_code(raw_pair_code)
+        if not norm_pair or not self.is_client_session_active(norm_pair):
+            return None, "inactive_session"
+        if len(norm_user) != 6:
+            return None, "invalid_code"
+        dcode = self.device_by_user_code.get(norm_user)
+        rec = self.device_records.get(dcode) if dcode else None
+        if rec is None:
+            return None, "invalid_or_expired_code"
+        if now >= rec.expires_at:
+            self._prune_device_records(now)
+            return None, "expired_code"
+        if rec.status != "pending":
+            return None, "already_used"
+
+        # Retire any prior device token for this pair_code so re-approvals isolate cleanly
+        prev_hash = self.active_bridge_tokens.get(norm_pair)
+        if prev_hash:
+            self.revoked_token_hashes.add(prev_hash)
+        device_token = self._mint_stateless_device_token(norm_pair)
+        self.active_bridge_tokens[norm_pair] = _hash_token(device_token)
+        rec.status = "approved"
+        rec.session_pair_code = norm_pair
+        rec.device_token = device_token
+        return rec, "ok"
+
+    def poll_device_code(self, device_code: str, now: float | None = None) -> tuple[dict[str, Any] | None, str, int]:
+        ts = time.time() if now is None else now
+        self._prune_device_records(ts)
+        clean_code = (device_code or "").strip()
+        rec = self.device_records.get(clean_code)
+        if rec is None or ts >= rec.expires_at:
+            if rec is not None:
+                self.device_records.pop(clean_code, None)
+                self.device_by_user_code.pop(rec.user_code_norm, None)
+            return None, "expired_token", 400
+
+        if rec.status == "denied":
+            self.device_records.pop(clean_code, None)
+            self.device_by_user_code.pop(rec.user_code_norm, None)
+            return None, "access_denied", 400
+
+        if rec.last_poll_at is not None and (ts - rec.last_poll_at) < (
+            rec.interval - DEVICE_POLL_JITTER_GRACE_SECONDS
+        ):
+            rec.last_poll_at = ts
+            return None, "slow_down", 400
+
+        rec.last_poll_at = ts
+        if rec.status == "pending":
+            return None, "authorization_pending", 400
+
+        if rec.status == "approved" and rec.device_token and rec.session_pair_code:
+            # Consume immediately so device_code and user_code cannot be replayed
+            self.device_records.pop(clean_code, None)
+            self.device_by_user_code.pop(rec.user_code_norm, None)
+            return (
+                {
+                    "status": "approved",
+                    "device_token": rec.device_token,
+                    "pair_code": rec.session_pair_code,
+                },
+                "approved",
+                200,
+            )
+        return None, "expired_token", 400
 
     def _retire_bootstrap(self, bootstrap_id: str) -> None:
         self.pending_bootstraps.pop(bootstrap_id, None)
@@ -562,20 +770,22 @@ class RemoteBridgeHub:
         return claimed, 200
 
     def verify_bridge_auth(self, pair_code: str, provided_token: str) -> bool:
-        """Accept admin BRIDGE_TOKEN, claimed RAM hash, OR stateless per-pair_code HMAC token."""
+        """Accept admin BRIDGE_TOKEN, scoped device_token for matching pair_code, or bootstrap HMAC token."""
         norm = normalize_pair_code(pair_code)
         if not norm:
             return False
         token = provided_token.strip()
         if self.bridge_token and token and hmac.compare_digest(token, self.bridge_token):
             return True
-        if token and self._verify_stateless_device_token(norm, token):
-            return True
+        if token and _hash_token(token) in self.revoked_token_hashes:
+            return False
         expected_hash = self.active_bridge_tokens.get(norm)
         if expected_hash is not None:
             if not token:
                 return False
             return hmac.compare_digest(_hash_token(token), expected_hash)
+        if token and self._verify_stateless_device_token(norm, token):
+            return True
         # Reject any invalid/cross-code non-empty token even when admin BRIDGE_TOKEN is unset
         if token:
             return False
@@ -1117,7 +1327,7 @@ class CloudToolDispatcher:
                     else:
                         target_label = app_hint or call.name
                         msg_err = (
-                            f"Web Mode active: '{target_label}' requires the Beam Leap Desktop App "
+                            f"Web Mode active: '{target_label}' requires the {APP_NAME} app "
                             f"(session {self.pair_code or 'unpaired'}). Connect your laptop for native OS & app control."
                         )
                         if emit is not None:
@@ -1309,6 +1519,87 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             "local_bridge_connected": len(runtime.bridge_hub.bridges) > 0,
         }
 
+    @app.post("/api/device/start")
+    async def device_start(request: Request) -> JSONResponse:
+        client_ip = resolve_client_ip(request)
+        if not runtime.bridge_hub.device_start_limiter.record(client_ip):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many pairing requests from this IP. Please wait a minute and retry.",
+            )
+        rec = runtime.bridge_hub.create_device_authorization()
+        api_base_url = resolve_api_base_url(request).rstrip("/")
+        return JSONResponse(
+            {
+                "device_code": rec.device_code,
+                "user_code": rec.user_code,
+                "verification_uri": f"{api_base_url}/",
+                "expires_in": DEVICE_CODE_TTL_SECONDS,
+                "interval": rec.interval,
+            }
+        )
+
+    @app.post("/api/device/approve")
+    async def device_approve(request: Request) -> JSONResponse:
+        client_ip = resolve_client_ip(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload.")
+
+        raw_user_code = str(body.get("user_code") or "")
+        raw_pair_code = str(body.get("pair_code") or "")
+        norm_pair = normalize_pair_code(raw_pair_code)
+
+        if runtime.bridge_hub.device_approve_ip_limiter.is_limited(client_ip) or (
+            norm_pair and runtime.bridge_hub.device_approve_pair_limiter.is_limited(norm_pair)
+        ):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed code attempts. Please wait a moment and try again.",
+            )
+
+        rec, status = runtime.bridge_hub.approve_device_code(raw_user_code, raw_pair_code)
+        if rec is None:
+            runtime.bridge_hub.device_approve_ip_limiter.record(client_ip)
+            if norm_pair:
+                runtime.bridge_hub.device_approve_pair_limiter.record(norm_pair)
+            if status == "inactive_session":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Your browser session is not active yet. Wait for the session code or reload the tab.",
+                )
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid, expired, or already used device code.",
+            )
+
+        return JSONResponse(
+            {
+                "status": "approved",
+                "user_code": rec.user_code,
+                "pair_code": rec.session_pair_code,
+            }
+        )
+
+    @app.post("/api/device/poll")
+    async def device_poll(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "expired_token"}, status_code=400)
+
+        device_code = str(body.get("device_code") or "")
+        payload, err_code, http_status = runtime.bridge_hub.poll_device_code(device_code)
+        if payload is None:
+            resp_body: dict[str, Any] = {"error": err_code}
+            if err_code == "slow_down":
+                resp_body["interval"] = DEVICE_POLL_INTERVAL_SECONDS + 5
+            return JSONResponse(resp_body, status_code=http_status)
+
+        ws_url = http_to_ws_bridge_url(resolve_api_base_url(request))
+        return JSONResponse({**payload, "ws_url": ws_url})
+
     @app.post("/api/bootstrap-session")
     async def create_bootstrap_session(request: Request) -> JSONResponse:
         entry = runtime.bridge_hub.create_bootstrap_session()
@@ -1365,10 +1656,10 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
         if gh is not None:
             payload = await asyncio.to_thread(_fetch_github_release_status, gh[0], gh[1], release_base)
         else:
-            windows_url = f"{release_base}/BeamLeap-Setup-Windows.exe"
-            macos_url = f"{release_base}/BeamLeap-macOS-arm64.dmg"
-            linux_appimage = f"{release_base}/BeamLeap-Linux-x86_64.AppImage"
-            linux_tar = f"{release_base}/BeamLeap-Linux-x86_64.tar.gz"
+            windows_url = f"{release_base}/{APP_SLUG}-Setup-Windows.exe"
+            macos_url = f"{release_base}/{APP_SLUG}-macOS-arm64.dmg"
+            linux_appimage = f"{release_base}/{APP_SLUG}-Linux-x86_64.AppImage"
+            linux_tar = f"{release_base}/{APP_SLUG}-Linux-x86_64.tar.gz"
 
             win_ok, mac_ok, lin_app_ok = await asyncio.gather(
                 asyncio.to_thread(_check_non_github_asset, windows_url),
@@ -1410,9 +1701,71 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             },
         )
 
+    @app.get("/download/connect.cmd")
+    async def download_connect_cmd(request: Request, bootstrap_id: str = "") -> Response:
+        clean_bid = (bootstrap_id or "").strip()
+        if not re.match(r"^[A-Za-z0-9._-]{16,512}$", clean_bid):
+            raise HTTPException(status_code=400, detail="Invalid or missing bootstrap_id.")
+        origin = resolve_api_base_url(request).rstrip("/")
+        if not re.match(r"^https?://[A-Za-z0-9.:-]+$", origin):
+            raise HTTPException(status_code=400, detail="Invalid origin header.")
+
+        lines = [
+            "@echo off",
+            "setlocal",
+            f'set "APPDIR=%LOCALAPPDATA%\\{APP_SLUG}"',
+            "echo.",
+            f"echo === {APP_NAME} 1-Click Connector ===",
+            "python --version >nul 2>&1",
+            "if errorlevel 1 (",
+            "  echo [ERROR] Python 3.10+ was not found on PATH.",
+            "  echo Install Python 3.13 automatically by running:",
+            "  echo   winget install -e --id Python.Python.3.13",
+            "  pause",
+            "  exit /b 1",
+            ")",
+            'if not exist "%APPDIR%" mkdir "%APPDIR%"',
+            f"echo [1/4] Downloading {APP_NAME} bridge...",
+            f'curl.exe -fsSL "{origin}/download/bridge.zip" -o "%APPDIR%\\bridge.zip"',
+            "if errorlevel 1 (",
+            "  echo [ERROR] Failed to download bridge.zip.",
+            "  pause",
+            "  exit /b 1",
+            ")",
+            'tar -xf "%APPDIR%\\bridge.zip" -C "%APPDIR%"',
+            "if errorlevel 1 (",
+            "  echo [ERROR] Failed to extract bridge.zip.",
+            "  pause",
+            "  exit /b 1",
+            ")",
+            "echo [2/4] Installing Python dependencies...",
+            'python -m pip install -r "%APPDIR%\\requirements-local.txt"',
+            "if errorlevel 1 (",
+            "  echo [ERROR] pip install failed.",
+            "  pause",
+            "  exit /b 1",
+            ")",
+            f"echo [3/4] Registering {APP_SLUG}:// protocol handler...",
+            'python "%APPDIR%\\local_bridge.py" --register-protocol',
+            "echo [4/4] Connecting your laptop cleanly...",
+            f'python "%APPDIR%\\local_bridge.py" --bootstrap "{clean_bid}" --server "{origin}"',
+        ]
+        crlf_body = ("\r\n".join(lines) + "\r\n").encode("utf-8")
+        return Response(
+            content=crlf_body,
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{APP_SLUG}-Connect.cmd"',
+                "Cache-Control": "no-store",
+            },
+        )
+
     @app.websocket("/ws/bridge")
     async def bridge_websocket(websocket: WebSocket) -> None:
+        auth_header = (websocket.headers.get("authorization") or "").strip()
+        bearer_token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
         query_token = websocket.query_params.get("token", "").strip()
+        transport_token = bearer_token or query_token
         await websocket.accept()
         pair_code = ""
         authenticated = False
@@ -1423,7 +1776,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                 msg_type = str(data.get("type") or "").upper()
 
                 if msg_type == "BRIDGE_HELLO":
-                    hello_token = str(data.get("token") or query_token or "").strip()
+                    hello_token = str(data.get("token") or transport_token or "").strip()
                     candidate_code = normalize_pair_code(str(data.get("pair_code") or ""))
                     if not candidate_code:
                         await websocket.close(code=1008, reason="Missing pair_code in BRIDGE_HELLO")
@@ -1595,7 +1948,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                             type=ServerMessageType.TRANSCRIPT.value,
                             speaker="assistant",
                             text=(
-                                f"Web Mode active: '{fast_match.raw_text}' requires the Beam Leap Desktop App."
+                                f"Web Mode active: '{fast_match.raw_text}' requires the {APP_NAME} app."
                             ),
                             action_type="connect_desktop",
                             action_label="Connect Desktop App",
@@ -1611,23 +1964,27 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                     app_name="System" if fast_match.executor == "system" else "Browser",
                     description=fast_match.raw_text,
                 )
-                res = await dispatcher.execute_tool(call, emit=emit)
-                if res.success:
-                    await emit(
-                        OutboundMessage(
-                            type=ServerMessageType.FAST_PATH_EXECUTED.value,
-                            tool_name=fast_match.action,
-                            result=res.model_dump(),
-                            latency_ms=res.duration_ms,
+
+                async def _run_fast_path() -> None:
+                    res = await dispatcher.execute_tool(call, emit=emit)
+                    if res.success:
+                        await emit(
+                            OutboundMessage(
+                                type=ServerMessageType.FAST_PATH_EXECUTED.value,
+                                tool_name=fast_match.action,
+                                result=res.model_dump(),
+                                latency_ms=res.duration_ms,
+                            )
                         )
-                    )
-                    await emit(
-                        OutboundMessage(
-                            type=ServerMessageType.TRANSCRIPT.value,
-                            speaker="assistant",
-                            text=f"Done: {fast_match.raw_text}.",
+                        await emit(
+                            OutboundMessage(
+                                type=ServerMessageType.TRANSCRIPT.value,
+                                speaker="assistant",
+                                text=f"Done: {fast_match.raw_text}.",
+                            )
                         )
-                    )
+
+                interrupt_bus.register_task(asyncio.create_task(_run_fast_path()))
                 return
 
             async def _run_gemini_or_fallback() -> None:
@@ -1651,7 +2008,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                                 text=f"Done: {text}.",
                             )
                         )
-                    elif results and results[-1].message and "requires the Beam Leap Desktop App" not in results[-1].message:
+                    elif results and results[-1].message and f"requires the {APP_NAME}" not in results[-1].message:
                         await emit(
                             OutboundMessage(
                                 type=ServerMessageType.TRANSCRIPT.value,
@@ -1747,9 +2104,14 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                         local_relay.resolve_response(msg.bridge_payload)
                     continue
                 if msg_type == "PAIR_SESSION":
-                    if dispatcher.pair_code:
-                        runtime.bridge_hub.remove_status_listener(dispatcher.pair_code, on_bridge_status)
+                    old_code = dispatcher.pair_code
+                    if old_code:
+                        runtime.bridge_hub.remove_status_listener(old_code, on_bridge_status)
                     new_code = dispatcher.set_pair_code(msg.pair_code or "")
+                    if old_code and old_code != new_code:
+                        runtime.bridge_hub.unregister_client_session(old_code)
+                    if new_code and new_code != old_code:
+                        runtime.bridge_hub.register_client_session(new_code)
                     if new_code:
                         runtime.bridge_hub.add_status_listener(new_code, on_bridge_status)
                     await emit_bridge_telemetry(new_code)
@@ -1760,9 +2122,9 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                                 type=ServerMessageType.TRANSCRIPT.value,
                                 speaker="system",
                                 text=(
-                                    f"Connected to Beam Leap desktop companion ({new_code})."
+                                    f"Connected to {APP_NAME} ({new_code})."
                                     if online
-                                    else f"Web Mode ready (session {new_code}) — Voice & web actions are live; install Beam Leap for full OS control."
+                                    else f"Web Mode ready (session {new_code}) — Voice & web actions are live; install {APP_NAME} for full OS control."
                                 ),
                             )
                         )
@@ -1852,6 +2214,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             state_machine.remove_listener(on_state_change)
             if dispatcher.pair_code:
                 runtime.bridge_hub.remove_status_listener(dispatcher.pair_code, on_bridge_status)
+                runtime.bridge_hub.unregister_client_session(dispatcher.pair_code)
             await gemini_client.stop()
 
     @app.websocket("/ws/client")
