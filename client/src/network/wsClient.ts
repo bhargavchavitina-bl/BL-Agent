@@ -208,6 +208,11 @@ export class OrchestratorWsClient {
             hasBridgeEverConnected: prevState.hasBridgeEverConnected || bridgeNowOnline,
             telemetry: {
               geminiLive: geminiState,
+              geminiReason:
+                msg.telemetry.gemini_reason ??
+                (geminiState === "connected" || geminiState === "offline_no_key"
+                  ? undefined
+                  : prev.geminiReason),
               indexedApps: msg.telemetry.indexed_apps ?? prev.indexedApps,
               osBridge: nextBridge,
               capabilities:
@@ -449,9 +454,25 @@ export class OrchestratorWsClient {
         break;
       }
 
-      case "ERROR":
-        agentStore.setState({ error: msg.detail ?? "Orchestrator error" });
+      case "ERROR": {
+        const errDetail = msg.detail ?? "Orchestrator error";
+        const errTel = msg.telemetry;
+        const prevState = agentStore.getState();
+        const isLiveError = Boolean(errTel?.gemini_live === "error" || errTel?.gemini_status === "error");
+        agentStore.setState({
+          error: errDetail,
+          ...(isLiveError
+            ? {
+                telemetry: {
+                  ...prevState.telemetry,
+                  geminiLive: "error",
+                  geminiReason: errTel?.gemini_reason ?? prevState.telemetry.geminiReason,
+                },
+              }
+            : {}),
+        });
         break;
+      }
 
       case "PONG":
         break;

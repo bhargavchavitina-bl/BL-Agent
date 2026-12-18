@@ -16,6 +16,15 @@ ROOT_ENV_PATH = REPO_ROOT / ".env"
 ORCHESTRATOR_ENV_PATH = ORCHESTRATOR_DIR / ".env"
 APP_SLUG = "bl-agent"
 APP_NAME = os.environ.get("APP_NAME", "").strip() or "Desktop Agent"
+DEFAULT_GEMINI_LIVE_MODEL = "gemini-4-live"
+RETIRED_GEMINI_LIVE_MODELS = frozenset(
+    {
+        "gemini-2.0-flash-live-001",
+        "gemini-live-2.5-flash-preview",
+        "gemini-3.1-flash-live-preview",
+        "gemini-2.5-flash-native-audio-preview-12-2025",
+    }
+)
 
 
 def load_env_files() -> list[Path]:
@@ -44,7 +53,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(default="", description="Google Gemini API key")
     google_api_key: str = Field(default="", description="Alternate Google API key env var")
     gemini_live_model: str = Field(
-        default="gemini-2.5-flash-native-audio-preview-12-2025",
+        default=DEFAULT_GEMINI_LIVE_MODEL,
         description="Gemini Live bidirectional streaming model ID",
     )
     gemini_text_model: str = Field(
@@ -79,6 +88,9 @@ class Settings(BaseSettings):
             ).strip()
             if env_fallback:
                 self.gemini_api_key = env_fallback
+        live_model = (self.gemini_live_model or "").strip()
+        if not live_model or live_model.lower() in RETIRED_GEMINI_LIVE_MODELS:
+            self.gemini_live_model = DEFAULT_GEMINI_LIVE_MODEL
         return self
 
     @property

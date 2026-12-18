@@ -1549,6 +1549,175 @@ def test_rfc8628_device_code_flow_auth_rate_limit_and_reset(tmp_path: Path, monk
     asyncio.run(_verify_ipc_takeover())
 
 
+@pytest.mark.asyncio
+async def test_gemini_live_model_inactivity_standby_goaway_and_fatal_classification(caplog: Any) -> None:
+    """Verify gemini-4-live upgrade, 1008 inactivity standby+reconnect, GoAway resume, 1007 non-loop, and log redaction."""
+    import logging
+    from contextlib import asynccontextmanager
+    from orchestrator.config import Settings
+    from orchestrator.core.event_types import ServerMessageType
+    from orchestrator.voice.gemini_live_client import classify_live_error, resolve_live_model
+
+    # 1. Retired Live model IDs auto-upgrade to gemini-4-live; no thinking_level set
+    for old_model in (
+        "gemini-2.0-flash-live-001",
+        "gemini-live-2.5-flash-preview",
+        "gemini-3.1-flash-live-preview",
+        "gemini-2.5-flash-native-audio-preview-12-2025",
+    ):
+        assert resolve_live_model(old_model) == "gemini-4-live"
+        st = Settings(gemini_live_model=old_model)
+        assert st.gemini_live_model == "gemini-4-live"
+
+    bus = InterruptBus()
+    sm = AgentStateMachine(AgentMode.IDLE)
+    gate = PermissionGate(bus, sm)
+    indexer = AppIndexer(include_builtins=True)
+    indexer.build_index_sync(include_system_scan=False)
+    platform = FakeOSPlatform()
+    executor = UniversalExecutor(bus, sm, indexer, permission_gate=gate, platform=platform)
+    dispatcher = ToolDispatcher(bus, sm, executor)
+
+    secret_key = "AIzaSyFakeSecretValueForRedactionTest12345"
+    emitted: list[OutboundMessage] = []
+
+    async def collect_emit(msg: OutboundMessage) -> None:
+        emitted.append(msg)
+
+    # 2. Fake close exceptions with code & reason + secret leak check
+    class _FakeCloseExc(Exception):
+        def __init__(self, code: int, reason: str) -> None:
+            self.code = code
+            self.reason = reason
+            super().__init__(f"received {code}; {reason}")
+
+    inact_info = classify_live_error(
+        _FakeCloseExc(1008, "409 ABORTED due to client inactivity timeout"),
+        (secret_key,),
+    )
+    assert inact_info.kind == "inactivity"
+    assert inact_info.telemetry_status == "standby"
+    assert inact_info.short_label == "1008 timeout"
+    assert inact_info.should_reconnect is False
+
+    quota_info = classify_live_error(_FakeCloseExc(1011, f"Quota exceeded for key={secret_key}"), (secret_key,))
+    assert quota_info.kind == "quota" and quota_info.short_label == "1011 quota"
+    assert secret_key not in quota_info.reason and "[REDACTED]" in quota_info.reason
+
+    # 3. Inactivity 1008 -> standby -> queued text ("hii") triggers transparent reconnect & delivers message
+    sent_contents: list[str] = []
+    connect_configs: list[Any] = []
+    session_call_idx = {"n": 0}
+
+    class _FakeSession:
+        def __init__(self, mode: str) -> None:
+            self._mode = mode
+            self._done = asyncio.Event()
+
+        async def send_client_content(self, *, turns: Any, turn_complete: bool = True) -> None:
+            for p in getattr(turns, "parts", []) or []:
+                if getattr(p, "text", None):
+                    sent_contents.append(str(p.text))
+            self._done.set()
+
+        async def send_realtime_input(self, **_kwargs: Any) -> None:
+            pass
+
+        async def receive(self) -> Any:
+            if self._mode == "idle_1008":
+                await asyncio.sleep(0.02)
+                raise _FakeCloseExc(1008, "409 ABORTED: Closed due to client inactivity timeout")
+            if self._mode == "go_away_then_wait":
+                yield type(
+                    "Resp",
+                    (),
+                    {
+                        "session_resumption_update": type("Upd", (), {"resumable": True, "new_handle": "resume-tok-42"})(),
+                        "go_away": type("GoAway", (), {"time_left": "0.15s"})(),
+                        "server_content": None,
+                        "tool_call": None,
+                    },
+                )()
+                return
+            if self._mode == "fatal_1007":
+                raise _FakeCloseExc(1007, f"Invalid setup payload with key {secret_key}")
+            await self._done.wait()
+            await asyncio.sleep(0.03)
+            if False:
+                yield None
+
+    class _FakeLive:
+        def __init__(self, scenario: list[str]) -> None:
+            self._scenario = scenario
+
+        @asynccontextmanager
+        async def connect(self, *, model: str, config: Any) -> Any:
+            connect_configs.append((model, config))
+            idx = session_call_idx["n"]
+            session_call_idx["n"] += 1
+            mode = self._scenario[idx] if idx < len(self._scenario) else "wait"
+            yield _FakeSession(mode)
+
+    gm = GeminiLiveClient(
+        api_key=secret_key,
+        model="gemini-2.5-flash-native-audio-preview-12-2025",
+        interrupt_bus=bus,
+        state_machine=sm,
+        pipeline=dispatcher,
+        permission_gate=gate,
+        emit=collect_emit,
+        retry_base_s=0.02,
+        max_retries=2,
+    )
+    assert gm.model == "gemini-4-live"
+    cfg_check = gm._build_live_config()
+    assert getattr(cfg_check, "thinking_config", None) is None
+
+    # Scenario A: GoAway proactive resume -> 1008 inactivity standby -> auto-reconnect delivering queued "hii"
+    scenario_a = ["go_away_then_wait", "idle_1008", "wait"]
+    gm._build_client = lambda: type("FakeClient", (), {"aio": type("Aio", (), {"live": _FakeLive(scenario_a)})()})()  # type: ignore[method-assign]
+
+    await gm.start()
+    for _ in range(40):
+        if any(m.telemetry and m.telemetry.get("gemini_live") == "standby" for m in emitted):
+            break
+        await asyncio.sleep(0.02)
+
+    assert len(connect_configs) == 2
+    assert getattr(getattr(connect_configs[1][1], "session_resumption", None), "handle", None) == "resume-tok-42"
+    assert any(m.telemetry and m.telemetry.get("gemini_live") == "standby" for m in emitted)
+    assert not any(m.type == ServerMessageType.ERROR.value for m in emitted)
+
+    # Next text turn after 120s standby auto-reconnects Live and delivers "hii"
+    handled, err = await gm.process_text_turn("hii")
+    assert handled is True and err is None
+    assert "hii" in sent_contents
+    assert len(connect_configs) == 3
+    await gm.stop()
+
+    # Scenario B: Fatal 1007 does NOT infinite-loop and redacts API key from logs & UI
+    emitted.clear()
+    connect_configs.clear()
+    session_call_idx["n"] = 0
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        gm._build_client = lambda: type("FakeClient", (), {"aio": type("Aio", (), {"live": _FakeLive(["fatal_1007", "fatal_1007"])})()})()  # type: ignore[method-assign]
+        await gm.start()
+        for _ in range(30):
+            if any(m.type == ServerMessageType.ERROR.value for m in emitted):
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.05)
+
+    assert len(connect_configs) == 1  # Strictly stopped after 1 attempt, no loop
+    err_msgs = [m for m in emitted if m.type == ServerMessageType.ERROR.value]
+    assert len(err_msgs) == 1
+    assert err_msgs[0].telemetry and err_msgs[0].telemetry.get("gemini_reason") == "1007 setup"
+    assert secret_key not in (err_msgs[0].detail or "")
+    assert secret_key not in caplog.text
+
+
+
 
 
 

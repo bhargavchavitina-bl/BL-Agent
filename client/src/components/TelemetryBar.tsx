@@ -82,14 +82,28 @@ export function TelemetryBar({
   const [editingKey, setEditingKey] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
 
-  const geminiTone =
-    state.telemetry.geminiLive === "connected"
+  const geminiState = state.telemetry.geminiLive;
+  const geminiReason = state.telemetry.geminiReason;
+  const geminiTone: "green" | "blue" | "amber" | "red" | "slate" =
+    geminiState === "connected"
       ? "green"
-      : state.telemetry.geminiLive === "error"
+      : geminiState === "error"
         ? "red"
-        : state.telemetry.geminiLive === "offline_no_key"
+        : geminiState === "offline_no_key" || geminiState === "reconnecting"
           ? "amber"
           : "slate";
+  const geminiDisplayValue =
+    geminiState === "error" && geminiReason
+      ? `error (${geminiReason})`
+      : geminiState === "standby" || geminiState === "paused"
+        ? `${geminiState}`
+        : geminiState;
+  const geminiTitle =
+    geminiState === "standby" || geminiState === "paused"
+      ? "Idle timeout (120s) — automatically reconnects on next voice or text command. Click to change API key."
+      : geminiState === "error" && geminiReason
+        ? `Gemini Live error (${geminiReason}). Click to update or verify your GEMINI_API_KEY.`
+        : "Click to configure or update your Gemini API key";
 
   const bridgeState = state.telemetry.osBridge;
   const localConnected =
@@ -180,10 +194,10 @@ export function TelemetryBar({
           />
           <StatusChip
             label="Gemini Live"
-            value={state.telemetry.geminiLive}
+            value={geminiDisplayValue}
             tone={geminiTone}
             onClick={() => setEditingKey((v) => !v)}
-            title="Click to configure or update your Gemini API key"
+            title={geminiTitle}
           />
           <StatusChip
             label="Mic"

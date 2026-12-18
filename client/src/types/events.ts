@@ -81,6 +81,7 @@ export interface CapabilitiesState {
 
 export interface TelemetryState {
   geminiLive: string;
+  geminiReason?: string;
   indexedApps: number;
   osBridge: string;
   capabilities?: CapabilitiesState | null;
@@ -125,6 +126,7 @@ export interface ServerEnvelope {
   telemetry?: {
     gemini_live?: string;
     gemini_status?: string;
+    gemini_reason?: string;
     indexed_apps?: number;
     os_bridge?: string;
     pair_code?: string;

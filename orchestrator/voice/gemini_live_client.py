@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import dataclass
 import logging
+import re
 from typing import Any, Awaitable, Callable
 
+from orchestrator.config import DEFAULT_GEMINI_LIVE_MODEL, RETIRED_GEMINI_LIVE_MODELS
 from orchestrator.core.event_types import (
-    AgentMode,
     OutboundMessage,
     ServerMessageType,
     ToolCallRequest,
@@ -45,9 +47,169 @@ Rules:
 
 EmitCallback = Callable[[OutboundMessage], Awaitable[None]]
 
+_CODE_RE = re.compile(r"\b(100[0-9]|101[0-5]|401|403|409|429)\b")
+_SECRET_PATTERNS = (
+    re.compile(r"AIza[0-9A-Za-z_-]{16,}"),
+    re.compile(r"AQ\.[0-9A-Za-z._-]{16,}"),
+    re.compile(r"([?&](?:key|api_key|token)=)([^&\s]+)", re.IGNORECASE),
+    re.compile(r"(Bearer\s+)([A-Za-z0-9._-]+)", re.IGNORECASE),
+)
+
+
+def resolve_live_model(model: str | None) -> str:
+    """Replace empty or retired Gemini Live model IDs with gemini-4-live."""
+    cleaned = (model or "").strip()
+    if not cleaned or cleaned.lower() in RETIRED_GEMINI_LIVE_MODELS:
+        if cleaned:
+            logger.info("Upgrading retired Gemini Live model '%s' -> '%s'", cleaned, DEFAULT_GEMINI_LIVE_MODEL)
+        return DEFAULT_GEMINI_LIVE_MODEL
+    return cleaned
+
+
+def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Mask API keys and auth tokens before logging or surfacing messages to the UI."""
+    sanitized = str(text or "")
+    for secret in extra_secrets:
+        tok = (secret or "").strip()
+        if tok and len(tok) >= 6:
+            sanitized = sanitized.replace(tok, "[REDACTED]")
+    for idx, pattern in enumerate(_SECRET_PATTERNS):
+        if idx >= 2:
+            sanitized = pattern.sub(r"\1[REDACTED]", sanitized)
+        else:
+            sanitized = pattern.sub("[REDACTED]", sanitized)
+    return sanitized
+
+
+@dataclass(frozen=True, slots=True)
+class LiveErrorInfo:
+    kind: str  # inactivity | fatal_setup | fatal_auth_model | quota | transient
+    code: int | None
+    reason: str
+    telemetry_status: str  # standby | reconnecting | error
+    short_label: str
+    should_reconnect: bool
+
+
+def _extract_close_code_and_reason(exc: BaseException) -> tuple[int | None, str]:
+    rcvd = getattr(exc, "rcvd", None)
+    resp = getattr(exc, "response", None)
+    code: int | None = None
+    for candidate in (
+        getattr(rcvd, "code", None),
+        getattr(exc, "code", None),
+        getattr(resp, "status_code", None),
+    ):
+        if isinstance(candidate, int):
+            code = candidate
+            break
+
+    raw_reason = ""
+    for candidate_r in (
+        getattr(rcvd, "reason", None),
+        getattr(exc, "reason", None),
+        str(exc),
+    ):
+        if candidate_r:
+            raw_reason = str(candidate_r).strip()
+            break
+
+    if code is None:
+        m = _CODE_RE.search(str(exc))
+        if m:
+            code = int(m.group(1))
+    return code, raw_reason
+
+
+def classify_live_error(exc: BaseException, extra_secrets: tuple[str, ...] = ()) -> LiveErrorInfo:
+    """Classify Gemini Live WebSocket closure into idle standby, transient retry, or fatal UI cause."""
+    code, raw_reason = _extract_close_code_and_reason(exc)
+    clean_reason = redact_secrets(raw_reason or str(exc), extra_secrets)
+    combined_low = f"{raw_reason} {exc}".lower()
+
+    # 1. Idle 120s inactivity timeout (Google BidiGenerateContent 1008 / 409 ABORTED) or clean 1000
+    is_inactivity_msg = any(
+        tok in combined_low
+        for tok in ("inactiv", "idle", "timeout", "timed out", "deadline", "no audio")
+    )
+    if code == 1000 or ((code in {1008, 409} or "409" in combined_low or "aborted" in combined_low) and is_inactivity_msg):
+        return LiveErrorInfo(
+            kind="inactivity",
+            code=code or 1008,
+            reason=clean_reason,
+            telemetry_status="standby",
+            short_label="1008 timeout",
+            should_reconnect=False,
+        )
+
+    # 2. Invalid setup / malformed config (1007) -> never infinite-loop
+    if code == 1007 or "invalid argument" in combined_low or "invalid setup" in combined_low:
+        return LiveErrorInfo(
+            kind="fatal_setup",
+            code=code or 1007,
+            reason=clean_reason,
+            telemetry_status="error",
+            short_label="1007 setup",
+            should_reconnect=False,
+        )
+
+    # 3. Quota exhaustion / rate limit (1011 quota / 429)
+    if any(tok in combined_low for tok in ("quota", "resource_exhausted", "rate limit", "billing")):
+        return LiveErrorInfo(
+            kind="quota",
+            code=code or 1011,
+            reason=clean_reason,
+            telemetry_status="error",
+            short_label="1011 quota",
+            should_reconnect=False,
+        )
+
+    # 4. Auth / invalid API key / retired or unknown model -> stop cleanly
+    if code in {401, 403} or code == 1008 or any(
+        tok in combined_low
+        for tok in ("api key", "unauthenticated", "permission", "unauthorized", "not found", "unsupported", "model")
+    ):
+        return LiveErrorInfo(
+            kind="fatal_auth_model",
+            code=code or 1008,
+            reason=clean_reason,
+            telemetry_status="error",
+            short_label="1008 auth/model",
+            should_reconnect=False,
+        )
+
+    # 5. Transient network drop (1006, 1001) or transient 1011 server error
+    label = "1011 server" if code == 1011 else f"{code or 1006} reconnect"
+    return LiveErrorInfo(
+        kind="transient",
+        code=code or 1006,
+        reason=clean_reason,
+        telemetry_status="reconnecting",
+        short_label=label,
+        should_reconnect=True,
+    )
+
+
+def _parse_go_away_seconds(time_left: Any) -> float:
+    """Parse GoAway time_left Duration (str '30s', timedelta, int/float, or object.seconds)."""
+    if time_left is None:
+        return 0.0
+    if isinstance(time_left, (int, float)):
+        return max(0.0, float(time_left))
+    if hasattr(time_left, "total_seconds"):
+        return max(0.0, float(time_left.total_seconds()))
+    if hasattr(time_left, "seconds"):
+        secs = float(getattr(time_left, "seconds", 0) or 0)
+        nanos = float(getattr(time_left, "nanos", 0) or 0) / 1e9
+        return max(0.0, secs + nanos)
+    m = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)s?\s*$", str(time_left))
+    if m:
+        return max(0.0, float(m.group(1)))
+    return 0.0
+
 
 class GeminiLiveSessionManager:
-    """Manages Gemini Live audio sessions and Gemini 2.5 Flash text/tool turns."""
+    """Manages Gemini Live audio sessions and Gemini Flash text/tool turns."""
 
     def __init__(
         self,
@@ -59,20 +221,31 @@ class GeminiLiveSessionManager:
         permission_gate: PermissionGate,
         emit: EmitCallback,
         text_model: str = "gemini-2.5-flash",
+        *,
+        retry_base_s: float = 0.5,
+        max_retries: int = 5,
     ) -> None:
         self.api_key = api_key.strip()
-        self.model = model
+        self.model = resolve_live_model(model)
         self.text_model = text_model
         self.interrupt_bus = interrupt_bus
         self.state_machine = state_machine
         self.pipeline = pipeline
         self.permission_gate = permission_gate
         self.emit = emit
+        self._retry_base_s = max(0.01, float(retry_base_s))
+        self._max_retries = max(0, int(max_retries))
 
         self._session: Any = None
         self._runner_task: asyncio.Task[None] | None = None
         self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=96)
+        self._pending_text_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=32)
+        self._ready_event: asyncio.Event = asyncio.Event()
         self._running = False
+        self._standby_from_inactivity = False
+        self._proactive_reconnect = False
+        self._resumption_handle: str | None = None
+        self._last_error_reason: str | None = None
         self._active_turn_task: asyncio.Task[None] | None = None
         self._text_history: list[Any] = []
 
@@ -97,6 +270,9 @@ class GeminiLiveSessionManager:
         """Hot-reload the Gemini API key without restarting the server."""
         self.api_key = new_key.strip()
         self._text_history.clear()
+        self._resumption_handle = None
+        self._standby_from_inactivity = False
+        self._last_error_reason = None
         if self._running:
             await self.stop()
         if not self.has_api_key:
@@ -115,6 +291,9 @@ class GeminiLiveSessionManager:
             await self.emit_status("offline_no_key")
             return False
 
+        self._standby_from_inactivity = False
+        self._last_error_reason = None
+        self._ready_event.clear()
         self._running = True
         self._runner_task = asyncio.create_task(self._session_loop(), name="gemini-live-session")
         return True
@@ -122,6 +301,9 @@ class GeminiLiveSessionManager:
     async def stop(self) -> None:
         """Close the Gemini Live session and cancel background tasks."""
         self._running = False
+        self._standby_from_inactivity = False
+        self._proactive_reconnect = False
+        self._ready_event.clear()
         if self._active_turn_task and not self._active_turn_task.done():
             self._active_turn_task.cancel()
         if self._runner_task and not self._runner_task.done():
@@ -142,8 +324,13 @@ class GeminiLiveSessionManager:
                 break
 
     async def send_audio(self, pcm16_bytes: bytes) -> None:
-        if not self._running or not pcm16_bytes:
+        if not pcm16_bytes:
             return
+        if not self._running:
+            if self._standby_from_inactivity and self.has_api_key:
+                await self.start()
+            else:
+                return
         if self._audio_queue.full():
             try:
                 self._audio_queue.get_nowait()
@@ -151,19 +338,54 @@ class GeminiLiveSessionManager:
                 pass
         await self._audio_queue.put(pcm16_bytes)
 
-    async def send_text(self, text: str) -> bool:
-        if not self.is_connected or not text.strip():
-            return False
+    async def _deliver_live_text(self, session: Any, text: str) -> None:
         from google.genai import types
 
-        await self._session.send_client_content(
+        await session.send_client_content(
             turns=types.Content(role="user", parts=[types.Part(text=text)]),
             turn_complete=True,
         )
-        return True
+
+    async def _flush_pending_texts(self, session: Any) -> None:
+        while not self._pending_text_queue.empty():
+            try:
+                queued = self._pending_text_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if queued:
+                await self._deliver_live_text(session, queued)
+
+    async def send_text(self, text: str, *, auto_reconnect: bool = False) -> bool:
+        cleaned = text.strip()
+        if not cleaned:
+            return False
+        if self.is_connected:
+            await self._deliver_live_text(self._session, cleaned)
+            return True
+
+        should_wake = (auto_reconnect or self._standby_from_inactivity or self._running) and self.has_api_key
+        if not should_wake:
+            return False
+
+        if self._pending_text_queue.full():
+            try:
+                self._pending_text_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        await self._pending_text_queue.put(cleaned)
+        if not self._running:
+            started = await self.start()
+            if not started:
+                return False
+
+        try:
+            await asyncio.wait_for(self._ready_event.wait(), timeout=5.0)
+            return True
+        except asyncio.TimeoutError:
+            return False
 
     async def process_text_turn(self, text: str) -> tuple[bool, str | None]:
-        """Route a typed/final command or question through Gemini Live or Gemini 2.5 Flash.
+        """Route a typed/final command or question through Gemini Live or Gemini Flash.
 
         Returns (handled_by_gemini, error_message).
         """
@@ -171,8 +393,9 @@ class GeminiLiveSessionManager:
         if not cleaned or not self.has_api_key:
             return False, None
 
-        if self.is_connected:
-            sent = await self.send_text(cleaned)
+        # If a Live session is connected OR paused in idle standby, reconnect and deliver on Live
+        if self.is_connected or self._standby_from_inactivity:
+            sent = await self.send_text(cleaned, auto_reconnect=True)
             if sent:
                 return True, None
 
@@ -191,7 +414,6 @@ class GeminiLiveSessionManager:
         self._text_history.append(
             types.Content(role="user", parts=[types.Part(text=cleaned)])
         )
-        # Keep conversation window compact
         if len(self._text_history) > 20:
             self._text_history = self._text_history[-20:]
 
@@ -273,66 +495,159 @@ class GeminiLiveSessionManager:
                 return True, None
             except Exception as exc:
                 last_exc = exc
-                err_str = str(exc)
+                err_str = redact_secrets(str(exc), (self.api_key,))
                 if any(tok in err_str for tok in ("503", "UNAVAILABLE", "429", "404", "NOT_FOUND")):
-                    logger.warning("Gemini model %s unavailable (%s); trying fallback model", model_name, exc)
+                    logger.warning("Gemini model %s unavailable (%s); trying fallback model", model_name, err_str)
                     continue
-                logger.warning("Gemini text turn failed on %s: %s", model_name, exc)
-                await self.emit_status("error")
+                info = classify_live_error(exc, (self.api_key,))
+                logger.warning("Gemini text turn failed on %s: %s", model_name, info.reason)
+                await self.emit_status("error", gemini_reason=info.short_label)
                 return False, err_str
 
-        logger.warning("All Gemini text models failed: %s", last_exc)
+        clean_last = redact_secrets(str(last_exc) if last_exc else "Unknown error", (self.api_key,))
+        logger.warning("All Gemini text models failed: %s", clean_last)
         await self.emit_status("connected" if self.has_api_key else "error")
-        return False, str(last_exc) if last_exc else "Unknown error"
+        return False, clean_last
 
-    async def _session_loop(self) -> None:
+    def _build_client(self) -> Any:
         from google import genai
-        from google.genai import types
 
-        client = genai.Client(
+        return genai.Client(
             api_key=self.api_key,
             http_options={"api_version": "v1beta"},
         )
-        config = types.LiveConnectConfig(
-            response_modalities=[types.Modality.AUDIO],
-            tools=build_gemini_tools(),
-            system_instruction=types.Content(
-                parts=[types.Part(text=SYSTEM_INSTRUCTION)]
-            ),
-            input_audio_transcription=types.AudioTranscriptionConfig(),
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-        )
 
-        try:
-            async with client.aio.live.connect(model=self.model, config=config) as session:
-                self._session = session
-                await self.emit_status("connected", model=self.model)
-                sender = asyncio.create_task(self._audio_sender_loop(session))
-                receiver = asyncio.create_task(self._receive_loop(session))
-                try:
-                    await asyncio.gather(sender, receiver)
-                finally:
-                    sender.cancel()
-                    receiver.cancel()
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            logger.warning("Gemini Live session error: %s", exc)
-            await self.emit(
-                OutboundMessage(
-                    type=ServerMessageType.ERROR.value,
-                    detail=f"Gemini Live error: {exc}",
-                    telemetry={"gemini_live": "error", "gemini_status": "error"},
+    def _build_live_config(self) -> Any:
+        from google.genai import types
+
+        resumption_cfg = (
+            types.SessionResumptionConfig(handle=self._resumption_handle)
+            if self._resumption_handle and hasattr(types, "SessionResumptionConfig")
+            else types.SessionResumptionConfig()
+            if hasattr(types, "SessionResumptionConfig")
+            else None
+        )
+        kwargs: dict[str, Any] = {
+            "response_modalities": [types.Modality.AUDIO],
+            "tools": build_gemini_tools(),
+            "system_instruction": types.Content(parts=[types.Part(text=SYSTEM_INSTRUCTION)]),
+            "input_audio_transcription": types.AudioTranscriptionConfig(),
+            "output_audio_transcription": types.AudioTranscriptionConfig(),
+        }
+        if resumption_cfg is not None:
+            kwargs["session_resumption"] = resumption_cfg
+        # Omit thinking_config / thinking_level to keep default turnComplete & function calling compatible
+        return types.LiveConnectConfig(**kwargs)
+
+    async def _session_loop(self) -> None:
+        retry_count = 0
+        while self._running:
+            client = self._build_client()
+            config = self._build_live_config()
+            self._proactive_reconnect = False
+            self._ready_event.clear()
+
+            try:
+                async with client.aio.live.connect(model=self.model, config=config) as session:
+                    self._session = session
+                    retry_count = 0
+                    await self._flush_pending_texts(session)
+                    self._ready_event.set()
+                    await self.emit_status("connected", model=self.model)
+
+                    sender = asyncio.create_task(self._audio_sender_loop(session))
+                    receiver = asyncio.create_task(self._receive_loop(session))
+                    done, pending = await asyncio.wait(
+                        {sender, receiver},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    for task in done:
+                        exc = task.exception()
+                        if exc is not None:
+                            raise exc
+
+                if not self._running:
+                    break
+                if self._proactive_reconnect:
+                    logger.info("Gemini Live resuming session cleanly after GoAway notice")
+                    continue
+                # Clean stream completion without GoAway or running=False -> enter standby cleanly
+                self._standby_from_inactivity = True
+                self._running = False
+                await self.emit_status("standby", gemini_reason="idle close", model=self.model)
+                break
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self._session = None
+                self._ready_event.clear()
+                if not self._running:
+                    break
+                if self._proactive_reconnect:
+                    logger.info("Gemini Live reconnecting cleanly after GoAway")
+                    continue
+
+                info = classify_live_error(exc, (self.api_key,))
+                logger.warning(
+                    "Gemini Live closed (code=%s, kind=%s, reason=%s)",
+                    info.code,
+                    info.kind,
+                    info.reason,
                 )
-            )
-        finally:
-            self._session = None
-            self._running = False
+
+                if info.kind == "inactivity":
+                    self._standby_from_inactivity = True
+                    self._running = False
+                    self._last_error_reason = info.short_label
+                    await self.emit_status(
+                        "standby",
+                        gemini_reason=info.short_label,
+                        model=self.model,
+                    )
+                    break
+
+                if info.should_reconnect and retry_count < self._max_retries:
+                    delay = min(self._retry_base_s * (2**retry_count), 15.0)
+                    retry_count += 1
+                    await self.emit_status(
+                        "reconnecting",
+                        gemini_reason=info.short_label,
+                        model=self.model,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+
+                # Fatal error (1007 setup, 401/403/1008 auth/model, 1011 quota, or retries exhausted)
+                self._running = False
+                self._last_error_reason = info.short_label
+                await self.emit_status(
+                    "error",
+                    gemini_reason=info.short_label,
+                    model=self.model,
+                )
+                await self.emit(
+                    OutboundMessage(
+                        type=ServerMessageType.ERROR.value,
+                        detail=f"Gemini Live error ({info.short_label}): {info.reason}",
+                        telemetry={
+                            "gemini_live": "error",
+                            "gemini_status": "error",
+                            "gemini_reason": info.short_label,
+                        },
+                    )
+                )
+                break
+            finally:
+                self._session = None
+                self._ready_event.clear()
 
     async def _audio_sender_loop(self, session: Any) -> None:
         from google.genai import types
 
-        while self._running:
+        while self._running and not self._proactive_reconnect:
             pcm = await self._audio_queue.get()
             if self.interrupt_bus.is_aborted():
                 continue
@@ -343,6 +658,24 @@ class GeminiLiveSessionManager:
     async def _receive_loop(self, session: Any) -> None:
         async for response in session.receive():
             if not self._running:
+                break
+
+            resumption_update = getattr(response, "session_resumption_update", None)
+            if resumption_update is not None:
+                new_handle = getattr(resumption_update, "new_handle", None)
+                if new_handle and getattr(resumption_update, "resumable", True):
+                    self._resumption_handle = str(new_handle)
+
+            go_away = getattr(response, "go_away", None)
+            if go_away is not None:
+                secs = _parse_go_away_seconds(getattr(go_away, "time_left", None))
+                logger.info(
+                    "Gemini Live received GoAway (time_left=%.2fs); scheduling proactive resume",
+                    secs,
+                )
+                self._proactive_reconnect = True
+                if secs > 0.5:
+                    await asyncio.sleep(min(secs * 0.5, max(0.1, secs - 1.0)))
                 break
 
             server_content = getattr(response, "server_content", None)
