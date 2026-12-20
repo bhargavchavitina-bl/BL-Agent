@@ -53,6 +53,16 @@ _SITE_DOMAINS: dict[str, str] = {
     "wikipedia": "wikipedia.org",
     "gpay": "pay.google.com",
     "google pay": "pay.google.com",
+    "flipkart": "flipkart.com",
+    "flipcart": "flipkart.com",
+    "fk": "flipkart.com",
+    "fkrt.it": "flipkart.com",
+    "amazon": "amazon.in",
+    "amzon": "amazon.in",
+    "myntra": "myntra.com",
+    "meesho": "meesho.com",
+    "swiggy": "swiggy.com",
+    "zomato": "zomato.com",
 }
 
 _SITE_DISPLAY_NAMES: dict[str, str] = {
@@ -65,6 +75,12 @@ _SITE_DISPLAY_NAMES: dict[str, str] = {
     "reddit.com": "Reddit",
     "wikipedia.org": "Wikipedia",
     "pay.google.com": "Google Pay",
+    "flipkart.com": "Flipkart",
+    "amazon.in": "Amazon",
+    "myntra.com": "Myntra",
+    "meesho.com": "Meesho",
+    "swiggy.com": "Swiggy",
+    "zomato.com": "Zomato",
 }
 
 _BROWSER_APP_HINTS = ("chrome", "edge", "msedge", "firefox", "brave", "opera", "safari", "browser")
@@ -175,6 +191,16 @@ def match_tab_to_site(title: str | None, url: str | None, target_site: str | Non
             return True, audio_playing
         return False, False
 
+    if target_domain == "flipkart.com":
+        if (
+            "flipkart" in low_norm
+            or "flipcart" in low_norm
+            or "fkrt.it" in low_norm
+            or "online shopping site for mobiles" in low_norm
+        ):
+            return True, audio_playing
+        return False, False
+
     display = _SITE_DISPLAY_NAMES.get(target_domain, target_domain.split(".")[0]).lower()
     if (
         low_norm == display
@@ -210,6 +236,18 @@ def resolve_target_site(
         ("github.com", "github.com"),
         ("github", "github.com"),
         ("whatsapp", "web.whatsapp.com"),
+        ("flipkart.com", "flipkart.com"),
+        ("fkrt.it", "flipkart.com"),
+        ("flipkart", "flipkart.com"),
+        ("flipcart", "flipkart.com"),
+        ("amazon.in", "amazon.in"),
+        ("amazon.com", "amazon.in"),
+        ("amazon", "amazon.in"),
+        ("amzon", "amazon.in"),
+        ("myntra", "myntra.com"),
+        ("meesho", "meesho.com"),
+        ("swiggy", "swiggy.com"),
+        ("zomato", "zomato.com"),
         ("wikipedia.org", "wikipedia.org"),
         ("wikipedia", "wikipedia.org"),
         ("reddit.com", "reddit.com"),
@@ -488,6 +526,11 @@ def _infer_domain_from_window_title(window_title: str) -> str:
     low = (window_title or "").lower()
     for token, domain in (
         ("youtube", "youtube.com"),
+        ("flipkart", "flipkart.com"),
+        ("flipcart", "flipkart.com"),
+        ("online shopping site for mobiles", "flipkart.com"),
+        ("amazon", "amazon.in"),
+        ("myntra", "myntra.com"),
         ("gmail", "mail.google.com"),
         ("github", "github.com"),
         ("reddit", "reddit.com"),

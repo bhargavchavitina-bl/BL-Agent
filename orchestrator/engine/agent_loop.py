@@ -872,3 +872,429 @@ class AgentLoopEngine:
             history=history,
             verified=False,
         )
+
+
+# ---------------------------------------------------------------------------
+# Flipkart in-tab shopping & cart verification flow (CDP/DOM + UIA safe)
+# ---------------------------------------------------------------------------
+
+_INR_PRICE_RE = re.compile(r"₹\s*([\d,]+)")
+_STORAGE_VARIANT_RE = re.compile(r"\b(\d{2,4}\s*(?:GB|TB))\b", re.IGNORECASE)
+_FLIPKART_EXTRACT_CARDS_JS = r"""
+() => {
+  const out = [];
+  const seen = new Set();
+  for (const a of document.querySelectorAll('a[href*="/p/"]')) {
+    if (out.length >= 6) break;
+    const href = a.href || a.getAttribute('href') || '';
+    if (!href || seen.has(href)) continue;
+    seen.add(href);
+    const card = a.closest('[data-id]') || a.parentElement || a;
+    const text = ((card.innerText || a.innerText || '')).replace(/\s+/g, ' ').trim().slice(0, 260);
+    const title = ((a.getAttribute('title') || a.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 140)) || text.slice(0, 100);
+    if (!title) continue;
+    out.push({ title, text, href });
+  }
+  return out;
+}
+"""
+_FLIPKART_QUERY_CLEAN_RE = re.compile(
+    r"^(?:search\s+(?:for\s+)?|find\s+|add\s+|put\s+|buy\s+|order\s+)|"
+    r"\s+(?:on|in|into|from|to)\s+(?:the\s+|my\s+)?(?:flipkart|flipcart|fk)(?:\s+cart)?|"
+    r"\s+and\s+(?:add|put)(?:\s+it)?\s+(?:to|into|in)\s+(?:the\s+|my\s+)?cart|"
+    r"\s+(?:to|into|in)\s+(?:the\s+|my\s+)?cart",
+    re.IGNORECASE,
+)
+
+
+def parse_inr_price(text: str) -> int | None:
+    m = _INR_PRICE_RE.search(str(text or ""))
+    if not m:
+        return None
+    digits = m.group(1).replace(",", "")
+    return int(digits) if digits.isdigit() else None
+
+
+def extract_storage_variant(text: str) -> str:
+    """Extract real storage variant ONLY if explicitly present (never hallucinate '256GB'!)."""
+    m = _STORAGE_VARIANT_RE.search(str(text or ""))
+    return re.sub(r"\s+", " ", m.group(1).upper()) if m else ""
+
+
+def extract_flipkart_query(goal: str) -> str:
+    cleaned = str(goal or "").strip()
+    for _ in range(4):
+        prev = cleaned
+        cleaned = _FLIPKART_QUERY_CLEAN_RE.sub(" ", cleaned).strip(" ,.")
+        if cleaned == prev:
+            break
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _parse_flipkart_raw_cards(raw_cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    options: list[dict[str, Any]] = []
+    for item in raw_cards[:5]:
+        title = str(item.get("title") or "").strip()
+        full_text = str(item.get("text") or title).strip()
+        href = str(item.get("href") or "").strip()
+        if not title or not href:
+            continue
+        if href.startswith("/"):
+            href = f"https://www.flipkart.com{href}"
+        price_val = parse_inr_price(full_text)
+        variant = extract_storage_variant(full_text) or extract_storage_variant(title)
+        options.append(
+            {
+                "title": title,
+                "price": f"₹{price_val:,}" if price_val is not None else "",
+                "price_inr": price_val,
+                "variant": variant,
+                "href": href,
+            }
+        )
+    return options
+
+
+async def run_flipkart_cart_flow(
+    goal: str,
+    *,
+    executor: Any,
+    selected_option_index: int | None = None,
+    pre_extracted_options: list[dict[str, Any]] | None = None,
+    emit: EmitCallback | None = None,
+    workflow_id: str = "flipkart-cart",
+) -> AgentLoopResult:
+    """Execute Flipkart search -> dismiss login modal -> single-tab product nav -> Add to cart -> verify Go to cart."""
+    from orchestrator.core.event_types import build_navigation_url
+
+    query = extract_flipkart_query(goal) or goal.strip()
+    low_goal = str(goal or "").lower()
+    explicit_first = bool(re.search(r"\b(?:first\s+one|first\s+result|any\s+one|add\s+the\s+first)\b", low_goal))
+    explicit_variant = extract_storage_variant(goal)
+    search_url = build_navigation_url(site="flipkart", query=query)
+
+    # 1. Pin to existing Flipkart tab (matches "Online Shopping Site for Mobiles..."!) or open 1 new Flipkart tab
+    existing = await executor.find_existing_site_tab("flipkart.com")
+    cdp_page = None
+    b_name = "Browser"
+    hwnd_val: int | None = None
+    if existing is not None:
+        focused_title = await executor._focus_discovered_tab(existing, target_domain="flipkart.com")
+        b_name = str(existing.get("browser_name") or executor.active_tab_context.browser_name or "Browser")
+        hwnd_val = existing.get("hwnd")
+        if existing.get("source") == "cdp":
+            cdp_page = existing.get("page")
+        pinned = PinnedTarget(
+            kind="browser_tab",
+            hwnd=hwnd_val,
+            browser_name=b_name,
+            domain="flipkart.com",
+            url=str(existing.get("url") or search_url),
+            title=focused_title,
+        )
+    else:
+        nav_res = await executor.safe_navigate_tab(
+            search_url,
+            site="flipkart",
+            query=query,
+            reuse_active_tab=True,
+            focus_only_if_found=False,
+        )
+        if nav_res.get("ok") is False:
+            return AgentLoopResult(
+                ok=False,
+                status="blocked",
+                summary=str(nav_res.get("detail") or "Failed to open Flipkart tab safely."),
+                steps_taken=1,
+                verified=False,
+            )
+        b_name = str(nav_res.get("browser_name") or nav_res.get("browser_or_app") or "Browser")
+        hwnd_val = nav_res.get("hwnd")
+        if nav_res.get("mode") in {"cdp", "cdp_new_tab"}:
+            cdp_page = executor._active_page
+        pinned = PinnedTarget(
+            kind="browser_tab",
+            hwnd=hwnd_val,
+            browser_name=b_name,
+            domain="flipkart.com",
+            url=str(nav_res.get("url") or search_url),
+            title=str(nav_res.get("verified_title") or ""),
+        )
+
+    # 2. Navigate in-place to Flipkart native search URL (NO google.com/search?q=site:!)
+    if cdp_page is not None:
+        cur_url = str(getattr(cdp_page, "url", "") or "")
+        if "flipkart.com/search" not in cur_url and not pre_extracted_options:
+            await cdp_page.goto(search_url, wait_until="domcontentloaded")
+            pinned.url = str(getattr(cdp_page, "url", "") or search_url)
+
+        # 3. Dismiss Flipkart login popup if present
+        try:
+            close_btn = cdp_page.locator('button:has-text("✕"), button[aria-label*="close" i]').first
+            if await close_btn.count() > 0:
+                await close_btn.click()
+        except Exception:
+            try:
+                if hasattr(cdp_page, "keyboard"):
+                    await cdp_page.keyboard.press("Escape")
+            except Exception:
+                pass
+
+        # 4. Extract product cards using stable a[href*="/p/"] anchor
+        if pre_extracted_options:
+            options = list(pre_extracted_options)
+        else:
+            raw_cards = list(await cdp_page.evaluate(_FLIPKART_EXTRACT_CARDS_JS) or [])
+            options = _parse_flipkart_raw_cards(raw_cards)
+
+        if not options:
+            return AgentLoopResult(
+                ok=False,
+                status="not_found",
+                summary=f"No Flipkart product links found for '{query}'.",
+                steps_taken=2,
+                pinned_target=pinned.to_dict(),
+                verified=False,
+            )
+
+        chosen_opt: dict[str, Any] | None = None
+        if selected_option_index is not None and 0 <= selected_option_index < len(options):
+            chosen_opt = options[selected_option_index]
+        elif explicit_variant:
+            variant_matches = [o for o in options if explicit_variant in o.get("variant", "").upper() or explicit_variant in o.get("title", "").upper()]
+            if len(variant_matches) == 1:
+                chosen_opt = variant_matches[0]
+            elif len(variant_matches) > 1 and explicit_first:
+                chosen_opt = variant_matches[0]
+        elif len(options) == 1 or explicit_first:
+            chosen_opt = options[0]
+
+        if chosen_opt is None:
+            opts_summary = "; ".join(
+                f"{i+1}. {o['title']}" + (f" ({o['price']})" if o.get("price") else "")
+                for i, o in enumerate(options[:5])
+            )
+            pending = PendingGoalState(
+                goal=goal,
+                domain="shopping",
+                current_step_idx=3,
+                pinned_target=pinned.to_dict(),
+                extracted_options=options[:5],
+                awaiting_type="option_pick",
+                pending_question=f"Multiple Flipkart listings found — please pick one: {opts_summary}",
+            )
+            return AgentLoopResult(
+                ok=False,
+                status="awaiting_user",
+                summary=pending.pending_question,
+                steps_taken=3,
+                pinned_target=pinned.to_dict(),
+                extracted_options=options[:5],
+                pending_state=pending,
+                verified=False,
+            )
+
+        # 5. Navigate IN-PLACE to chosen product href (avoids Flipkart target="_blank" spawning a duplicate tab!)
+        product_url = str(chosen_opt["href"])
+        await cdp_page.goto(product_url, wait_until="domcontentloaded")
+        pinned.url = str(getattr(cdp_page, "url", "") or product_url)
+        try:
+            pinned.title = str(await cdp_page.title() or chosen_opt["title"])
+        except Exception:
+            pinned.title = chosen_opt["title"]
+
+        # Dismiss any image zoom overlay
+        if hasattr(cdp_page, "keyboard"):
+            try:
+                await cdp_page.keyboard.press("Escape")
+            except Exception:
+                pass
+
+        # 6. Click "Add to cart" ONLY (never Buy Now or Place Order!)
+        add_btn = cdp_page.locator('button:has-text("Add to cart"), button:has-text("ADD TO CART")').first
+        if await add_btn.count() == 0:
+            body_txt = str(await cdp_page.evaluate("() => (document.body && document.body.innerText) || ''") or "").lower()
+            if "out of stock" in body_txt or "sold out" in body_txt:
+                return AgentLoopResult(
+                    ok=False,
+                    status="blocked",
+                    summary=f"'{chosen_opt['title']}' appears out of stock on Flipkart.",
+                    steps_taken=4,
+                    pinned_target=pinned.to_dict(),
+                    verified=False,
+                )
+            return AgentLoopResult(
+                ok=False,
+                status="blocked",
+                summary=f"Couldn't find an 'Add to cart' button on '{chosen_opt['title']}'.",
+                steps_taken=4,
+                pinned_target=pinned.to_dict(),
+                verified=False,
+            )
+        await add_btn.click()
+
+        # 7. Verify REAL cart transition ("Go to cart" button OR /viewcart URL OR cart badge)
+        go_btn = cdp_page.locator('button:has-text("Go to cart"), button:has-text("GO TO CART"), a[href*="/viewcart"]').first
+        post_url = str(getattr(cdp_page, "url", "") or "")
+        verified_cart = False
+        if "/viewcart" in post_url.lower():
+            verified_cart = True
+        elif await go_btn.count() > 0:
+            verified_cart = True
+        if verified_cart:
+            executor.app_tab_registry.record_browser_tab(
+                "flipkart.com",
+                browser_name=b_name,
+                hwnd=hwnd_val,
+                tab_title=pinned.title,
+                last_url=post_url or pinned.url,
+                last_query=query,
+            )
+            return AgentLoopResult(
+                ok=True,
+                status="success",
+                summary=f"Added '{chosen_opt['title']}'" + (f" ({chosen_opt['price']})" if chosen_opt.get("price") else "") + " to Flipkart cart (verified Go to cart).",
+                steps_taken=5,
+                pinned_target=pinned.to_dict(),
+                extracted_options=[chosen_opt],
+                verified=True,
+            )
+        return AgentLoopResult(
+            ok=False,
+            status="partial",
+            summary=f"Clicked 'Add to cart' on '{chosen_opt['title']}', but couldn't verify cart confirmation (check login/pincode).",
+            steps_taken=5,
+            pinned_target=pinned.to_dict(),
+            extracted_options=[chosen_opt],
+            verified=False,
+        )
+
+    # Desktop UIA fallback (no CDP port): navigate in-place on pinned Flipkart tab and return honest partial status
+    if existing is not None:
+        nav_res = await executor.safe_navigate_tab(search_url, site="flipkart", query=query, reuse_active_tab=True)
+        pinned.url = str(nav_res.get("verified_url") or search_url)
+        pinned.title = str(nav_res.get("verified_title") or pinned.title)
+    return AgentLoopResult(
+        ok=False,
+        status="partial",
+        summary=(
+            f"Opened Flipkart search directly ({search_url}) in {b_name} — "
+            "CDP/Playwright DOM access is needed to inspect variants and verify 'Go to cart' automatically."
+        ),
+        steps_taken=2,
+        pinned_target=pinned.to_dict(),
+        verified=False,
+    )
+
+
+def build_runtime_agent_loop_runner(
+    executor: Any,
+    *,
+    api_key: str = "",
+) -> Callable[..., Awaitable[AgentLoopResult]]:
+    """Create and return the live runtime run_agent_loop runner bound to UniversalExecutor."""
+    has_playwright = False
+    try:
+        import playwright  # noqa: F401
+
+        has_playwright = True
+    except Exception:
+        has_playwright = False
+    backend = "hybrid" if has_playwright else "uia"
+    logger.info("run_agent_loop attached: True (backend=%s)", backend)
+
+    async def _runner(
+        goal: str,
+        *,
+        user_reply: str = "",
+        max_steps: int | None = None,
+        emit: EmitCallback | None = None,
+        workflow_id: str | None = None,
+    ) -> AgentLoopResult:
+        g_low = str(goal or "").lower()
+        is_flipkart = any(tok in g_low for tok in ("flipkart", "flipcart", "fkrt.it"))
+        if is_flipkart and any(tok in g_low for tok in ("cart", "buy", "order", "add", "search", "find", "iphone")):
+            sel_idx: int | None = None
+            pre_opts: list[dict[str, Any]] | None = None
+            pending = getattr(executor, "_pending_goal_state", None)
+            if isinstance(pending, PendingGoalState) and user_reply:
+                kind, val = apply_steering_update(pending, user_reply)
+                if kind == "cancel":
+                    executor._pending_goal_state = None
+                    return AgentLoopResult(ok=False, status="aborted", summary="Cancelled by user.", steps_taken=0)
+                if kind == "option_pick" and isinstance(val, int):
+                    sel_idx = val
+                    pre_opts = pending.extracted_options
+            res = await run_flipkart_cart_flow(
+                goal,
+                executor=executor,
+                selected_option_index=sel_idx,
+                pre_extracted_options=pre_opts,
+                emit=emit,
+                workflow_id=workflow_id or "flipkart-cart",
+            )
+            executor._pending_goal_state = res.pending_state
+            return res
+
+        # General pinned multi-step loop backed by live CDP page (if reachable) or UIA tree
+        browser = await executor._try_connect_cdp()
+        cdp_page = None
+        if browser is not None and browser.contexts and browser.contexts[0].pages:
+            for p in browser.contexts[0].pages:
+                p_url = str(getattr(p, "url", "") or "")
+                p_title = str(await p.title()) if hasattr(p, "title") else ""
+                if not is_protected_app_tab(p_url, p_title, getattr(executor, "extra_protected_hosts", None)):
+                    cdp_page = p
+                    break
+
+        pinned = PinnedTarget(
+            kind="browser_tab",
+            browser_name=getattr(getattr(executor, "active_tab_context", None), "browser_name", "") or "Browser",
+            hwnd=getattr(getattr(executor, "active_tab_context", None), "hwnd", None),
+            domain=getattr(getattr(executor, "active_tab_context", None), "last_domain", ""),
+            url=str(getattr(cdp_page, "url", "") or "") if cdp_page else "",
+        )
+        if not has_playwright and cdp_page is None:
+            return AgentLoopResult(
+                ok=False,
+                status="blocked",
+                summary="Multi-step DOM loop blocked: Playwright/CDP is unavailable in this environment (UIA fallback only).",
+                steps_taken=0,
+                pinned_target=pinned.to_dict(),
+                verified=False,
+            )
+
+        planner = GeminiLoopPlanner(api_key=api_key or os.environ.get("GEMINI_API_KEY", ""))
+
+        async def _observe(t: PinnedTarget) -> PageObservation:
+            if cdp_page is not None:
+                return await observe_playwright_page(cdp_page)
+            return PageObservation(url=t.url, title=t.title, source="uia")
+
+        async def _act(_t: PinnedTarget, a: LoopAction, obs: PageObservation) -> dict[str, Any]:
+            if a.action == "navigate_pinned_tab" and a.url:
+                await executor.safe_navigate_tab(a.url, reuse_active_tab=True)
+                return {"changed": True}
+            if a.action == "scroll":
+                await executor.browser_task(action="scroll_down" if a.direction == "down" else "scroll_up", skip_permission=True)
+                return {"changed": True}
+            if a.action == "click_element" and a.element_id is not None:
+                el = obs.find_element(a.element_id)
+                if el and el.label:
+                    await executor.desktop_interact(action="click", target_description=el.label, skip_permission=True)
+                    return {"changed": True}
+            return {"changed": False}
+
+        engine = AgentLoopEngine(
+            interrupt_bus=executor.interrupt_bus,
+            observe_fn=_observe,
+            act_fn=_act,
+            decide_fn=planner.decide,
+            app_tab_registry=getattr(executor, "app_tab_registry", None),
+            extra_protected_hosts=getattr(executor, "extra_protected_hosts", None),
+            max_steps=max_steps,
+        )
+        return await engine.run(goal, pinned, user_reply=user_reply, emit=emit, workflow_id=workflow_id or "agent-loop")
+
+    return _runner
+

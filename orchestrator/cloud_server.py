@@ -1354,14 +1354,20 @@ class CloudToolDispatcher:
                                     layer="Browser DOM",
                                 )
                             )
+                        is_loop_web_only = call.name == "run_agent_loop"
+                        res_msg = (
+                            f"Opened search in browser (Web Mode): {web_url} — connect Desktop Agent to complete in-page steps."
+                            if is_loop_web_only
+                            else f"Opened in browser (Web Mode): {web_url}"
+                        )
                         res = ToolResult(
                             id=call.id,
                             name=call.name,
-                            success=True,
-                            message=f"Opened in browser (Web Mode): {web_url}",
+                            success=not is_loop_web_only,
+                            message=res_msg,
                             data={
-                                "ok": True,
-                                "status": "success",
+                                "ok": not is_loop_web_only,
+                                "status": "partial" if is_loop_web_only else "success",
                                 "browser_or_app": "Browser",
                                 "tab_decision": "opened_new",
                                 "verified_url": web_url,
@@ -1373,7 +1379,7 @@ class CloudToolDispatcher:
                             total_steps=total_steps,
                             workflow_id=workflow_id,
                             layer="Browser DOM",
-                            verified=True,
+                            verified=not is_loop_web_only,
                         )
                     else:
                         target_label = app_hint or call.name
@@ -1498,6 +1504,16 @@ class CloudToolDispatcher:
 
     def _resolve_web_mode_url(self, call: ToolCallRequest) -> str | None:
         """Resolve a browser-openable URL for Web Mode when no local bridge is online."""
+        if call.name == "run_agent_loop":
+            goal_str = str(call.args.get("goal") or "").strip()
+            g_low = goal_str.lower()
+            if any(tok in g_low for tok in ("flipkart", "flipcart", "fkrt.it")):
+                from orchestrator.engine.agent_loop import extract_flipkart_query
+
+                fk_q = extract_flipkart_query(goal_str)
+                return build_navigation_url(site="flipkart", query=fk_q or goal_str)
+            if "amazon" in g_low or "amzon" in g_low:
+                return build_navigation_url(site="amazon", query=goal_str)
         if call.name == "browser_task":
             action = str(call.args.get("action") or "navigate").lower()
             if action in {"navigate", "search", "open_url"} or any(
@@ -1530,7 +1546,9 @@ class CloudToolDispatcher:
                 emit=emit,
                 workflow_id=call.id or None,
             )
-            all_ok = len(step_results) == len(parsed.steps) and all(r.success for r in step_results)
+            all_ok = len(step_results) == len(parsed.steps) and all(
+                r.success and r.verified is not False for r in step_results
+            )
             return ToolResult(
                 id=call.id,
                 name=call.name,

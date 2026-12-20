@@ -2234,7 +2234,7 @@ async def test_single_tab_reuse_dashboard_protection_and_reconnect_persistence()
     assert r2["reused_tab"] is True
     assert "Reused existing tab:" in r2["tab_action"]
     assert len(plat.opened_urls) == 1  # Still only 1 external open!
-    assert plat.inplace_urls == ["https://wikipedia.com"]
+    assert plat.inplace_urls == ["https://www.wikipedia.org/"]
     assert all(not is_protected_dashboard_tab(t, "") for t in plat.selected_tabs)
 
     # Explicit "open GitHub in a new tab" opens a new tab (reuse_active_tab=False)
@@ -3745,6 +3745,166 @@ async def test_multi_step_agent_loop_shopping_booking_vault_steering_and_safety(
     assert r_stuck.status == "partial"
     assert r_stuck.steps_taken == 3
     assert r_stuck.verified is False
+
+
+@pytest.mark.asyncio
+async def test_flipkart_attached_runner_native_search_tab_match_and_verified_cart() -> None:
+    """Verify all 4 Flipkart live-test fixes: attached runtime runner, native Flipkart search URL (no Google site:),
+    'flipcart' typo & homepage title matching, single-tab product nav, option_pick without hallucinating 256GB,
+    verified 'Go to cart' add-to-cart, and honest non-SUCCESS rollup on blocked/partial cart add.
+    """
+    from orchestrator.core.event_types import build_navigation_url
+    from orchestrator.core.workflow_memory import extract_domain, match_tab_to_site
+    from orchestrator.engine.agent_loop import run_flipkart_cart_flow
+
+    # 1. Native direct-search URLs & flipcart alias (ZERO google.com/search?q=site:!)
+    fk_url = build_navigation_url(site="flipcart", query="iphone 17")
+    assert fk_url == "https://www.flipkart.com/search?q=iphone+17&marketplace=FLIPKART"
+    assert "google.com/search" not in fk_url
+    assert build_navigation_url(site="amazon", query="laptop") == "https://www.amazon.in/s?k=laptop"
+    assert extract_domain("flipcart") == "flipkart.com"
+    assert extract_domain("fk") == "flipkart.com"
+
+    # 2. Flipkart homepage title matcher recognizes Tab 3 without brand word in title
+    fk_home_title = "Online Shopping Site for Mobiles, Electronics, Furniture, Grocery, Lifestyle, Books & More. Best Offers!"
+    matched, _ = match_tab_to_site(fk_home_title, "", "flipkart.com")
+    assert matched is True
+
+    # 3. Collapses into ONE run_agent_loop call (NOT duplicate API + Browser DOM browser_task!)
+    plan = fallback_plan_from_text("add iphone 17 into flipcart cart")
+    assert len(plan) == 1
+    assert plan[0].name == "run_agent_loop"
+
+    # 4. ToolDispatcher attaches a REAL run_agent_loop runner at startup (no longer 'not attached'!)
+    bus = InterruptBus()
+    sm = AgentStateMachine(AgentMode.LISTENING)
+    gate = PermissionGate(bus, sm)
+    indexer = AppIndexer(include_builtins=False)
+    executor = UniversalExecutor(bus, sm, indexer, gate, platform=FakeOSPlatform(), cdp_endpoint="http://127.0.0.1:59999")
+    dispatcher = ToolDispatcher(bus, sm, executor)
+    assert callable(dispatcher.agent_loop_runner)
+    r_live = await dispatcher.execute_tool(plan[0])
+    assert "not attached" not in r_live.message.lower()
+    assert "google.com/search" not in r_live.message.lower()
+    assert "flipkart.com/search" in r_live.message.lower()
+    # Without CDP DOM access to click Add to cart, status MUST be honest non-SUCCESS!
+    assert r_live.success is False
+    assert r_live.data["status"] == "partial"
+
+    # 5. Mock Flipkart CDP flow: existing homepage tab, login popup, multiple variants -> option_pick -> in-place nav -> verified Go to cart!
+    class _FakeFkLoc:
+        def __init__(self, count_val: int, on_click: Any = None) -> None:
+            self._count = count_val
+            self._on_click = on_click
+
+        @property
+        def first(self) -> "_FakeFkLoc":
+            return self
+
+        async def count(self) -> int:
+            return self._count
+
+        async def click(self) -> None:
+            if self._on_click:
+                self._on_click()
+
+    class _FakeFkPage:
+        def __init__(self) -> None:
+            self.url = "https://www.flipkart.com/"
+            self._title = fk_home_title
+            self.gotos: list[str] = []
+            self.added_to_cart = False
+            self.login_dismissed = False
+            self.place_order_clicked = False
+            self.keyboard = type("KB", (), {"press": self._press})()
+
+        async def _press(self, _k: str) -> None:
+            pass
+
+        async def title(self) -> str:
+            return self._title
+
+        async def bring_to_front(self) -> None:
+            pass
+
+        async def goto(self, url: str, wait_until: str = "domcontentloaded") -> None:
+            self.gotos.append(url)
+            self.url = url
+            if "/p/" in url:
+                self._title = "Apple iPhone 17 - Flipkart"
+            else:
+                self._title = "iPhone 17 - Buy Products Online at Best Price | Flipkart.com"
+
+        async def evaluate(self, _script: str) -> Any:
+            if "/search" in self.url:
+                return [
+                    {
+                        "title": "Apple iPhone 17 (Black, 128 GB)",
+                        "text": "Apple iPhone 17 (Black, 128 GB) ₹79,900",
+                        "href": "https://www.flipkart.com/apple-iphone-17-black-128-gb/p/itm111",
+                    },
+                    {
+                        "title": "Apple iPhone 17 (Blue, 256 GB)",
+                        "text": "Apple iPhone 17 (Blue, 256 GB) ₹89,900",
+                        "href": "https://www.flipkart.com/apple-iphone-17-blue-256-gb/p/itm222",
+                    },
+                ]
+            return ""
+
+        def locator(self, sel: str) -> _FakeFkLoc:
+            if "close" in sel.lower() or "✕" in sel:
+                return _FakeFkLoc(1 if not self.login_dismissed else 0, lambda: setattr(self, "login_dismissed", True))
+            if "Add to cart" in sel:
+                return _FakeFkLoc(1 if ("/p/" in self.url and not self.added_to_cart) else 0, lambda: setattr(self, "added_to_cart", True))
+            if "Go to cart" in sel:
+                return _FakeFkLoc(1 if self.added_to_cart else 0)
+            if "Place Order" in sel:
+                return _FakeFkLoc(0, lambda: setattr(self, "place_order_clicked", True))
+            return _FakeFkLoc(0)
+
+    fk_page = _FakeFkPage()
+
+    class _FkExecutor:
+        def __init__(self) -> None:
+            self.app_tab_registry = executor.app_tab_registry
+            self.active_tab_context = executor.active_tab_context
+            self._active_page = fk_page
+
+        async def find_existing_site_tab(self, domain: str) -> dict[str, Any] | None:
+            assert domain == "flipkart.com"
+            return {"source": "cdp", "page": fk_page, "browser_name": "Microsoft Edge", "hwnd": 33, "url": fk_page.url, "tab_title": fk_home_title}
+
+        async def _focus_discovered_tab(self, _m: dict[str, Any], **_kw: Any) -> str:
+            return fk_home_title
+
+        async def safe_navigate_tab(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            raise AssertionError("Should reuse existing Flipkart tab, not open a new tab!")
+
+    fk_exec = _FkExecutor()
+    # Multiple variants without variant specified -> option_pick (does NOT hallucinate 256GB!)
+    res_pick = await run_flipkart_cart_flow("Search for iPhone 17 on Flipkart and add it to cart", executor=fk_exec)
+    assert res_pick.ok is False and res_pick.status == "awaiting_user"
+    assert res_pick.pending_state is not None and res_pick.pending_state.awaiting_type == "option_pick"
+    assert len(res_pick.extracted_options) == 2
+    assert res_pick.extracted_options[0]["price"] == "₹79,900"
+    assert res_pick.extracted_options[1]["price"] == "₹89,900"
+
+    # Picking option 1 navigates IN-PLACE to product href (no target="_blank" duplicate tab!), adds to cart, verifies Go to cart!
+    res_added = await run_flipkart_cart_flow(
+        "Search for iPhone 17 on Flipkart and add it to cart",
+        executor=fk_exec,
+        selected_option_index=0,
+        pre_extracted_options=res_pick.extracted_options,
+    )
+    assert res_added.ok is True
+    assert res_added.status == "success"
+    assert res_added.verified is True
+    assert fk_page.login_dismissed is True
+    assert fk_page.added_to_cart is True
+    assert fk_page.place_order_clicked is False
+    assert any("/apple-iphone-17-black-128-gb/p/itm111" in u for u in fk_page.gotos)
+    assert all("google.com/search" not in u for u in fk_page.gotos)
+
 
 
 

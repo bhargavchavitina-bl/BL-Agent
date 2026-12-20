@@ -108,6 +108,7 @@ function deriveWorkflowStatus(steps: TimelineStep[], fallback: StepStatus): Step
   if (steps.some((s) => s.status === "RUNNING")) return "RUNNING";
   if (steps.some((s) => s.status === "ABORTED")) return "ABORTED";
   if (steps.some((s) => s.status === "BLOCKED")) return "BLOCKED";
+  if (steps.some((s) => s.verified === false)) return "BLOCKED";
   if (steps.length > 0 && steps.every((s) => s.status === "SUCCESS")) return "SUCCESS";
   return fallback;
 }

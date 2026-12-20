@@ -20,6 +20,8 @@ _STT_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\binsta\b", re.IGNORECASE), "instagram"),
     (re.compile(r"\bfb\b", re.IGNORECASE), "facebook"),
     (re.compile(r"\bms\s+word\b", re.IGNORECASE), "microsoft word"),
+    (re.compile(r"\bflip[\s-]*cart\b", re.IGNORECASE), "flipkart"),
+    (re.compile(r"\bamzon\b", re.IGNORECASE), "amazon"),
 ]
 
 
@@ -54,7 +56,49 @@ def build_navigation_url(
     site_key = (site or "").strip().lower()
     encoded_q = urllib.parse.quote_plus(query.strip()) if query else ""
 
-    if site_key in {"youtube", "yt"}:
+    if site_key in {"flipkart", "flipcart", "fk", "flipkart.com"}:
+        return (
+            f"https://www.flipkart.com/search?q={encoded_q}&marketplace=FLIPKART"
+            if encoded_q
+            else "https://www.flipkart.com/"
+        )
+    if site_key in {"amazon", "amzon", "amazon.in", "amazon.com"}:
+        return (
+            f"https://www.amazon.in/s?k={encoded_q}"
+            if encoded_q
+            else "https://www.amazon.in/"
+        )
+    if site_key in {"myntra", "myntra.com"}:
+        return (
+            f"https://www.myntra.com/{urllib.parse.quote(query.strip().replace(' ', '-'))}"
+            if encoded_q
+            else "https://www.myntra.com/"
+        )
+    if site_key in {"meesho", "meesho.com"}:
+        return (
+            f"https://www.meesho.com/search?q={encoded_q}"
+            if encoded_q
+            else "https://www.meesho.com/"
+        )
+    if site_key in {"swiggy", "swiggy.com"}:
+        return (
+            f"https://www.swiggy.com/search?query={encoded_q}"
+            if encoded_q
+            else "https://www.swiggy.com/"
+        )
+    if site_key in {"zomato", "zomato.com"}:
+        return (
+            f"https://www.zomato.com/search?q={encoded_q}"
+            if encoded_q
+            else "https://www.zomato.com/"
+        )
+    if site_key in {"wikipedia", "wiki", "wikipedia.org"}:
+        return (
+            f"https://en.wikipedia.org/wiki/Special:Search?search={encoded_q}"
+            if encoded_q
+            else "https://www.wikipedia.org/"
+        )
+    if site_key in {"youtube", "yt", "you tube", "youtube.com"}:
         return (
             f"https://www.youtube.com/results?search_query={encoded_q}"
             if encoded_q

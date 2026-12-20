@@ -383,10 +383,12 @@ def fallback_plan_from_text(
                     )
                 ]
 
-    # Multi-step in-page shopping / booking / on-this-page goals -> run_agent_loop
+    # Multi-step in-page shopping / booking / add-to-cart / on-this-page goals -> ONE run_agent_loop call!
     if re.search(
         r"\b(?:on\s+this\s+page|fill\s+this\s+form|book\s+(?:a\s+|the\s+)?(?:flight|train|bus|hotel|movie|ticket|cab|table|appointment)|"
-        r"(?:buy|order|shop|find)\s+.+?\s+under\s+(?:rs\.?|inr|₹|\$)?\s*\d|add\s+to\s+cart)\b",
+        r"(?:buy|order|shop|find)\s+.+?\s+under\s+(?:rs\.?|inr|₹|\$)?\s*\d|"
+        r"(?:add|put)\s+.+?\s+(?:to|into|in)\s+(?:the\s+|my\s+)?(?:\w+\s+)?cart|add\s+to\s+cart|"
+        r"search\s+(?:for\s+)?.+?\s+(?:and|then)\s+(?:add|buy|order|put))\b",
         cleaned,
         re.IGNORECASE,
     ):
@@ -394,7 +396,7 @@ def fallback_plan_from_text(
             ToolCallRequest(
                 id="agent-loop-goal",
                 name="run_agent_loop",
-                app_name="Browser",
+                app_name="Flipkart" if "flipkart" in low else "Amazon" if "amazon" in low else "Browser",
                 description=f"Multi-step plan: {cleaned}",
                 args={"goal": cleaned},
             )

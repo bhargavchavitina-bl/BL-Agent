@@ -23,6 +23,7 @@ from orchestrator.core.event_types import (
 from orchestrator.core.interrupt_bus import InterruptBus, OperationAbortedError
 from orchestrator.core.state_machine import AgentStateMachine
 from orchestrator.core.workflow_memory import WorkflowMemory
+from orchestrator.engine.agent_loop import build_runtime_agent_loop_runner
 from orchestrator.engine.four_layer_engine import choose_execution_layer
 from orchestrator.executors.base_executor import PermissionDeniedError
 from orchestrator.security.permission_gate import EmitCallback
@@ -59,6 +60,7 @@ class ToolDispatcher:
         self.workflow_memory = workflow_memory or WorkflowMemory()
         self.execution_log: list[dict[str, Any]] = []
         self.vision_runner: Any = None
+        self.agent_loop_runner: Any = build_runtime_agent_loop_runner(self.executor)
         self._last_user_utterance: str = ""
 
     def set_last_user_utterance(self, text: str) -> None:
@@ -405,7 +407,9 @@ class ToolDispatcher:
                 emit=emit,
                 workflow_id=call.id or None,
             )
-            all_ok = len(step_results) == len(parsed.steps) and all(r.success for r in step_results)
+            all_ok = len(step_results) == len(parsed.steps) and all(
+                r.success and r.verified is not False for r in step_results
+            )
             any_denied = any(r.denied for r in step_results)
             any_aborted = any(r.aborted for r in step_results)
             total_ms = sum(r.duration_ms for r in step_results)
