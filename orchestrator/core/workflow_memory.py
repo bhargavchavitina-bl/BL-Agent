@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +29,209 @@ _SENSITIVE_ARG_KEYS = frozenset(
     }
 )
 _GOAL_CLEAN_RE = re.compile(r"[^a-z0-9\s]+")
+
+_SITE_DOMAINS: dict[str, str] = {
+    "youtube": "youtube.com",
+    "yt": "youtube.com",
+    "gmail": "mail.google.com",
+    "mail": "mail.google.com",
+    "google": "google.com",
+    "github": "github.com",
+    "reddit": "reddit.com",
+    "wikipedia": "wikipedia.org",
+    "gpay": "pay.google.com",
+    "google pay": "pay.google.com",
+}
+
+_BROWSER_APP_HINTS = ("chrome", "edge", "msedge", "firefox", "brave", "opera", "safari", "browser")
+
+
+def extract_domain(url_or_site: str | None) -> str:
+    """Extract normalized bare domain from a URL, hostname, or common site alias."""
+    raw = str(url_or_site or "").strip().lower()
+    if not raw:
+        return ""
+    if raw in _SITE_DOMAINS:
+        return _SITE_DOMAINS[raw]
+    candidate = raw if "://" in raw else f"https://{raw}" if "." in raw else ""
+    if candidate:
+        try:
+            host = (urllib.parse.urlparse(candidate).hostname or "").lower()
+            if host.startswith("www."):
+                host = host[4:]
+            return host
+        except Exception:
+            pass
+    if re.fullmatch(r"[a-z0-9-]+", raw):
+        return _SITE_DOMAINS.get(raw, f"{raw}.com")
+    return ""
+
+
+def _infer_domain_from_window_title(window_title: str) -> str:
+    low = (window_title or "").lower()
+    for token, domain in (
+        ("youtube", "youtube.com"),
+        ("gmail", "mail.google.com"),
+        ("github", "github.com"),
+        ("reddit", "reddit.com"),
+        ("wikipedia", "wikipedia.org"),
+        ("google", "google.com"),
+    ):
+        if token in low:
+            return domain
+    return ""
+
+
+@dataclass(slots=True)
+class RecentContext:
+    """Lightweight per-session active/recent app & browser context for follow-up commands."""
+
+    last_app: str = ""
+    last_browser_window_title: str = ""
+    last_domain: str = ""
+    last_url: str = ""
+    last_tab_title: str = ""
+    last_entity: str = ""
+    last_query: str = ""
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "last_app": self.last_app,
+            "last_browser_window_title": self.last_browser_window_title,
+            "last_domain": self.last_domain,
+            "last_url": self.last_url,
+            "last_tab_title": self.last_tab_title,
+            "last_entity": self.last_entity,
+            "last_query": self.last_query,
+            "updated_at": self.updated_at,
+        }
+
+    def update(
+        self,
+        *,
+        app_name: str | None = None,
+        window_title: str | None = None,
+        url: str | None = None,
+        site: str | None = None,
+        tab_title: str | None = None,
+        entity: str | None = None,
+        query: str | None = None,
+    ) -> None:
+        if app_name:
+            self.last_app = str(app_name).strip()
+        if window_title:
+            wt = str(window_title).strip()
+            if any(h in wt.lower() for h in _BROWSER_APP_HINTS) or _infer_domain_from_window_title(wt):
+                self.last_browser_window_title = wt
+                if not tab_title:
+                    self.last_tab_title = wt.split(" - ")[0].strip()
+        if url:
+            clean_url = str(url).strip()
+            self.last_url = clean_url
+            dom = extract_domain(clean_url)
+            if dom:
+                self.last_domain = dom
+        elif site:
+            dom = extract_domain(site)
+            if dom:
+                self.last_domain = dom
+        if tab_title:
+            self.last_tab_title = str(tab_title).strip()
+        if entity:
+            self.last_entity = str(entity).strip()
+        if query:
+            self.last_query = str(query).strip()
+        if not self.last_domain and self.last_browser_window_title:
+            inferred = _infer_domain_from_window_title(self.last_browser_window_title)
+            if inferred:
+                self.last_domain = inferred
+        self.updated_at = time.time()
+
+    def update_from_tool_result(
+        self,
+        tool_name: str,
+        args: dict[str, Any] | None,
+        result_data: dict[str, Any] | None = None,
+        *,
+        window_title: str = "",
+        app_hint: str = "",
+    ) -> None:
+        a = dict(args or {})
+        d = dict(result_data or {})
+        res_url = str(d.get("url") or a.get("url") or "").strip()
+        res_site = str(a.get("site") or "").strip()
+        res_query = str(a.get("query") or "").strip()
+        res_title = str(d.get("window_title") or d.get("title") or window_title or "").strip()
+        res_app = str(a.get("app_name") or app_hint or "").strip()
+
+        if tool_name == "browser_task":
+            self.update(
+                app_name=res_app or self.last_app or "Browser",
+                window_title=res_title or (f"{res_site.capitalize()} - Browser" if res_site else ""),
+                url=res_url or None,
+                site=res_site or None,
+                tab_title=str(d.get("tab_title") or "").strip() or None,
+                entity=res_site.capitalize() if res_site else (extract_domain(res_url) or self.last_entity),
+                query=res_query or None,
+            )
+            return
+
+        if tool_name == "compose_email":
+            self.update(
+                app_name="Gmail",
+                window_title=res_title or "Gmail - Compose",
+                url=res_url or "https://mail.google.com",
+                site="gmail",
+                entity=str(a.get("to") or "Gmail"),
+                query=str(a.get("subject") or "") or None,
+            )
+            return
+
+        if tool_name == "launch_or_focus_app":
+            self.update(
+                app_name=res_app or str(d.get("matched_app") or "").strip(),
+                window_title=res_title or None,
+                entity=res_app or None,
+            )
+            return
+
+        if tool_name in {"app_ui_action", "desktop_interact"}:
+            target = str(a.get("target_description") or "").strip()
+            self.update(
+                app_name=res_app or None,
+                window_title=res_title or None,
+                entity=target or None,
+            )
+            return
+
+        if res_title or res_url:
+            self.update(
+                app_name=res_app or None,
+                window_title=res_title or None,
+                url=res_url or None,
+            )
+
+    def format_summary(self, max_age_s: float = 1800.0) -> str:
+        """Return a compact single-line summary for LLM/vision planning turns."""
+        if not self.updated_at or (time.time() - self.updated_at) > max_age_s:
+            return ""
+        parts: list[str] = []
+        if self.last_app:
+            parts.append(f"app={self.last_app}")
+        if self.last_domain:
+            parts.append(f"domain={self.last_domain}")
+        if self.last_url:
+            parts.append(f"url={self.last_url[:140]}")
+        if self.last_tab_title:
+            parts.append(f"tab={self.last_tab_title[:80]}")
+        elif self.last_browser_window_title:
+            parts.append(f"window={self.last_browser_window_title[:80]}")
+        if self.last_entity:
+            parts.append(f"entity={self.last_entity[:60]}")
+        if self.last_query:
+            parts.append(f"query={self.last_query[:60]}")
+        return ", ".join(parts)
 
 
 def _normalize_goal(goal: str) -> str:
@@ -77,6 +281,31 @@ class WorkflowMemory:
     def __init__(self, storage_path: Path | None = None, *, max_entries: int = 100) -> None:
         self.storage_path = storage_path or get_app_paths().workflows_file
         self.max_entries = max_entries
+        self.recent_context = RecentContext()
+
+    def get_recent_context(self) -> RecentContext:
+        return self.recent_context
+
+    def update_recent_context(
+        self,
+        tool_name: str,
+        args: dict[str, Any] | None,
+        result_data: dict[str, Any] | None = None,
+        *,
+        window_title: str = "",
+        app_hint: str = "",
+    ) -> RecentContext:
+        self.recent_context.update_from_tool_result(
+            tool_name,
+            args,
+            result_data,
+            window_title=window_title,
+            app_hint=app_hint,
+        )
+        return self.recent_context
+
+    def format_context_summary(self, max_age_s: float = 1800.0) -> str:
+        return self.recent_context.format_summary(max_age_s=max_age_s)
 
     def _load_raw(self) -> list[dict[str, Any]]:
         if not self.storage_path.is_file():

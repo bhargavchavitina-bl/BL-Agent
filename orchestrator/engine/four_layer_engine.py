@@ -160,6 +160,8 @@ class GeminiVisionPlanner:
         step_index: int,
         observation: VisionObservation,
         history: list[dict[str, Any]],
+        *,
+        recent_context: str | dict[str, Any] | None = None,
     ) -> VisionAction:
         if not self.api_key:
             return VisionAction(action="abort", reason="Gemini API key not configured for vision loop.")
@@ -167,15 +169,24 @@ class GeminiVisionPlanner:
         from google import genai
         from google.genai import types
 
+        ctx_line = ""
+        if isinstance(recent_context, str) and recent_context.strip():
+            ctx_line = f"Recent Context: {recent_context.strip()}\n"
+        elif isinstance(recent_context, dict) and recent_context:
+            ctx_line = f"Recent Context: {json.dumps(recent_context)}\n"
+
         client = genai.Client(api_key=self.api_key)
         prompt = (
             f"You are the {APP_NAME} Vision GUI planner inside an Observe -> Plan -> Act -> Verify loop.\n"
             f"Goal: {goal}\n"
+            f"{ctx_line}"
             f"Step: {step_index}\n"
             f"Active Window: {observation.window_title or 'Unknown'}\n"
             f"Image Size (coordinates in this pixel space): {observation.width}x{observation.height}\n"
             f"UI Elements (sample): {json.dumps(observation.ui_elements[:20])}\n"
             f"Previous History: {json.dumps(history[-6:])}\n\n"
+            "Prefer reusing an existing matching browser tab (click its tab item or use Ctrl+L to navigate in-place) "
+            "instead of opening a new tab unless the user explicitly asks for a new tab.\n"
             "Return ONLY valid JSON matching schema: "
             "{action: click|double_click|right_click|drag|type_text|hotkey|scroll|wait|ask_user|done|abort, "
             "x, y, end_x, end_y, text, hotkey, delta, question, reason, expected_change}."

@@ -22,6 +22,7 @@ from orchestrator.core.event_types import (
 )
 from orchestrator.core.interrupt_bus import InterruptBus
 from orchestrator.core.state_machine import AgentStateMachine
+from orchestrator.core.workflow_memory import RecentContext
 from orchestrator.executors.universal_executor import UniversalExecutor, normalize_stt_text
 from orchestrator.security.permission_gate import PermissionGate
 from orchestrator.tools.dispatcher import ToolDispatcher
@@ -116,6 +117,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
 
         runtime.state_machine.add_listener(on_state_change)
+        recent_context = RecentContext()
         gemini_client = GeminiLiveSessionManager(
             api_key=runtime.settings.effective_api_key,
             model=runtime.settings.gemini_live_model,
@@ -125,6 +127,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             pipeline=runtime.pipeline,
             permission_gate=runtime.permission_gate,
             emit=emit,
+            context_provider=lambda: recent_context.format_summary(),
         )
 
         async def handle_stop(reason: str) -> None:
@@ -226,9 +229,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             await runtime.state_machine.to_idle("turn_complete")
                     return
 
-                calls = fallback_plan_from_text(text)
+                calls = fallback_plan_from_text(text, recent_context=recent_context)
                 if calls:
                     results = await runtime.pipeline.execute_chain(calls, emit=emit, goal=text)
+                    for req_item, res_item in zip(calls, results):
+                        if res_item.success:
+                            if req_item.name == "execute_task_sequence":
+                                for st in req_item.args.get("steps") or []:
+                                    if isinstance(st, dict):
+                                        recent_context.update_from_tool_result(
+                                            str(st.get("tool") or ""),
+                                            st.get("args") if isinstance(st.get("args"), dict) else {},
+                                            res_item.data if isinstance(res_item.data, dict) else None,
+                                            app_hint=str(st.get("app_name") or ""),
+                                        )
+                            else:
+                                recent_context.update_from_tool_result(
+                                    req_item.name,
+                                    req_item.args,
+                                    res_item.data if isinstance(res_item.data, dict) else None,
+                                    app_hint=req_item.app_name or "",
+                                )
                     if all(r.success for r in results):
                         await emit(
                             OutboundMessage(

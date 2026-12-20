@@ -55,67 +55,202 @@ export function floatToPcm16(samples: Float32Array): Int16Array {
   return out;
 }
 
+export interface MicStreamOptions {
+  onTrackEnded?: (reason: string) => void;
+}
+
+function formatMicError(err: unknown): Error {
+  const domErr = err as { name?: string; message?: string } | null;
+  const name = domErr?.name ?? "";
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+    return new Error(
+      "Microphone permission denied. Allow microphone access in your browser site settings and try again."
+    );
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return new Error(
+      "No microphone detected. Connect or enable an input device and try again."
+    );
+  }
+  if (name === "NotReadableError" || name === "TrackStartError") {
+    return new Error(
+      "Microphone is busy or unavailable in another application. Close the other app and try again."
+    );
+  }
+  if (name === "SecurityError") {
+    return new Error(
+      "Microphone requires a secure context (HTTPS or http://localhost)."
+    );
+  }
+  if (err instanceof Error && err.message) {
+    return err;
+  }
+  return new Error("Unable to access microphone.");
+}
+
+function isLocalhostHost(): boolean {
+  if (typeof window === "undefined") return true;
+  const h = window.location.hostname;
+  return h === "localhost" || h === "127.0.0.1" || h === "[::1]";
+}
+
 export class MicStream {
   private mediaStream: MediaStream | null = null;
   private audioCtx: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
+  private silentGainNode: GainNode | null = null;
   private scriptNode: ScriptProcessorNode | null = null;
   private workletUrl: string | null = null;
   private pendingSamples: number[] = [];
   private onFrame: MicFrameHandler;
+  private onTrackEnded?: (reason: string) => void;
+  private activeTrack: MediaStreamTrack | null = null;
+  private handleTrackEndedBound = () => {
+    void this.stop();
+    this.onTrackEnded?.("Microphone disconnected or permission revoked.");
+  };
 
-  constructor(onFrame: MicFrameHandler) {
+  constructor(onFrame: MicFrameHandler, options?: MicStreamOptions) {
     this.onFrame = onFrame;
+    this.onTrackEnded = options?.onTrackEnded;
+  }
+
+  get isActive(): boolean {
+    return Boolean(
+      this.mediaStream &&
+        this.activeTrack &&
+        this.activeTrack.readyState === "live" &&
+        this.audioCtx &&
+        this.audioCtx.state === "running"
+    );
+  }
+
+  private createAudioContext(): AudioContext {
+    try {
+      return new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
+    } catch {
+      return new AudioContext();
+    }
   }
 
   async start(): Promise<void> {
     if (this.mediaStream) {
+      if (this.audioCtx && this.audioCtx.state === "suspended") {
+        await this.audioCtx.resume();
+      }
       return;
     }
 
-    this.mediaStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: { ideal: 1 },
-        sampleRate: { ideal: TARGET_SAMPLE_RATE },
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-      video: false,
-    });
-
-    this.audioCtx = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
-    if (this.audioCtx.state === "suspended") {
-      await this.audioCtx.resume();
+    if (typeof window !== "undefined" && !window.isSecureContext && !isLocalhostHost()) {
+      throw new Error(
+        "Microphone capture requires HTTPS or localhost. Open this app over HTTPS or http://localhost."
+      );
     }
 
-    this.sourceNode = this.audioCtx.createMediaStreamSource(this.mediaStream);
-    const actualRate = this.audioCtx.sampleRate;
-
-    if (typeof AudioWorkletNode !== "undefined" && this.audioCtx.audioWorklet) {
-      const blob = new Blob([WORKLET_PROCESSOR_SOURCE], {
-        type: "application/javascript",
-      });
-      this.workletUrl = URL.createObjectURL(blob);
-      await this.audioCtx.audioWorklet.addModule(this.workletUrl);
-      this.workletNode = new AudioWorkletNode(
-        this.audioCtx,
-        "pcm-capture-processor"
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== "function"
+    ) {
+      throw new Error(
+        "Browser microphone API is unavailable. Use a modern Chrome/Edge/Firefox browser over HTTPS or localhost."
       );
-      this.workletNode.port.onmessage = (event: MessageEvent<Float32Array>) => {
-        this.handleChunk(event.data, actualRate);
-      };
-      this.sourceNode.connect(this.workletNode);
-    } else {
-      // Fallback for WebViews without AudioWorklet
-      this.scriptNode = this.audioCtx.createScriptProcessor(1024, 1, 1);
-      this.scriptNode.onaudioprocess = (event: AudioProcessingEvent) => {
-        const channel = event.inputBuffer.getChannelData(0);
-        this.handleChunk(channel, actualRate);
-      };
-      this.sourceNode.connect(this.scriptNode);
-      this.scriptNode.connect(this.audioCtx.destination);
+    }
+
+    // Create and resume AudioContext inside the user click gesture before awaiting mic prompt
+    const ctx = this.createAudioContext();
+    this.audioCtx = ctx;
+    if (ctx.state === "suspended") {
+      try {
+        await ctx.resume();
+      } catch {
+        // Retry resume after getUserMedia resolves
+      }
+    }
+
+    try {
+      this.mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+        video: false,
+      });
+    } catch (err) {
+      await this.stop();
+      throw formatMicError(err);
+    }
+
+    try {
+      const track = this.mediaStream.getAudioTracks()[0] ?? null;
+      this.activeTrack = track;
+      if (track) {
+        track.addEventListener("ended", this.handleTrackEndedBound);
+      }
+
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+
+      this.sourceNode = ctx.createMediaStreamSource(this.mediaStream);
+      const actualRate = ctx.sampleRate;
+
+      let workletReady = false;
+      if (typeof AudioWorkletNode !== "undefined" && ctx.audioWorklet) {
+        try {
+          const blob = new Blob([WORKLET_PROCESSOR_SOURCE], {
+            type: "application/javascript",
+          });
+          this.workletUrl = URL.createObjectURL(blob);
+          await ctx.audioWorklet.addModule(this.workletUrl);
+          this.workletNode = new AudioWorkletNode(ctx, "pcm-capture-processor");
+          this.workletNode.port.onmessage = (event: MessageEvent<Float32Array>) => {
+            this.handleChunk(event.data, actualRate);
+          };
+          // Connect through zero-gain node so Chromium always pumps frames without feedback
+          this.silentGainNode = ctx.createGain();
+          this.silentGainNode.gain.value = 0;
+          this.sourceNode.connect(this.workletNode);
+          this.workletNode.connect(this.silentGainNode);
+          this.silentGainNode.connect(ctx.destination);
+          workletReady = true;
+        } catch {
+          workletReady = false;
+          if (this.workletNode) {
+            this.workletNode.port.onmessage = null;
+            this.workletNode.disconnect();
+            this.workletNode = null;
+          }
+          if (this.silentGainNode) {
+            this.silentGainNode.disconnect();
+            this.silentGainNode = null;
+          }
+          if (this.workletUrl) {
+            URL.revokeObjectURL(this.workletUrl);
+            this.workletUrl = null;
+          }
+        }
+      }
+
+      if (!workletReady) {
+        // Fallback for WebViews / strict CSP environments without AudioWorklet
+        this.scriptNode = ctx.createScriptProcessor(1024, 1, 1);
+        this.silentGainNode = ctx.createGain();
+        this.silentGainNode.gain.value = 0;
+        this.scriptNode.onaudioprocess = (event: AudioProcessingEvent) => {
+          const channel = event.inputBuffer.getChannelData(0);
+          this.handleChunk(channel, actualRate);
+        };
+        this.sourceNode.connect(this.scriptNode);
+        this.scriptNode.connect(this.silentGainNode);
+        this.silentGainNode.connect(ctx.destination);
+      }
+    } catch (err) {
+      await this.stop();
+      throw formatMicError(err);
     }
   }
 
@@ -134,6 +269,10 @@ export class MicStream {
   async stop(): Promise<void> {
     this.pendingSamples = [];
 
+    if (this.activeTrack) {
+      this.activeTrack.removeEventListener("ended", this.handleTrackEndedBound);
+      this.activeTrack = null;
+    }
     if (this.workletNode) {
       this.workletNode.port.onmessage = null;
       this.workletNode.disconnect();
@@ -144,6 +283,10 @@ export class MicStream {
       this.scriptNode.disconnect();
       this.scriptNode = null;
     }
+    if (this.silentGainNode) {
+      this.silentGainNode.disconnect();
+      this.silentGainNode = null;
+    }
     if (this.sourceNode) {
       this.sourceNode.disconnect();
       this.sourceNode = null;
@@ -153,7 +296,11 @@ export class MicStream {
       this.workletUrl = null;
     }
     if (this.audioCtx) {
-      await this.audioCtx.close();
+      try {
+        await this.audioCtx.close();
+      } catch {
+        // Ignore already-closed context
+      }
       this.audioCtx = null;
     }
     if (this.mediaStream) {

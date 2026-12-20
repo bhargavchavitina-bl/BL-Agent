@@ -1717,6 +1717,120 @@ async def test_gemini_live_model_inactivity_standby_goaway_and_fatal_classificat
     assert secret_key not in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_recent_context_same_tab_reuse_and_live_context_injection() -> None:
+    """Verify recent_context tracking, same-tab reuse on follow-ups, explicit new tab, and Live audio wake."""
+    from contextlib import asynccontextmanager
+    from orchestrator.core.workflow_memory import RecentContext, extract_domain
+
+    # 1. Domain extraction & RecentContext update from YouTube navigation
+    assert extract_domain("https://www.youtube.com/results?search_query=lofi") == "youtube.com"
+    assert extract_domain("gmail") == "mail.google.com"
+
+    ctx = RecentContext()
+    ctx.update_from_tool_result(
+        "browser_task",
+        {"action": "navigate", "site": "youtube"},
+        {"url": "https://www.youtube.com", "window_title": "YouTube - Google Chrome"},
+        app_hint="YouTube",
+    )
+    assert ctx.last_domain == "youtube.com"
+    assert "domain=youtube.com" in ctx.format_summary()
+
+    # 2. Follow-up "open any video" reuses existing YouTube tab in-place (new_tab=False)
+    follow_play = fallback_plan_from_text("open any video", recent_context=ctx)
+    assert len(follow_play) == 1
+    assert follow_play[0].name == "browser_task"
+    assert follow_play[0].args["action"] == "play_first_video"
+    assert follow_play[0].args["site"] == "youtube"
+    assert follow_play[0].args["new_tab"] is False
+
+    # 3. Follow-up "search for music" infers YouTube and reuses same tab (new_tab=False)
+    follow_search = fallback_plan_from_text("search for music", recent_context=ctx)
+    assert len(follow_search) == 1
+    assert follow_search[0].name == "browser_task"
+    assert follow_search[0].args["site"] == "youtube"
+    assert follow_search[0].args["query"] == "music"
+    assert follow_search[0].args["new_tab"] is False
+
+    # 4. Re-navigating to YouTube without "new tab" stays in same tab (new_tab=False)
+    reopen_yt = fallback_plan_from_text("open YouTube", recent_context=ctx)
+    assert len(reopen_yt) == 1
+    assert reopen_yt[0].args["new_tab"] is False
+
+    # 5. Explicit "open YouTube in a new tab" / "open github in a new tab" still sets new_tab=True
+    explicit_new_yt = fallback_plan_from_text("open YouTube in a new tab", recent_context=ctx)
+    assert len(explicit_new_yt) == 1
+    assert explicit_new_yt[0].args["new_tab"] is True
+
+    explicit_new_gh = fallback_plan_from_text("open github in a new tab", recent_context=ctx)
+    assert len(explicit_new_gh) == 1
+    assert explicit_new_gh[0].args["new_tab"] is True
+
+    # 6. GeminiLiveClient injects recent context into Live system_instruction and wakes on audio after standby
+    bus = InterruptBus()
+    sm = AgentStateMachine(AgentMode.LISTENING)
+    gate = PermissionGate(bus, sm)
+    indexer = AppIndexer()
+    executor = UniversalExecutor(bus, sm, indexer, gate, platform=FakeOSPlatform())
+    dispatcher = ToolDispatcher(bus, sm, executor)
+
+    audio_sent = asyncio.Event()
+    received_audio: list[bytes] = []
+
+    class _FakeAudioSession:
+        async def send_client_content(self, **_kwargs: Any) -> None:
+            pass
+
+        async def send_realtime_input(self, *, audio: Any = None, **_kwargs: Any) -> None:
+            if audio is not None and getattr(audio, "data", None):
+                received_audio.append(bytes(audio.data))
+                audio_sent.set()
+
+        async def receive(self) -> Any:
+            await audio_sent.wait()
+            await asyncio.sleep(0.02)
+            if False:
+                yield None
+
+    class _FakeAudioLive:
+        @asynccontextmanager
+        async def connect(self, *, model: str, config: Any) -> Any:
+            yield _FakeAudioSession()
+
+    gm = GeminiLiveClient(
+        api_key="AIzaSyFakeContextTestKey1234567890",
+        model="gemini-4-live",
+        interrupt_bus=bus,
+        state_machine=sm,
+        pipeline=dispatcher,
+        permission_gate=gate,
+        emit=lambda _m: asyncio.sleep(0),
+        context_provider=lambda: ctx.format_summary(),
+    )
+    sys_text = gm._build_system_instruction()
+    assert "[Recent Active Context]:" in sys_text
+    assert "domain=youtube.com" in sys_text
+
+    # Simulate standby from 1008 inactivity -> incoming audio chunk wakes Live session transparently
+    gm._standby_from_inactivity = True
+    gm._build_client = lambda: type("FakeClient", (), {"aio": type("Aio", (), {"live": _FakeAudioLive()})()})()  # type: ignore[method-assign]
+    await gm.send_audio(b"\x01\x00" * 160)
+    await asyncio.wait_for(audio_sent.wait(), timeout=2.0)
+    assert len(received_audio) == 1
+    await gm.stop()
+
+    # Verify _remove_pending_text prevents duplicate delivery if caller times out and falls back
+    await gm._pending_text_queue.put("first")
+    await gm._pending_text_queue.put("timed-out")
+    await gm._pending_text_queue.put("keep")
+    gm._remove_pending_text("timed-out")
+    remaining: list[str] = []
+    while not gm._pending_text_queue.empty():
+        remaining.append(gm._pending_text_queue.get_nowait())
+    assert remaining == ["first", "keep"]
+
+
 
 
 

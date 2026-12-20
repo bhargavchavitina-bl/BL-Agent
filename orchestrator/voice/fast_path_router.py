@@ -237,10 +237,102 @@ def _build_leave_letter(recipient: str, topic: str) -> tuple[str, str]:
     return subject, body
 
 
-def fallback_plan_from_text(text: str) -> list[ToolCallRequest]:
+from orchestrator.core.workflow_memory import RecentContext, extract_domain
+
+_NEW_TAB_RE = re.compile(
+    r"\b(?:in\s+)?(?:a\s+|an\s+)?(?:new|another|separate)\s+(?:tab|window)\b",
+    re.IGNORECASE,
+)
+_SAME_TAB_RE = re.compile(
+    r"\b(?:in\s+)?(?:the\s+|this\s+)?(?:same|current|existing)\s+tab\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_context_fields(
+    recent_context: RecentContext | dict[str, Any] | None,
+) -> tuple[str, str, str, str]:
+    """Return (last_domain, last_url, last_app, last_window_title) from RecentContext or dict."""
+    if recent_context is None:
+        return "", "", "", ""
+    if isinstance(recent_context, RecentContext):
+        return (
+            recent_context.last_domain.lower(),
+            recent_context.last_url,
+            recent_context.last_app.lower(),
+            recent_context.last_browser_window_title.lower(),
+        )
+    if isinstance(recent_context, dict):
+        return (
+            str(recent_context.get("last_domain") or "").lower(),
+            str(recent_context.get("last_url") or ""),
+            str(recent_context.get("last_app") or "").lower(),
+            str(recent_context.get("last_browser_window_title") or "").lower(),
+        )
+    return "", "", "", ""
+
+
+def _resolve_new_tab(
+    text: str,
+    target_site_or_url: str,
+    recent_context: RecentContext | dict[str, Any] | None,
+) -> bool:
+    """Reuse existing tab when target matches recent_context; open new tab only when explicit or unmatched."""
+    if _NEW_TAB_RE.search(text):
+        return True
+    if _SAME_TAB_RE.search(text):
+        return False
+    ctx_domain, _ctx_url, _ctx_app, ctx_title = _extract_context_fields(recent_context)
+    target_domain = extract_domain(target_site_or_url)
+    if ctx_domain and target_domain and (
+        ctx_domain == target_domain or ctx_domain.endswith(f".{target_domain}") or target_domain.endswith(f".{ctx_domain}")
+    ):
+        return False
+    if target_site_or_url and ctx_title and target_site_or_url.split(".")[0].lower() in ctx_title:
+        return False
+    return True
+
+
+def _strip_tab_qualifier(text: str) -> str:
+    cleaned = _NEW_TAB_RE.sub("", text)
+    cleaned = _SAME_TAB_RE.sub("", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip(" ,.")
+
+
+def fallback_plan_from_text(
+    text: str,
+    recent_context: RecentContext | dict[str, Any] | None = None,
+) -> list[ToolCallRequest]:
     """Deterministic multi-step local planner when Gemini API is offline or unavailable."""
     cleaned = normalize_stt_text(text)
-    low = cleaned.lower()
+    cleaned_no_tab = _strip_tab_qualifier(cleaned)
+    low = cleaned_no_tab.lower()
+    ctx_domain, _ctx_url, ctx_app, ctx_title = _extract_context_fields(recent_context)
+    on_youtube = (
+        ctx_domain == "youtube.com"
+        or "youtube" in ctx_title
+        or ctx_app == "youtube"
+    )
+
+    # Context-dependent video playback follow-ups (e.g. "open any video", "play that")
+    if on_youtube and re.fullmatch(
+        r"(?:open|play|watch|start)\s+(?:any|a|the\s+first|first|next|that|it|this|one)?\s*(?:video|song|track|one)?",
+        low,
+    ):
+        return [
+            ToolCallRequest(
+                id="ctx-yt-play",
+                name="browser_task",
+                app_name="YouTube",
+                description="Play a video in the current YouTube tab",
+                args={
+                    "action": "play_first_video",
+                    "site": "youtube",
+                    "new_tab": False,
+                    "target_description": "first video",
+                },
+            )
+        ]
 
     m_email = re.search(
         r"(?:write|draft|compose|send)\s+(?:an?\s+)?(.+?)\s+to\s+([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})",
@@ -289,7 +381,7 @@ def fallback_plan_from_text(text: str) -> list[ToolCallRequest]:
 
     m_yt = re.match(
         r"^(?:open|go to)\s+(youtube|google|github)\s*,?\s*(?:and\s+)?search(?:\s+for)?\s+(.+)$",
-        cleaned,
+        cleaned_no_tab,
         re.IGNORECASE,
     )
     if m_yt:
@@ -297,12 +389,13 @@ def fallback_plan_from_text(text: str) -> list[ToolCallRequest]:
         rest = m_yt.group(2).strip()
         clauses = [c.strip() for c in re.split(r",?\s+and\s+", rest, flags=re.IGNORECASE) if c.strip()]
         query = clauses[0]
+        use_new_tab = _resolve_new_tab(cleaned, site, recent_context)
         steps: list[dict[str, Any]] = [
             TaskStep(
                 tool="browser_task",
                 app_name=site.capitalize(),
                 description=f"Search {site} for '{query}'",
-                args={"action": "search", "site": site, "query": query, "new_tab": True},
+                args={"action": "search", "site": site, "query": query, "new_tab": use_new_tab},
             ).model_dump()
         ]
         for extra in clauses[1:]:
@@ -411,18 +504,29 @@ def fallback_plan_from_text(text: str) -> list[ToolCallRequest]:
 
     m_search = re.match(
         r"^search(?:\s+(?:on\s+)?(youtube|google|github|gmail))?\s+(?:for\s+)?(.+)$",
-        cleaned,
+        cleaned_no_tab,
         re.IGNORECASE,
     )
     if m_search:
-        site = (m_search.group(1) or "google").strip()
+        explicit_site = (m_search.group(1) or "").strip().lower()
+        inferred_site = explicit_site
+        if not inferred_site:
+            if on_youtube:
+                inferred_site = "youtube"
+            elif ctx_domain == "github.com":
+                inferred_site = "github"
+            elif ctx_domain == "mail.google.com":
+                inferred_site = "gmail"
+            else:
+                inferred_site = "google"
         query = m_search.group(2).strip()
+        use_new_tab = _resolve_new_tab(cleaned, inferred_site, recent_context)
         return [
             ToolCallRequest(
                 id="local-1",
                 name="browser_task",
-                app_name=site.capitalize(),
-                args={"action": "search", "site": site, "query": query, "new_tab": True},
+                app_name=inferred_site.capitalize(),
+                args={"action": "search", "site": inferred_site, "query": query, "new_tab": use_new_tab},
             )
         ]
 
@@ -484,17 +588,18 @@ def fallback_plan_from_text(text: str) -> list[ToolCallRequest]:
     if low in {"lock screen", "lock computer", "lock pc"}:
         return [ToolCallRequest(id="local-1", name="system_control", args={"action": "lock_screen"})]
 
-    m_open = re.match(r"^(?:open|launch|focus|switch to|start)\s+(.+)$", cleaned, re.IGNORECASE)
+    m_open = re.match(r"^(?:open|launch|focus|switch to|start)\s+(.+)$", cleaned_no_tab, re.IGNORECASE)
     if m_open:
         target = m_open.group(1).strip()
         low_target = target.lower()
         if low_target in {"youtube", "google", "gmail", "github", "reddit", "wikipedia"} or "." in low_target:
+            use_new_tab = _resolve_new_tab(cleaned, low_target, recent_context)
             return [
                 ToolCallRequest(
                     id="local-1",
                     name="browser_task",
                     app_name=target.capitalize(),
-                    args={"action": "navigate", "site": target, "new_tab": True},
+                    args={"action": "navigate", "site": target, "new_tab": use_new_tab},
                 )
             ]
         return [

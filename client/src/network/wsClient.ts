@@ -41,6 +41,7 @@ export class OrchestratorWsClient {
   private hasOpenedOnce = false;
   private shouldReconnect = true;
   private lastStopSentAtMs: number | null = null;
+  private lastTtsAudioAtMs = 0;
 
   constructor(url: string, audioPlayer: RingBufferAudioPlayer) {
     this.url = url;
@@ -226,7 +227,12 @@ export class OrchestratorWsClient {
 
       case "TTS_AUDIO":
         if (msg.audio_b64) {
-          this.audioPlayer.enqueueBase64Pcm16(msg.audio_b64);
+          this.lastTtsAudioAtMs = Date.now();
+          try {
+            this.audioPlayer.enqueueBase64Pcm16(msg.audio_b64);
+          } catch {
+            // Ignore malformed PCM frames without breaking session
+          }
         }
         break;
 
@@ -248,8 +254,10 @@ export class OrchestratorWsClient {
             actionLabel: msg.action_label,
             actionUrl: msg.action_url,
           });
+          const nativeAudioActive = Date.now() - this.lastTtsAudioAtMs < 1500;
           if (
             speaker === "assistant" &&
+            !nativeAudioActive &&
             typeof window !== "undefined" &&
             "speechSynthesis" in window
           ) {

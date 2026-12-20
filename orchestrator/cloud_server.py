@@ -51,6 +51,7 @@ from orchestrator.core.event_types import (
 )
 from orchestrator.core.interrupt_bus import InterruptBus, OperationAbortedError
 from orchestrator.core.state_machine import AgentStateMachine
+from orchestrator.core.workflow_memory import RecentContext
 from orchestrator.engine.four_layer_engine import choose_execution_layer
 from orchestrator.security.permission_gate import EmitCallback, PermissionGate
 from orchestrator.tools.dispatcher import ExecuteTaskSequenceParams
@@ -1063,6 +1064,7 @@ class CloudToolDispatcher:
         bridge_hub: RemoteBridgeHub,
         pair_code: str = "",
         local_relay: ClientLocalRelayBridge | None = None,
+        recent_context: RecentContext | None = None,
     ) -> None:
         self.interrupt_bus = interrupt_bus
         self.state_machine = state_machine
@@ -1070,6 +1072,7 @@ class CloudToolDispatcher:
         self.bridge_hub = bridge_hub
         self.pair_code = normalize_pair_code(pair_code)
         self.local_relay = local_relay
+        self.recent_context = recent_context or RecentContext()
 
     def set_pair_code(self, pair_code: str) -> str:
         self.pair_code = normalize_pair_code(pair_code)
@@ -1368,6 +1371,18 @@ class CloudToolDispatcher:
                     layer=used_layer,
                     verified=False,
                 )
+
+        if res.success:
+            fg_after = ""
+            if isinstance(res.data, dict):
+                fg_after = str(res.data.get("window_title") or res.data.get("title") or "")
+            self.recent_context.update_from_tool_result(
+                call.name,
+                call.args,
+                res.data if isinstance(res.data, dict) else None,
+                window_title=fg_after,
+                app_hint=app_hint,
+            )
 
         if emit is not None:
             await emit(
@@ -1824,6 +1839,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                 await websocket.send_text(message.model_dump_json())
 
         local_relay = ClientLocalRelayBridge(emit)
+        recent_context = RecentContext()
         dispatcher = CloudToolDispatcher(
             interrupt_bus=interrupt_bus,
             state_machine=state_machine,
@@ -1831,6 +1847,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             bridge_hub=runtime.bridge_hub,
             pair_code="",
             local_relay=local_relay,
+            recent_context=recent_context,
         )
 
         async def emit_bridge_telemetry(code: str = "") -> None:
@@ -1894,6 +1911,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             pipeline=dispatcher,  # type: ignore[arg-type]
             permission_gate=permission_gate,
             emit=emit,
+            context_provider=lambda: recent_context.format_summary(),
         )
 
         async def handle_stop(reason: str) -> None:
@@ -1997,7 +2015,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                             await state_machine.to_idle("turn_complete")
                     return
 
-                calls = fallback_plan_from_text(text)
+                calls = fallback_plan_from_text(text, recent_context=recent_context)
                 if calls:
                     results = await dispatcher.execute_chain(calls, emit=emit, goal=text)
                     if all(r.success for r in results):

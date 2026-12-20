@@ -73,15 +73,37 @@ export function App() {
     );
     spotterRef.current = spotter;
 
-    const mic = new MicStream((pcm16, float32) => {
-      spotter.processAudioFrame(float32);
-      const decision = vad.processFrame(float32);
-      agentStore.setState({ audioLevel: decision.rms });
-      // Stream 16kHz PCM continuously while mic is explicitly active so Gemini Live never drops speech
-      if (micActiveRef.current) {
-        ws.sendAudioPcm(pcm16);
+    const mic = new MicStream(
+      (pcm16, float32) => {
+        spotter.processAudioFrame(float32);
+        const decision = vad.processFrame(float32);
+        agentStore.setState({ audioLevel: decision.rms });
+        // Stream 16kHz PCM continuously while mic is explicitly active so Gemini Live never drops speech
+        if (micActiveRef.current) {
+          ws.sendAudioPcm(pcm16);
+        }
+      },
+      {
+        onTrackEnded: (reason) => {
+          micActiveRef.current = false;
+          spotter.stop();
+          ws.sendStopListening();
+          agentStore.setState({
+            micActive: false,
+            vadSpeaking: false,
+            audioLevel: 0,
+            mode: "IDLE",
+            error: reason,
+            lastAction: "Mic disconnected",
+          });
+          agentStore.appendTranscript({
+            speaker: "system",
+            text: reason,
+            timestampMs: Date.now(),
+          });
+        },
       }
-    });
+    );
     micRef.current = mic;
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -119,6 +141,8 @@ export function App() {
     }
 
     try {
+      // Unlock output AudioContext inside the click gesture so assistant audio replies play cleanly
+      void playerRef.current?.resume();
       await micRef.current.start();
       micActiveRef.current = true;
       spotterRef.current.start();
@@ -128,12 +152,23 @@ export function App() {
         micActive: true,
         error: null,
         mode: "LISTENING",
+        lastAction: "Listening...",
       });
     } catch (err) {
       micActiveRef.current = false;
+      const message = err instanceof Error ? err.message : "Microphone access denied";
       agentStore.setState({
         micActive: false,
-        error: err instanceof Error ? err.message : "Microphone access denied",
+        vadSpeaking: false,
+        audioLevel: 0,
+        mode: "IDLE",
+        error: message,
+        lastAction: "Mic unavailable",
+      });
+      agentStore.appendTranscript({
+        speaker: "system",
+        text: message,
+        timestampMs: Date.now(),
       });
     }
   };

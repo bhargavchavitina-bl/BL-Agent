@@ -41,8 +41,12 @@ Rules:
 1. For multi-step commands, ALWAYS use `execute_task_sequence` so steps run in order with window focus barriers and per-step Permission Gate checks:
    - Example: "Open Gmail, write a leave letter to x@y.com, and send it" -> Step 1: `compose_email(to="x@y.com", subject=..., body=..., send_immediately=False)`, Step 2: `app_ui_action(action="hotkey", hotkey="ctrl+enter", target_description="Send", app_name="Gmail")`.
    - Example: "Open VS Code, open the terminal, and run git status" -> Step 1: `launch_or_focus_app("VS Code")`, Step 2: `app_ui_action(action="hotkey", hotkey="ctrl+`", app_name="VS Code")`, Step 3: `app_ui_action(action="type", text="git status", enter_after=True, app_name="VS Code")`.
-2. For general questions (e.g., "Explain binary search"), answer clearly in 2-4 sentences without calling tools.
-3. If a step is denied by the Permission Gate, explain concisely that the step was cancelled.
+2. Recent Context & Same-Tab Browser Reuse:
+   - Always resolve follow-up commands ("open any video", "play that", "search for music", "scroll down") against the `[Recent Active Context]` summary if provided.
+   - When targeting a site matching the recently used domain (e.g., YouTube), REUSE the existing tab by setting `new_tab=false`, or focus the existing `TabItem` via `app_ui_action`, or navigate in-place via `Ctrl+L` -> URL -> `Enter` (or `/` to focus YouTube search).
+   - Only set `new_tab=true` when the user explicitly asks for a new tab/window or no matching browser tab exists. Never overwrite an unrelated active tab (like a Google Doc or form) if no matching tab is open.
+3. For general questions (e.g., "Explain binary search"), answer clearly in 2-4 sentences without calling tools.
+4. If a step is denied by the Permission Gate, explain concisely that the step was cancelled.
 """
 
 EmitCallback = Callable[[OutboundMessage], Awaitable[None]]
@@ -224,6 +228,7 @@ class GeminiLiveSessionManager:
         *,
         retry_base_s: float = 0.5,
         max_retries: int = 5,
+        context_provider: Callable[[], str] | None = None,
     ) -> None:
         self.api_key = api_key.strip()
         self.model = resolve_live_model(model)
@@ -235,6 +240,7 @@ class GeminiLiveSessionManager:
         self.emit = emit
         self._retry_base_s = max(0.01, float(retry_base_s))
         self._max_retries = max(0, int(max_retries))
+        self._context_provider = context_provider
 
         self._session: Any = None
         self._runner_task: asyncio.Task[None] | None = None
@@ -355,6 +361,33 @@ class GeminiLiveSessionManager:
             if queued:
                 await self._deliver_live_text(session, queued)
 
+    def _build_system_instruction(self) -> str:
+        ctx = ""
+        if self._context_provider is not None:
+            try:
+                ctx = (self._context_provider() or "").strip()
+            except Exception:
+                ctx = ""
+        if not ctx:
+            return SYSTEM_INSTRUCTION
+        return f"{SYSTEM_INSTRUCTION}\n\n[Recent Active Context]: {ctx}\n"
+
+    def _remove_pending_text(self, target: str) -> None:
+        kept: list[str] = []
+        removed = False
+        while not self._pending_text_queue.empty():
+            try:
+                item = self._pending_text_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not removed and item == target:
+                removed = True
+                continue
+            kept.append(item)
+        for item in kept:
+            if not self._pending_text_queue.full():
+                self._pending_text_queue.put_nowait(item)
+
     async def send_text(self, text: str, *, auto_reconnect: bool = False) -> bool:
         cleaned = text.strip()
         if not cleaned:
@@ -376,12 +409,15 @@ class GeminiLiveSessionManager:
         if not self._running:
             started = await self.start()
             if not started:
+                self._remove_pending_text(cleaned)
                 return False
 
         try:
             await asyncio.wait_for(self._ready_event.wait(), timeout=5.0)
             return True
         except asyncio.TimeoutError:
+            # Remove queued copy before caller falls back to non-Live text generation to prevent duplicate turns
+            self._remove_pending_text(cleaned)
             return False
 
     async def process_text_turn(self, text: str) -> tuple[bool, str | None]:
@@ -407,7 +443,7 @@ class GeminiLiveSessionManager:
             http_options={"api_version": "v1beta"},
         )
         config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
+            system_instruction=self._build_system_instruction(),
             tools=build_gemini_tools(),
         )
 
@@ -530,7 +566,7 @@ class GeminiLiveSessionManager:
         kwargs: dict[str, Any] = {
             "response_modalities": [types.Modality.AUDIO],
             "tools": build_gemini_tools(),
-            "system_instruction": types.Content(parts=[types.Part(text=SYSTEM_INSTRUCTION)]),
+            "system_instruction": types.Content(parts=[types.Part(text=self._build_system_instruction())]),
             "input_audio_transcription": types.AudioTranscriptionConfig(),
             "output_audio_transcription": types.AudioTranscriptionConfig(),
         }

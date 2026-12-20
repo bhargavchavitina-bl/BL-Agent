@@ -18,14 +18,19 @@ export class RingBufferAudioPlayer {
 
   private ensureContext(): void {
     if (!this.audioCtx) {
-      this.audioCtx = new AudioContext({ sampleRate: this.sampleRate });
+      try {
+        this.audioCtx = new AudioContext({ sampleRate: this.sampleRate });
+      } catch {
+        this.audioCtx = new AudioContext();
+      }
       this.scriptNode = this.audioCtx.createScriptProcessor(1024, 0, 1);
       this.scriptNode.onaudioprocess = (event: AudioProcessingEvent) => {
         const out = event.outputBuffer.getChannelData(0);
         const cap = this.ringBuffer.length;
         for (let i = 0; i < out.length; i++) {
           if (this.bufferedSamples > 0) {
-            out[i] = this.ringBuffer[this.readPtr];
+            const sample = this.ringBuffer[this.readPtr];
+            out[i] = Math.max(-1, Math.min(1, sample));
             this.readPtr = (this.readPtr + 1) % cap;
             this.bufferedSamples--;
           } else {
@@ -36,15 +41,53 @@ export class RingBufferAudioPlayer {
       this.scriptNode.connect(this.audioCtx.destination);
     }
     if (this.audioCtx.state === "suspended") {
-      void this.audioCtx.resume();
+      void this.audioCtx.resume().catch(() => {
+        // Browser may require another user gesture
+      });
+    }
+  }
+
+  /**
+   * Unlock and resume the output AudioContext inside a user gesture (e.g. Start Mic click).
+   */
+  async resume(): Promise<void> {
+    this.ensureContext();
+    if (this.audioCtx && this.audioCtx.state === "suspended") {
+      try {
+        await this.audioCtx.resume();
+      } catch {
+        // Ignore if autoplay policy still blocks
+      }
     }
   }
 
   enqueuePcm16(pcm16: Int16Array): void {
     this.ensureContext();
+    const actualRate = this.audioCtx?.sampleRate ?? this.sampleRate;
     const cap = this.ringBuffer.length;
-    for (let i = 0; i < pcm16.length; i++) {
-      this.ringBuffer[this.writePtr] = pcm16[i] / 32768;
+    if (actualRate === this.sampleRate || pcm16.length === 0) {
+      for (let i = 0; i < pcm16.length; i++) {
+        this.ringBuffer[this.writePtr] = Math.max(-1, Math.min(1, pcm16[i] / 32768));
+        this.writePtr = (this.writePtr + 1) % cap;
+        if (this.bufferedSamples < cap) {
+          this.bufferedSamples++;
+        } else {
+          this.readPtr = (this.readPtr + 1) % cap;
+        }
+      }
+      return;
+    }
+
+    // Simple linear resampling when output AudioContext runs at a hardware sample rate (e.g. 48 kHz)
+    const ratio = actualRate / this.sampleRate;
+    const outLen = Math.max(1, Math.round(pcm16.length * ratio));
+    for (let i = 0; i < outLen; i++) {
+      const srcPos = i / ratio;
+      const idx0 = Math.min(pcm16.length - 1, Math.floor(srcPos));
+      const idx1 = Math.min(pcm16.length - 1, idx0 + 1);
+      const frac = srcPos - idx0;
+      const sample = (pcm16[idx0] * (1 - frac) + pcm16[idx1] * frac) / 32768;
+      this.ringBuffer[this.writePtr] = Math.max(-1, Math.min(1, sample));
       this.writePtr = (this.writePtr + 1) % cap;
       if (this.bufferedSamples < cap) {
         this.bufferedSamples++;
