@@ -16,6 +16,9 @@ export interface AgentStoreState {
   mode: AgentMode;
   connected: boolean;
   micActive: boolean;
+  micStreaming: boolean;
+  micMuted: boolean;
+  micWarning: string | null;
   vadSpeaking: boolean;
   audioLevel: number;
   lastAction: string;
@@ -69,6 +72,9 @@ const initialState: AgentStoreState = {
   mode: "IDLE",
   connected: false,
   micActive: false,
+  micStreaming: false,
+  micMuted: false,
+  micWarning: null,
   vadSpeaking: false,
   audioLevel: 0,
   lastAction: "Ready",

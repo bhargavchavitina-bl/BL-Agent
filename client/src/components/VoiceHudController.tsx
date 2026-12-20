@@ -97,7 +97,12 @@ export function VoiceHudController({
           }}
         >
           {BAR_FACTORS.map((factor, idx) => {
-            const energy = state.micActive ? Math.max(0.16, Math.min(1, state.audioLevel * 6 * factor)) : 0.14;
+            // Scale real RMS smoothly so normal speech (RMS ~0.015-0.12) clearly animates
+            const normalizedRms = Math.min(1, Math.sqrt(Math.max(0, state.audioLevel)) * 2.2);
+            const energy =
+              state.micActive && !state.micMuted
+                ? Math.max(0.14, Math.min(1, normalizedRms * (0.6 + 0.55 * factor)))
+                : 0.14;
             return (
               <span
                 key={idx}
@@ -105,8 +110,8 @@ export function VoiceHudController({
                   width: 3,
                   height: `${Math.round(energy * 24)}px`,
                   borderRadius: 2,
-                  background: state.micActive ? dotColor : "#475569",
-                  transition: "height 80ms ease",
+                  background: state.micActive && !state.micMuted ? dotColor : "#475569",
+                  transition: "height 60ms ease",
                 }}
               />
             );
@@ -194,6 +199,9 @@ export function VoiceHudController({
         <div style={{ fontSize: 12, color: "#fcd34d" }}>
           {state.serverWakingMessage}
         </div>
+      )}
+      {state.micActive && state.micWarning && (
+        <div style={{ fontSize: 12, color: "#fcd34d" }}>Mic Notice: {state.micWarning}</div>
       )}
       {state.error && (
         <div style={{ fontSize: 12, color: "#f87171" }}>Error: {state.error}</div>

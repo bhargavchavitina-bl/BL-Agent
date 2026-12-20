@@ -525,9 +525,9 @@ export class OrchestratorWsClient {
     this.sendJson({ type: "STOP_LISTENING" });
   }
 
-  sendAudioPcm(pcm16: Int16Array): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return;
+  sendAudioPcm(pcm16: Int16Array): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || pcm16.length === 0) {
+      return false;
     }
     this.seq++;
     this.ws.send(
@@ -539,6 +539,7 @@ export class OrchestratorWsClient {
         timestamp_ms: Date.now(),
       })
     );
+    return true;
   }
 
   sendTranscript(text: string, isFinal: boolean): void {

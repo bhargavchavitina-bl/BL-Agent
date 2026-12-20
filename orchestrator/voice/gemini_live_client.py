@@ -6,7 +6,10 @@ import asyncio
 import base64
 from dataclasses import dataclass
 import logging
+import math
 import re
+import struct
+import time
 from typing import Any, Awaitable, Callable
 
 from orchestrator.config import DEFAULT_GEMINI_LIVE_MODEL, RETIRED_GEMINI_LIVE_MODELS
@@ -212,6 +215,17 @@ def _parse_go_away_seconds(time_left: Any) -> float:
     return 0.0
 
 
+def _compute_pcm16_rms(pcm_bytes: bytes) -> float:
+    """Compute normalized RMS amplitude (0.0–1.0) of 16-bit signed little-endian mono PCM."""
+    even_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    if even_len <= 0:
+        return 0.0
+    sample_count = even_len // 2
+    samples = struct.unpack(f"<{sample_count}h", pcm_bytes[:even_len])
+    sum_sq = sum((s / 32768.0) ** 2 for s in samples)
+    return math.sqrt(sum_sq / sample_count)
+
+
 class GeminiLiveSessionManager:
     """Manages Gemini Live audio sessions and Gemini Flash text/tool turns."""
 
@@ -254,6 +268,11 @@ class GeminiLiveSessionManager:
         self._last_error_reason: str | None = None
         self._active_turn_task: asyncio.Task[None] | None = None
         self._text_history: list[Any] = []
+        self._audio_sent_since_end = False
+        self._rx_chunks = 0
+        self._rx_bytes = 0
+        self._rx_rms_sum = 0.0
+        self._rx_last_log_at = 0.0
 
     @property
     def has_api_key(self) -> bool:
@@ -304,8 +323,26 @@ class GeminiLiveSessionManager:
         self._runner_task = asyncio.create_task(self._session_loop(), name="gemini-live-session")
         return True
 
+    async def send_audio_stream_end(self) -> bool:
+        """Signal end of mic stream so Gemini Live auto-VAD flushes and completes the active turn."""
+        session = self._session
+        if session is None or not self._audio_sent_since_end:
+            return False
+        self._audio_sent_since_end = False
+        try:
+            await session.send_realtime_input(audio_stream_end=True)
+            logger.info("Sent audio_stream_end=True to Gemini Live")
+            return True
+        except Exception as exc:
+            logger.debug(
+                "Failed sending audio_stream_end to Gemini Live: %s",
+                redact_secrets(str(exc), (self.api_key,)),
+            )
+            return False
+
     async def stop(self) -> None:
-        """Close the Gemini Live session and cancel background tasks."""
+        """Flush audio_stream_end, close the Gemini Live session, and cancel background tasks."""
+        await self.send_audio_stream_end()
         self._running = False
         self._standby_from_inactivity = False
         self._proactive_reconnect = False
@@ -332,6 +369,27 @@ class GeminiLiveSessionManager:
     async def send_audio(self, pcm16_bytes: bytes) -> None:
         if not pcm16_bytes:
             return
+        now = time.monotonic()
+        rms = _compute_pcm16_rms(pcm16_bytes)
+        self._rx_chunks += 1
+        self._rx_bytes += len(pcm16_bytes)
+        self._rx_rms_sum += rms
+        if self._rx_last_log_at == 0.0:
+            self._rx_last_log_at = now
+        elif now - self._rx_last_log_at >= 2.0:
+            avg_rms = self._rx_rms_sum / max(1, self._rx_chunks)
+            logger.info(
+                "Browser audio rx (last %.1fs): chunks=%d bytes=%d avg_rms=%.4f",
+                now - self._rx_last_log_at,
+                self._rx_chunks,
+                self._rx_bytes,
+                avg_rms,
+            )
+            self._rx_chunks = 0
+            self._rx_bytes = 0
+            self._rx_rms_sum = 0.0
+            self._rx_last_log_at = now
+
         if not self._running:
             if self._standby_from_inactivity and self.has_api_key:
                 await self.start()
@@ -570,6 +628,19 @@ class GeminiLiveSessionManager:
             "input_audio_transcription": types.AudioTranscriptionConfig(),
             "output_audio_transcription": types.AudioTranscriptionConfig(),
         }
+        if hasattr(types, "RealtimeInputConfig") and hasattr(types, "AutomaticActivityDetection"):
+            vad_kwargs: dict[str, Any] = {
+                "disabled": False,
+                "prefix_padding_ms": 100,
+                "silence_duration_ms": 600,
+            }
+            if hasattr(types, "StartSensitivity"):
+                vad_kwargs["start_of_speech_sensitivity"] = types.StartSensitivity.START_SENSITIVITY_HIGH
+            if hasattr(types, "EndSensitivity"):
+                vad_kwargs["end_of_speech_sensitivity"] = types.EndSensitivity.END_SENSITIVITY_HIGH
+            kwargs["realtime_input_config"] = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(**vad_kwargs)
+            )
         if resumption_cfg is not None:
             kwargs["session_resumption"] = resumption_cfg
         # Omit thinking_config / thinking_level to keep default turnComplete & function calling compatible
@@ -611,6 +682,7 @@ class GeminiLiveSessionManager:
                     logger.info("Gemini Live resuming session cleanly after GoAway notice")
                     continue
                 # Clean stream completion without GoAway or running=False -> enter standby cleanly
+                logger.info("Gemini Live stream closed cleanly (model=%s); entering standby", self.model)
                 self._standby_from_inactivity = True
                 self._running = False
                 await self.emit_status("standby", gemini_reason="idle close", model=self.model)
@@ -684,12 +756,20 @@ class GeminiLiveSessionManager:
         from google.genai import types
 
         while self._running and not self._proactive_reconnect:
-            pcm = await self._audio_queue.get()
+            try:
+                pcm = await asyncio.wait_for(self._audio_queue.get(), timeout=1.1)
+            except asyncio.TimeoutError:
+                if self._audio_sent_since_end:
+                    self._audio_sent_since_end = False
+                    await session.send_realtime_input(audio_stream_end=True)
+                    logger.info("Sent audio_stream_end=True after >1s audio pause")
+                continue
             if self.interrupt_bus.is_aborted():
                 continue
             await session.send_realtime_input(
                 audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000")
             )
+            self._audio_sent_since_end = True
 
     async def _receive_loop(self, session: Any) -> None:
         async for response in session.receive():
@@ -723,6 +803,7 @@ class GeminiLiveSessionManager:
                 if in_tx and getattr(in_tx, "text", None):
                     user_text = str(in_tx.text).strip()
                     if user_text:
+                        logger.info("Gemini input_transcription: %r", user_text)
                         await self.emit(
                             OutboundMessage(
                                 type=ServerMessageType.TRANSCRIPT.value,
@@ -734,24 +815,37 @@ class GeminiLiveSessionManager:
                         self.permission_gate.try_resolve_by_voice(user_text)
 
                 out_tx = getattr(server_content, "output_transcription", None)
+                out_tx_text = ""
                 if out_tx and getattr(out_tx, "text", None) and not self.interrupt_bus.is_aborted():
-                    await self.emit(
-                        OutboundMessage(
-                            type=ServerMessageType.TRANSCRIPT.value,
-                            speaker="assistant",
-                            text=str(out_tx.text).strip(),
-                            is_final=True,
+                    out_tx_text = str(out_tx.text).strip()
+                    if out_tx_text:
+                        logger.info("Gemini output_transcription: %r", out_tx_text)
+                        await self.emit(
+                            OutboundMessage(
+                                type=ServerMessageType.TRANSCRIPT.value,
+                                speaker="assistant",
+                                text=out_tx_text,
+                                is_final=True,
+                            )
                         )
-                    )
 
                 model_turn = getattr(server_content, "model_turn", None)
+                turn_had_content = bool(out_tx_text)
                 if model_turn is not None and not self.interrupt_bus.is_aborted():
+                    model_audio_bytes = 0
+                    model_text_parts: list[str] = []
                     for part in getattr(model_turn, "parts", []) or []:
                         inline = getattr(part, "inline_data", None)
                         if inline is not None and getattr(inline, "data", None):
                             mime = getattr(inline, "mime_type", "") or ""
                             if "audio" in mime and not self.interrupt_bus.is_aborted():
                                 data_bytes = inline.data
+                                model_audio_bytes += (
+                                    len(data_bytes)
+                                    if isinstance(data_bytes, (bytes, bytearray))
+                                    else len(str(data_bytes))
+                                )
+                                turn_had_content = True
                                 b64 = (
                                     base64.b64encode(data_bytes).decode("ascii")
                                     if isinstance(data_bytes, (bytes, bytearray))
@@ -765,6 +859,8 @@ class GeminiLiveSessionManager:
                                 )
                         text_part = getattr(part, "text", None)
                         if text_part and not self.interrupt_bus.is_aborted():
+                            turn_had_content = True
+                            model_text_parts.append(str(text_part))
                             await self.emit(
                                 OutboundMessage(
                                     type=ServerMessageType.TRANSCRIPT.value,
@@ -773,6 +869,18 @@ class GeminiLiveSessionManager:
                                     is_final=True,
                                 )
                             )
+                    if model_audio_bytes or model_text_parts:
+                        logger.info(
+                            "Gemini model_turn: text_parts=%d audio_bytes=%d",
+                            len(model_text_parts),
+                            model_audio_bytes,
+                        )
+
+                if getattr(server_content, "turn_complete", False) and not turn_had_content:
+                    logger.info(
+                        "Gemini turn_complete received with no model_turn/output_transcription (reason=%s)",
+                        getattr(server_content, "turn_complete_reason", None),
+                    )
 
             tool_call = getattr(response, "tool_call", None)
             if tool_call is not None and not self.interrupt_bus.is_aborted():
@@ -786,6 +894,7 @@ class GeminiLiveSessionManager:
                     for fc in fn_calls
                 ]
                 if requests:
+                    logger.info("Gemini tool_call: %s", [r.name for r in requests])
                     self._active_turn_task = self.interrupt_bus.register_task(
                         asyncio.create_task(self.handle_tool_calls(session, requests))
                     )

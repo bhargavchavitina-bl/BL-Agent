@@ -1831,6 +1831,130 @@ async def test_recent_context_same_tab_reuse_and_live_context_injection() -> Non
     assert remaining == ["first", "keep"]
 
 
+@pytest.mark.asyncio
+async def test_live_audio_uses_realtime_input_audio_transcription_and_stream_end(caplog: Any) -> None:
+    """Confirm PCM uses realtimeInput.audio (never mediaChunks), logs transcripts, and sends audio_stream_end on Stop Mic."""
+    import logging
+    from contextlib import asynccontextmanager
+    from orchestrator.core.event_types import ServerMessageType
+    from orchestrator.voice.gemini_live_client import _compute_pcm16_rms
+
+    bus = InterruptBus()
+    sm = AgentStateMachine(AgentMode.LISTENING)
+    gate = PermissionGate(bus, sm)
+    indexer = AppIndexer()
+    executor = UniversalExecutor(bus, sm, indexer, gate, platform=FakeOSPlatform())
+    dispatcher = ToolDispatcher(bus, sm, executor)
+
+    secret_key = "AIzaSyFakeAudioProtocolTestKey999999"
+    emitted: list[OutboundMessage] = []
+    realtime_calls: list[dict[str, Any]] = []
+    audio_arrived = asyncio.Event()
+    stop_event = asyncio.Event()
+
+    async def collect_emit(msg: OutboundMessage) -> None:
+        emitted.append(msg)
+
+    class _FakeLiveAudioSession:
+        async def send_client_content(self, **_kwargs: Any) -> None:
+            pass
+
+        async def send_realtime_input(self, **kwargs: Any) -> None:
+            realtime_calls.append(kwargs)
+            if "audio" in kwargs:
+                audio_arrived.set()
+            if kwargs.get("audio_stream_end") is True:
+                stop_event.set()
+
+        async def receive(self) -> Any:
+            await audio_arrived.wait()
+            yield type(
+                "Resp",
+                (),
+                {
+                    "session_resumption_update": None,
+                    "go_away": None,
+                    "tool_call": None,
+                    "server_content": type(
+                        "SC",
+                        (),
+                        {
+                            "interrupted": False,
+                            "input_transcription": type("InTx", (), {"text": "open youtube"})(),
+                            "output_transcription": None,
+                            "model_turn": None,
+                            "turn_complete": True,
+                            "turn_complete_reason": "NO_OUTPUT",
+                        },
+                    )(),
+                },
+            )()
+            await stop_event.wait()
+
+    class _FakeLiveCtx:
+        @asynccontextmanager
+        async def connect(self, *, model: str, config: Any) -> Any:
+            yield _FakeLiveAudioSession()
+
+    gm = GeminiLiveClient(
+        api_key=secret_key,
+        model="gemini-4-live",
+        interrupt_bus=bus,
+        state_machine=sm,
+        pipeline=dispatcher,
+        permission_gate=gate,
+        emit=collect_emit,
+    )
+
+    cfg = gm._build_live_config()
+    assert cfg.input_audio_transcription is not None
+    assert cfg.realtime_input_config is not None
+    vad_cfg = cfg.realtime_input_config.automatic_activity_detection
+    assert vad_cfg is not None
+    assert vad_cfg.disabled is False
+    assert "LOW" not in str(vad_cfg.start_of_speech_sensitivity)
+
+    pcm_chunk = b"\x00\x20" * 1600  # 100 ms at 16 kHz mono Int16 LE (~0.25 RMS)
+    assert _compute_pcm16_rms(pcm_chunk) > 0.2
+
+    with caplog.at_level(logging.INFO):
+        gm._build_client = lambda: type("FakeClient", (), {"aio": type("Aio", (), {"live": _FakeLiveCtx()})()})()  # type: ignore[method-assign]
+        await gm.start()
+        for _ in range(40):
+            if gm.is_connected:
+                break
+            await asyncio.sleep(0.01)
+
+        await gm.send_audio(pcm_chunk)
+        await asyncio.wait_for(audio_arrived.wait(), timeout=2.0)
+
+        # Wait briefly for input_transcription to be emitted to the frontend
+        for _ in range(40):
+            if any(m.type == ServerMessageType.TRANSCRIPT.value and m.speaker == "user" for m in emitted):
+                break
+            await asyncio.sleep(0.01)
+
+        # Clicking Stop Mic calls gm.stop() which emits audio_stream_end=True
+        await gm.stop()
+
+    audio_calls = [c for c in realtime_calls if "audio" in c]
+    assert len(audio_calls) == 1
+    assert all("media" not in c and "media_chunks" not in c and "mediaChunks" not in c for c in realtime_calls)
+    blob = audio_calls[0]["audio"]
+    assert blob.mime_type == "audio/pcm;rate=16000"
+    assert bytes(blob.data) == pcm_chunk
+
+    stream_end_calls = [c for c in realtime_calls if c.get("audio_stream_end") is True]
+    assert len(stream_end_calls) == 1
+
+    user_tx = [m for m in emitted if m.type == ServerMessageType.TRANSCRIPT.value and m.speaker == "user"]
+    assert len(user_tx) == 1 and user_tx[0].text == "open youtube"
+
+    assert "open youtube" in caplog.text
+    assert "turn_complete received with no model_turn/output_transcription" in caplog.text
+    assert secret_key not in caplog.text
+
+
 
 
 

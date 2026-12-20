@@ -201,8 +201,23 @@ export function TelemetryBar({
           />
           <StatusChip
             label="Mic"
-            value={state.micActive ? "Streaming 16kHz" : "Muted"}
-            tone={state.micActive ? "green" : "slate"}
+            value={
+              !state.micActive
+                ? "Muted"
+                : state.micMuted
+                  ? "Muted by OS"
+                  : state.micStreaming
+                    ? "Streaming 16kHz"
+                    : "Waiting audio..."
+            }
+            tone={
+              !state.micActive
+                ? "slate"
+                : state.micMuted || !state.micStreaming
+                  ? "amber"
+                  : "green"
+            }
+            title={state.micWarning ?? undefined}
           />
           <StatusChip
             label={bridgeChipTitle}

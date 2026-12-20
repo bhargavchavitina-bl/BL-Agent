@@ -45,6 +45,8 @@ export function App() {
   const spotterRef = useRef<StopKeywordSpotter | null>(null);
   const playerRef = useRef<RingBufferAudioPlayer | null>(null);
   const micActiveRef = useRef(false);
+  const lastNonZeroRmsAtRef = useRef(0);
+  const silenceWarnedRef = useRef(false);
   const autoPromptedRef = useRef(false);
   const bootstrapRef = useRef<BootstrapSessionData | null>(null);
   const bootstrapInFlightRef = useRef<Promise<BootstrapSessionData | null> | null>(null);
@@ -74,22 +76,71 @@ export function App() {
     spotterRef.current = spotter;
 
     const mic = new MicStream(
-      (pcm16, float32) => {
+      (_pcm16, float32) => {
         spotter.processAudioFrame(float32);
         const decision = vad.processFrame(float32);
-        agentStore.setState({ audioLevel: decision.rms });
-        // Stream 16kHz PCM continuously while mic is explicitly active so Gemini Live never drops speech
         if (micActiveRef.current) {
-          ws.sendAudioPcm(pcm16);
+          agentStore.setState({ audioLevel: decision.rms });
+          const now = Date.now();
+          if (decision.rms >= 0.002) {
+            lastNonZeroRmsAtRef.current = now;
+            if (silenceWarnedRef.current) {
+              silenceWarnedRef.current = false;
+              agentStore.setState({ micWarning: null });
+            }
+          } else if (
+            lastNonZeroRmsAtRef.current > 0 &&
+            now - lastNonZeroRmsAtRef.current >= 3000 &&
+            !silenceWarnedRef.current &&
+            !agentStore.getState().micMuted
+          ) {
+            silenceWarnedRef.current = true;
+            const warning =
+              "Audio input has been silent for 3s — check that the right microphone is selected and not muted.";
+            agentStore.setState({ micWarning: warning });
+            agentStore.appendTranscript({
+              speaker: "system",
+              text: warning,
+              timestampMs: now,
+            });
+          }
         }
       },
       {
+        onPcmChunk: (pcm16Chunk) => {
+          // Send ~100ms 16kHz mono Int16 LE PCM batches only while mic is live
+          if (micActiveRef.current && pcm16Chunk.length > 0) {
+            const sent = ws.sendAudioPcm(pcm16Chunk);
+            const cur = agentStore.getState();
+            if (cur.micStreaming !== sent) {
+              agentStore.setState({ micStreaming: sent });
+            }
+          }
+        },
+        onTrackMuteChange: (muted) => {
+          agentStore.setState({
+            micMuted: muted,
+            ...(muted
+              ? {
+                  micStreaming: false,
+                  audioLevel: 0,
+                  micWarning:
+                    "Microphone track is muted by your OS or headset. Unmute it to resume voice capture.",
+                }
+              : { micWarning: null }),
+          });
+        },
         onTrackEnded: (reason) => {
           micActiveRef.current = false;
+          silenceWarnedRef.current = false;
+          lastNonZeroRmsAtRef.current = 0;
           spotter.stop();
           ws.sendStopListening();
           agentStore.setState({
             micActive: false,
+            micStreaming: false,
+            micMuted: false,
+            micWarning: null,
             vadSpeaking: false,
             audioLevel: 0,
             mode: "IDLE",
@@ -128,11 +179,16 @@ export function App() {
 
     if (micActiveRef.current) {
       micActiveRef.current = false;
+      silenceWarnedRef.current = false;
+      lastNonZeroRmsAtRef.current = 0;
       spotterRef.current.stop();
       await micRef.current.stop();
       wsRef.current.sendStopListening();
       agentStore.setState({
         micActive: false,
+        micStreaming: false,
+        micMuted: false,
+        micWarning: null,
         vadSpeaking: false,
         audioLevel: 0,
         mode: "IDLE",
@@ -145,20 +201,32 @@ export function App() {
       void playerRef.current?.resume();
       await micRef.current.start();
       micActiveRef.current = true;
+      silenceWarnedRef.current = false;
+      lastNonZeroRmsAtRef.current = Date.now();
       spotterRef.current.start();
       wsRef.current.connect();
       wsRef.current.sendStartListening();
       agentStore.setState({
         micActive: true,
+        micStreaming: false,
+        micMuted: micRef.current.isTrackMuted,
+        micWarning: micRef.current.isTrackMuted
+          ? "Microphone track is muted by your OS or headset. Unmute it to resume voice capture."
+          : null,
         error: null,
         mode: "LISTENING",
         lastAction: "Listening...",
       });
     } catch (err) {
       micActiveRef.current = false;
+      silenceWarnedRef.current = false;
+      lastNonZeroRmsAtRef.current = 0;
       const message = err instanceof Error ? err.message : "Microphone access denied";
       agentStore.setState({
         micActive: false,
+        micStreaming: false,
+        micMuted: false,
+        micWarning: null,
         vadSpeaking: false,
         audioLevel: 0,
         mode: "IDLE",

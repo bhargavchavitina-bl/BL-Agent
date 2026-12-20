@@ -103,7 +103,11 @@ export class RingBufferAudioPlayer {
     for (let i = 0; i < binary.length; i++) {
       bytes[i] = binary.charCodeAt(i);
     }
-    const pcm16 = new Int16Array(bytes.buffer);
+    const evenLength = bytes.byteLength - (bytes.byteLength % 2);
+    if (evenLength <= 0) {
+      return;
+    }
+    const pcm16 = new Int16Array(bytes.buffer, 0, evenLength / 2);
     this.enqueuePcm16(pcm16);
   }
 
