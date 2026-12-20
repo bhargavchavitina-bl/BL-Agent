@@ -106,6 +106,7 @@ export class RingBufferAudioPlayer {
   private pendingSampleCount = 0;
   private nextPlayTime = 0;
   private sampleRate: number;
+  private currentTurnId: number | null = null;
   private isPrimed = false;
   private speaking = false;
   private speakingTailTimer: number | null = null;
@@ -255,7 +256,34 @@ export class RingBufferAudioPlayer {
     };
   }
 
-  enqueueSamples(samples: Float32Array, mimeOrRate?: string | number | null): void {
+  private acceptTurnId(turnId?: number | null): boolean {
+    if (turnId === undefined || turnId === null) {
+      return true;
+    }
+    if (this.currentTurnId !== null && turnId < this.currentTurnId) {
+      // Drop late audio chunks belonging to an older/interrupted turn
+      return false;
+    }
+    if (this.currentTurnId !== null && turnId > this.currentTurnId) {
+      // Immediately fade out and stop previous turn sources before playing the new turn
+      this.flush();
+    }
+    this.currentTurnId = turnId;
+    return true;
+  }
+
+  get activeTurnId(): number | null {
+    return this.currentTurnId;
+  }
+
+  enqueueSamples(
+    samples: Float32Array,
+    mimeOrRate?: string | number | null,
+    turnId?: number | null
+  ): void {
+    if (!this.acceptTurnId(turnId)) {
+      return;
+    }
     const nextRate = parsePcmSampleRate(mimeOrRate, this.sampleRate);
     if (nextRate !== this.sampleRate) {
       if (this.pendingSampleCount > 0) {
@@ -283,23 +311,45 @@ export class RingBufferAudioPlayer {
     this.scheduleSamples(this.drainPendingSamples());
   }
 
-  enqueuePcm16(pcm16: Int16Array, mimeOrRate?: string | number | null): void {
+  enqueuePcm16(
+    pcm16: Int16Array,
+    mimeOrRate?: string | number | null,
+    turnId?: number | null
+  ): void {
+    if (!this.acceptTurnId(turnId)) {
+      return;
+    }
     const bytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
     const decoded = this.decoder.pushBytes(bytes);
-    this.enqueueSamples(decoded, mimeOrRate);
+    this.enqueueSamples(decoded, mimeOrRate, turnId);
   }
 
-  enqueueBase64Pcm16(base64Pcm: string, mimeOrRate?: string | number | null): void {
+  enqueueBase64Pcm16(
+    base64Pcm: string,
+    mimeOrRate?: string | number | null,
+    turnId?: number | null
+  ): void {
+    if (!this.acceptTurnId(turnId)) {
+      return;
+    }
     const bytes = decodeBase64ToBytes(base64Pcm);
     const decoded = this.decoder.pushBytes(bytes);
-    this.enqueueSamples(decoded, mimeOrRate);
+    this.enqueueSamples(decoded, mimeOrRate, turnId);
   }
 
   /**
    * Flush any tail samples still held in the jitter pre-buffer on turn_complete
    * and emit a single concise console.debug summary.
    */
-  finishTurn(): void {
+  finishTurn(turnId?: number | null): void {
+    if (
+      turnId !== undefined &&
+      turnId !== null &&
+      this.currentTurnId !== null &&
+      turnId < this.currentTurnId
+    ) {
+      return;
+    }
     if (this.pendingSampleCount > 0) {
       this.isPrimed = true;
       this.scheduleSamples(this.drainPendingSamples());

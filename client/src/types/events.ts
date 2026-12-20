@@ -18,6 +18,7 @@ export interface TranscriptEntry {
   speaker: "user" | "assistant" | "system";
   text: string;
   timestampMs: number;
+  turnId?: number;
   actionType?: "connect_desktop" | "open_url";
   actionLabel?: string;
   actionUrl?: string;
@@ -95,6 +96,7 @@ export interface ServerEnvelope {
   is_final?: boolean;
   audio_b64?: string;
   sample_rate?: number;
+  turn_id?: number;
   workflow_id?: string;
   goal?: string;
   step_index?: number;

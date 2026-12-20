@@ -141,6 +141,34 @@ class AgentStore {
             )
         )
       : this.state.transcripts;
+
+    // Merge consecutive streaming assistant fragments from the same turn_id into one bubble
+    const last = baseList[baseList.length - 1];
+    if (
+      entry.speaker === "assistant" &&
+      entry.turnId !== undefined &&
+      last &&
+      last.speaker === "assistant" &&
+      last.turnId === entry.turnId
+    ) {
+      const incoming = entry.text.trim();
+      if (!incoming) return;
+      const existing = last.text.trimEnd();
+      const needsSpace =
+        existing.length > 0 &&
+        !/^[,.;:!?\])]/.test(incoming) &&
+        !/[\s(\["'-]$/.test(existing);
+      const merged: TranscriptEntry = {
+        ...last,
+        text: existing.endsWith(incoming)
+          ? existing
+          : `${existing}${needsSpace ? " " : ""}${incoming}`,
+        timestampMs: entry.timestampMs,
+      };
+      this.setState({ transcripts: [...baseList.slice(0, -1), merged] });
+      return;
+    }
+
     const next = [...baseList.slice(-49), { ...entry, id }];
     this.setState({ transcripts: next });
   }

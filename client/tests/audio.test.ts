@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Pcm16StreamDecoder, parsePcmSampleRate } from "../src/audio/audioPlayer.ts";
-import { SilenceGuard } from "../src/audio/silenceGuard.ts";
+import { Pcm16StreamDecoder, RingBufferAudioPlayer, parsePcmSampleRate } from "../src/audio/audioPlayer.ts";
+import { SilenceGuard, shouldForwardMicChunk, shouldUseSpeechSynthesis } from "../src/audio/silenceGuard.ts";
 
 test("SilenceGuard stays quiet at 3s, during playback + grace, and fires once at >=13s near zero", () => {
   const guard = new SilenceGuard({
@@ -151,4 +151,108 @@ test("Pcm16StreamDecoder preserves odd leftover byte across chunks without corru
   assert.equal(parsePcmSampleRate("audio/pcm;rate=24000"), 24000);
   assert.equal(parsePcmSampleRate(16000), 16000);
   assert.equal(parsePcmSampleRate(undefined, 24000), 24000);
+});
+
+test("speechSynthesis cannot overlap Live audio, mic gates during playback, and stale turn_id is dropped", () => {
+  // 1. Single voice path: speechSynthesis disabled when Live session, native audio, turn_id, or raw error
+  assert.equal(
+    shouldUseSpeechSynthesis({
+      speaker: "assistant",
+      text: "Hello!",
+      liveSessionActive: true,
+      nativeAudioActive: false,
+      hasTurnId: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldUseSpeechSynthesis({
+      speaker: "assistant",
+      text: "Hello!",
+      liveSessionActive: false,
+      nativeAudioActive: true,
+      hasTurnId: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldUseSpeechSynthesis({
+      speaker: "assistant",
+      text: "Hello!",
+      liveSessionActive: false,
+      nativeAudioActive: false,
+      hasTurnId: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldUseSpeechSynthesis({
+      speaker: "assistant",
+      text: "Gemini API error (400 INVALID_ARGUMENT)",
+      liveSessionActive: false,
+      nativeAudioActive: false,
+      hasTurnId: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldUseSpeechSynthesis({
+      speaker: "assistant",
+      text: "Here is your answer.",
+      liveSessionActive: false,
+      nativeAudioActive: false,
+      hasTurnId: false,
+    }),
+    true
+  );
+
+  // 2. Half-duplex mic gating (default allowBargeIn=false) blocks during speaking + 500 ms tail
+  assert.equal(
+    shouldForwardMicChunk({
+      allowBargeIn: false,
+      isAssistantSpeaking: true,
+      lastSpeakingEndedAtMs: 0,
+      nowMs: 5000,
+    }),
+    false
+  );
+  assert.equal(
+    shouldForwardMicChunk({
+      allowBargeIn: false,
+      isAssistantSpeaking: false,
+      lastSpeakingEndedAtMs: 5000,
+      nowMs: 5300,
+    }),
+    false
+  );
+  assert.equal(
+    shouldForwardMicChunk({
+      allowBargeIn: false,
+      isAssistantSpeaking: false,
+      lastSpeakingEndedAtMs: 5000,
+      nowMs: 5500,
+    }),
+    true
+  );
+  assert.equal(
+    shouldForwardMicChunk({
+      allowBargeIn: true,
+      isAssistantSpeaking: true,
+      lastSpeakingEndedAtMs: 5000,
+      nowMs: 5100,
+    }),
+    true
+  );
+
+  // 3. Stale turn_id chunks are dropped and newer turn_id replaces activeTurnId
+  const player = new RingBufferAudioPlayer(24000);
+  player.enqueueSamples(new Float32Array([0.1, 0.2]), 24000, 2);
+  assert.equal(player.activeTurnId, 2);
+  player.enqueueSamples(new Float32Array([0.5, 0.6]), 24000, 1); // stale -> dropped
+  assert.equal(player.activeTurnId, 2);
+  player.enqueueSamples(new Float32Array([0.3, 0.4]), 24000, 3); // newer -> replaces
+  assert.equal(player.activeTurnId, 3);
+  player.finishTurn(2); // stale finishTurn -> ignored
+  assert.equal(player.activeTurnId, 3);
+  player.flush();
 });

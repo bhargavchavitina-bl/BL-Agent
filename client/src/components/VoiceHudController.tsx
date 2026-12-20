@@ -3,6 +3,8 @@ import type { AgentMode, AgentStoreState } from "../state/agentStore";
 
 interface VoiceHudControllerProps {
   state: AgentStoreState;
+  allowBargeIn: boolean;
+  onToggleAllowBargeIn: (next: boolean) => void;
   onToggleMic: () => void;
   onStop: () => void;
   onSendCommand: (text: string) => void;
@@ -21,6 +23,8 @@ const BAR_FACTORS = [0.4, 0.75, 1.0, 0.65, 0.9, 0.55, 0.85, 0.5, 0.95, 0.7, 0.45
 
 export function VoiceHudController({
   state,
+  allowBargeIn,
+  onToggleAllowBargeIn,
   onToggleMic,
   onStop,
   onSendCommand,
@@ -118,12 +122,32 @@ export function VoiceHudController({
           })}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
           {state.lastStopLatencyMs !== null && (
             <span style={{ fontSize: 12, color: "#fca5a5" }}>
               Stop: {state.lastStopLatencyMs.toFixed(1)} ms
             </span>
           )}
+          <label
+            title="Keep OFF on speakers to prevent echo/self-interruption; enable only with headphones."
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 5,
+              fontSize: 11,
+              color: "#94a3b8",
+              cursor: "pointer",
+              userSelect: "none",
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={allowBargeIn}
+              onChange={(e) => onToggleAllowBargeIn(e.target.checked)}
+              style={{ cursor: "pointer", accentColor: "#3b82f6" }}
+            />
+            Allow barge-in (headphones)
+          </label>
           <button
             type="button"
             onClick={onToggleMic}

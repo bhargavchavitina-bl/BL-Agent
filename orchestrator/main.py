@@ -270,7 +270,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         OutboundMessage(
                             type=ServerMessageType.TRANSCRIPT.value,
                             speaker="assistant",
-                            text=f"Gemini API could not process that request ({gemini_err}). Click the Gemini Live badge above to update your API key.",
+                            text=gemini_err,
                         )
                     )
                 else:

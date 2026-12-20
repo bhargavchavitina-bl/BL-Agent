@@ -1,4 +1,5 @@
 import { RingBufferAudioPlayer } from "../audio/audioPlayer";
+import { shouldUseSpeechSynthesis } from "../audio/silenceGuard";
 import { APP_NAME, DESKTOP_SEEN_KEY } from "../config/appBrand";
 import { agentStore } from "../state/agentStore";
 import type { CapabilitiesState, GuardrailRule, ServerEnvelope } from "../types/events";
@@ -133,6 +134,16 @@ export class OrchestratorWsClient {
     };
   }
 
+  private cancelBrowserSpeech(): void {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore in headless environments
+      }
+    }
+  }
+
   private openExternalWithFallback(url: string, detail?: string): void {
     const label = formatSiteLabelFromUrl(url);
     let blocked = false;
@@ -228,8 +239,13 @@ export class OrchestratorWsClient {
       case "TTS_AUDIO":
         if (msg.audio_b64) {
           this.lastTtsAudioAtMs = Date.now();
+          this.cancelBrowserSpeech();
           try {
-            this.audioPlayer.enqueueBase64Pcm16(msg.audio_b64, msg.sample_rate);
+            this.audioPlayer.enqueueBase64Pcm16(
+              msg.audio_b64,
+              msg.sample_rate,
+              msg.turn_id
+            );
           } catch {
             // Ignore malformed PCM frames without breaking session
           }
@@ -237,14 +253,12 @@ export class OrchestratorWsClient {
         break;
 
       case "TTS_TURN_COMPLETE":
-        this.audioPlayer.finishTurn();
+        this.audioPlayer.finishTurn(msg.turn_id);
         break;
 
       case "TTS_FLUSH":
         this.audioPlayer.flush();
-        if (typeof window !== "undefined" && "speechSynthesis" in window) {
-          window.speechSynthesis.cancel();
-        }
+        this.cancelBrowserSpeech();
         break;
 
       case "TRANSCRIPT":
@@ -254,15 +268,24 @@ export class OrchestratorWsClient {
             speaker,
             text: msg.text,
             timestampMs: msg.timestamp_ms ?? Date.now(),
+            turnId: msg.turn_id,
             actionType: msg.action_type,
             actionLabel: msg.action_label,
             actionUrl: msg.action_url,
           });
+          const geminiState = agentStore.getState().telemetry.geminiLive;
+          const liveSessionActive =
+            geminiState === "connected" && agentStore.getState().micActive;
           const nativeAudioActive =
-            this.audioPlayer.isSpeaking || Date.now() - this.lastTtsAudioAtMs < 1500;
+            this.audioPlayer.isSpeaking || Date.now() - this.lastTtsAudioAtMs < 2000;
           if (
-            speaker === "assistant" &&
-            !nativeAudioActive &&
+            shouldUseSpeechSynthesis({
+              speaker,
+              text: msg.text,
+              liveSessionActive,
+              nativeAudioActive,
+              hasTurnId: msg.turn_id !== undefined && msg.turn_id !== null,
+            }) &&
             typeof window !== "undefined" &&
             "speechSynthesis" in window
           ) {
@@ -527,6 +550,8 @@ export class OrchestratorWsClient {
   }
 
   sendStopListening(): void {
+    this.audioPlayer.flush();
+    this.cancelBrowserSpeech();
     this.sendJson({ type: "STOP_LISTENING" });
   }
 

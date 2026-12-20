@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RingBufferAudioPlayer } from "./audio/audioPlayer";
 import { MicStream } from "./audio/micStream";
-import { SilenceGuard } from "./audio/silenceGuard";
+import { SilenceGuard, shouldForwardMicChunk } from "./audio/silenceGuard";
 import { StopKeywordSpotter } from "./audio/stopKeywordSpotter";
 import { VadDetector } from "./audio/vadDetector";
 import { CapabilitiesDeck } from "./components/CapabilitiesDeck";
@@ -41,11 +41,14 @@ export function App() {
   const [bootstrapSession, setBootstrapSession] = useState<BootstrapSessionData | null>(null);
   const [loadingBootstrap, setLoadingBootstrap] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+  const [allowBargeIn, setAllowBargeIn] = useState(false);
   const wsRef = useRef<OrchestratorWsClient | null>(null);
   const micRef = useRef<MicStream | null>(null);
   const spotterRef = useRef<StopKeywordSpotter | null>(null);
   const playerRef = useRef<RingBufferAudioPlayer | null>(null);
   const micActiveRef = useRef(false);
+  const allowBargeInRef = useRef(false);
+  const lastSpeakingEndedAtMsRef = useRef(0);
   const smoothedRmsRef = useRef(0);
   const silenceGuardRef = useRef(new SilenceGuard());
   const autoPromptedRef = useRef(false);
@@ -60,6 +63,8 @@ export function App() {
         if (agentStore.getState().micWarning) {
           agentStore.setState({ micWarning: null });
         }
+      } else {
+        lastSpeakingEndedAtMsRef.current = Date.now();
       }
     });
     const ws = new OrchestratorWsClient(WS_URL, player);
@@ -78,6 +83,18 @@ export function App() {
       },
       {
         onInterimTranscript: (text, isFinal) => {
+          // Half-duplex gate: ignore speaker echo transcripts while assistant speaks (+500 ms tail)
+          if (
+            !shouldForwardMicChunk({
+              allowBargeIn: allowBargeInRef.current,
+              isAssistantSpeaking: player.isSpeaking,
+              lastSpeakingEndedAtMs: lastSpeakingEndedAtMsRef.current,
+              nowMs: Date.now(),
+              tailGraceMs: 500,
+            })
+          ) {
+            return;
+          }
           silenceGuardRef.current.noteUserActivity(Date.now());
           ws.sendTranscript(text, isFinal);
         },
@@ -118,12 +135,25 @@ export function App() {
       {
         onPcmChunk: (pcm16Chunk) => {
           // Send ~100ms 16kHz mono Int16 LE PCM batches only while mic is live
-          if (micActiveRef.current && pcm16Chunk.length > 0) {
-            const sent = ws.sendAudioPcm(pcm16Chunk);
-            const cur = agentStore.getState();
-            if (cur.micStreaming !== sent) {
-              agentStore.setState({ micStreaming: sent });
-            }
+          // and allowed by the half-duplex echo gate (unless barge-in is enabled)
+          if (!micActiveRef.current || pcm16Chunk.length === 0) {
+            return;
+          }
+          if (
+            !shouldForwardMicChunk({
+              allowBargeIn: allowBargeInRef.current,
+              isAssistantSpeaking: player.isSpeaking,
+              lastSpeakingEndedAtMs: lastSpeakingEndedAtMsRef.current,
+              nowMs: Date.now(),
+              tailGraceMs: 500,
+            })
+          ) {
+            return;
+          }
+          const sent = ws.sendAudioPcm(pcm16Chunk);
+          const cur = agentStore.getState();
+          if (cur.micStreaming !== sent) {
+            agentStore.setState({ micStreaming: sent });
           }
         },
         onTrackMuteChange: (muted) => {
@@ -252,6 +282,11 @@ export function App() {
         timestampMs: Date.now(),
       });
     }
+  };
+
+  const handleToggleAllowBargeIn = (next: boolean) => {
+    allowBargeInRef.current = next;
+    setAllowBargeIn(next);
   };
 
   const handleStop = () => {
@@ -539,6 +574,8 @@ export function App() {
         {/* Section 2: Voice HUD Controller */}
         <VoiceHudController
           state={state}
+          allowBargeIn={allowBargeIn}
+          onToggleAllowBargeIn={handleToggleAllowBargeIn}
           onToggleMic={() => void toggleMic()}
           onStop={handleStop}
           onSendCommand={handleSendCommand}

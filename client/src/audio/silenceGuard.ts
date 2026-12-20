@@ -135,3 +135,55 @@ export class SilenceGuard {
     };
   }
 }
+
+export interface MicGateInput {
+  allowBargeIn: boolean;
+  isAssistantSpeaking: boolean;
+  lastSpeakingEndedAtMs: number;
+  nowMs: number;
+  tailGraceMs?: number;
+}
+
+/**
+ * Half-duplex mic gate: when allowBargeIn is false (default for speakers),
+ * suppress outbound mic PCM while the assistant speaks plus a ~500 ms tail grace period.
+ */
+export function shouldForwardMicChunk(input: MicGateInput): boolean {
+  if (input.allowBargeIn) {
+    return true;
+  }
+  if (input.isAssistantSpeaking) {
+    return false;
+  }
+  const graceMs = input.tailGraceMs ?? 500;
+  if (
+    input.lastSpeakingEndedAtMs > 0 &&
+    input.nowMs - input.lastSpeakingEndedAtMs < graceMs
+  ) {
+    return false;
+  }
+  return true;
+}
+
+const RAW_API_ERROR_RE =
+  /\b(invalid_argument|400\s+invalid|401\s|403\s|429\s|500\s|503\s|traceback|exception|gemini api error|function response turn)\b|\{"|\{'/i;
+
+export interface SpeechSynthesisGateInput {
+  speaker: "user" | "assistant" | "system";
+  text: string;
+  liveSessionActive: boolean;
+  nativeAudioActive: boolean;
+  hasTurnId: boolean;
+}
+
+/**
+ * Strictly enforce a single audio output path: never speak via window.speechSynthesis
+ * when Gemini Live native audio is active, when a turn belongs to Live, or for raw API errors.
+ */
+export function shouldUseSpeechSynthesis(input: SpeechSynthesisGateInput): boolean {
+  if (input.speaker !== "assistant") return false;
+  if (input.liveSessionActive || input.nativeAudioActive || input.hasTurnId) return false;
+  if (RAW_API_ERROR_RE.test(input.text)) return false;
+  return true;
+}
+

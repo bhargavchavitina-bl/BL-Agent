@@ -2046,7 +2046,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                         type=ServerMessageType.TRANSCRIPT.value,
                         speaker="assistant",
                         text=(
-                            f"Gemini API error ({gemini_err})."
+                            gemini_err
                             if gemini_err
                             else "Gemini API key is not configured. Click the Gemini Live badge to set it."
                         ),

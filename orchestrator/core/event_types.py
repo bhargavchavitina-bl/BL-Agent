@@ -176,6 +176,7 @@ class OutboundMessage(BaseModel):
     is_final: bool = True
     audio_b64: str | None = None
     sample_rate: int = 24000
+    turn_id: int | None = None
     workflow_id: str | None = None
     goal: str | None = None
     step_index: int | None = None

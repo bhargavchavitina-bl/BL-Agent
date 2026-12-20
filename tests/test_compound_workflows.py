@@ -1998,6 +1998,141 @@ def test_outgoing_audio_coalescer_even_alignment_and_sample_rate() -> None:
     assert coalescer.flush() is None
 
 
+@pytest.mark.asyncio
+async def test_single_live_session_orphaned_fn_response_and_error_sanitization(caplog: Any) -> None:
+    """Verify session reconnect cancels prior task, orphaned browser_task response is dropped, and 400 errors are sanitized."""
+    import logging
+    from contextlib import asynccontextmanager
+    from orchestrator.voice.gemini_live_client import (
+        FRIENDLY_API_ERROR,
+        _history_last_fn_call_names,
+        _trim_history_safely,
+        sanitize_spoken_error,
+    )
+
+    # 1. Raw 400 INVALID_ARGUMENT / JSON errors are sanitized to a friendly message
+    raw_400 = (
+        "Gemini API error (400 INVALID_ARGUMENT. {'error': {'code': 400, "
+        "'message': \"Please ensure that function response turn comes immediately after a function call turn. Got function response with name 'browser_task'.\"}})"
+    )
+    assert sanitize_spoken_error(raw_400) == FRIENDLY_API_ERROR
+    assert "INVALID_ARGUMENT" not in sanitize_spoken_error(raw_400)
+    assert "Hello! How can I help?" == sanitize_spoken_error("Hello! How can I help?")
+
+    # 2. Safe history trimming never splits a model(function_call) from user(function_response)
+    fake_user = type("C", (), {"role": "user", "parts": [type("P", (), {"function_call": None, "function_response": None})()]})()
+    fake_model_fc = type("C", (), {"role": "model", "parts": [type("P", (), {"function_call": type("FC", (), {"name": "browser_task"})(), "function_response": None})()]})()
+    fake_user_fr = type("C", (), {"role": "user", "parts": [type("P", (), {"function_call": None, "function_response": type("FR", (), {"name": "browser_task"})()})()]})()
+    assert _history_last_fn_call_names([fake_user, fake_model_fc]) == {"browser_task"}
+    assert _history_last_fn_call_names([fake_model_fc, fake_user_fr]) == set()
+    trimmed = _trim_history_safely([fake_user, fake_model_fc, fake_user_fr, fake_user], max_items=2)
+    assert len(trimmed) == 1 and trimmed[0] is fake_user
+
+    # 3. Single active Live session per manager & orphaned browser_task function_response is dropped
+    bus = InterruptBus()
+    sm = AgentStateMachine(AgentMode.LISTENING)
+    gate = PermissionGate(bus, sm)
+    indexer = AppIndexer()
+    executor = UniversalExecutor(bus, sm, indexer, gate, platform=FakeOSPlatform())
+    dispatcher = ToolDispatcher(bus, sm, executor)
+
+    active_sessions = {"count": 0, "max_concurrent": 0}
+    tool_responses_sent: list[Any] = []
+    emitted: list[OutboundMessage] = []
+
+    async def collect_emit(msg: OutboundMessage) -> None:
+        emitted.append(msg)
+
+    class _FakeSession:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.closed = False
+
+        async def send_client_content(self, **_kwargs: Any) -> None:
+            pass
+
+        async def send_realtime_input(self, **_kwargs: Any) -> None:
+            pass
+
+        async def send_tool_response(self, *, function_responses: Any) -> None:
+            tool_responses_sent.append(list(function_responses))
+
+        async def receive(self) -> Any:
+            await asyncio.sleep(10)
+            if False:
+                yield None
+
+    class _FakeLive:
+        def __init__(self) -> None:
+            self.n = 0
+
+        @asynccontextmanager
+        async def connect(self, *, model: str, config: Any) -> Any:
+            self.n += 1
+            active_sessions["count"] += 1
+            active_sessions["max_concurrent"] = max(active_sessions["max_concurrent"], active_sessions["count"])
+            sess = _FakeSession(self.n)
+            try:
+                yield sess
+            finally:
+                sess.closed = True
+                active_sessions["count"] -= 1
+
+    gm = GeminiLiveClient(
+        api_key="AIzaSyFakeSingleSessionKey123456",
+        model="gemini-4-live",
+        interrupt_bus=bus,
+        state_machine=sm,
+        pipeline=dispatcher,
+        permission_gate=gate,
+        emit=collect_emit,
+    )
+    fake_live = _FakeLive()
+    gm._build_client = lambda: type("FakeClient", (), {"aio": type("Aio", (), {"live": fake_live})()})()  # type: ignore[method-assign]
+
+    await gm.start()
+    for _ in range(40):
+        if gm.is_connected:
+            break
+        await asyncio.sleep(0.01)
+    first_session = gm._session
+    assert first_session is not None
+
+    # Starting again while already running must NOT open a second session
+    await gm.start()
+    await asyncio.sleep(0.02)
+    assert active_sessions["count"] == 1
+    assert active_sessions["max_concurrent"] == 1
+    assert gm._session is first_session
+
+    # Simulate an orphaned/late browser_task function_response arriving after session_gen bumped
+    gm._pending_live_fc["fc-old"] = "browser_task"
+    stale_gen = gm._live_session_gen
+    gm._live_session_gen += 1  # e.g., user interrupted mid-tool-call
+    with caplog.at_level(logging.WARNING):
+        await gm.handle_tool_calls(
+            first_session,
+            [ToolCallRequest(id="fc-old", name="browser_task", args={"action": "navigate", "site": "youtube"})],
+            session_gen=stale_gen,
+        )
+    assert tool_responses_sent == []
+    assert "Dropping orphaned function_response" in caplog.text
+
+    # Reconnect cleanly via stop() + start(): old task is cancelled before new session starts
+    await gm.stop()
+    assert active_sessions["count"] == 0
+    await gm.start()
+    for _ in range(40):
+        if gm.is_connected:
+            break
+        await asyncio.sleep(0.01)
+    assert active_sessions["count"] == 1
+    assert active_sessions["max_concurrent"] == 1
+    assert gm._session is not first_session
+    await gm.stop()
+    assert active_sessions["count"] == 0
+
+
 
 
 

@@ -27,6 +27,8 @@ from orchestrator.tools.registry import build_gemini_tools
 
 logger = logging.getLogger(__name__)
 
+FRIENDLY_API_ERROR = "I hit a small error running that step. Please try again."
+
 SYSTEM_INSTRUCTION = """You are a low-latency, full-duplex Windows computer-use voice assistant.
 Execute the user's spoken or typed requests using the composable tools provided, OR answer general knowledge / coding / conversational questions directly and concisely.
 
@@ -280,6 +282,75 @@ class OutgoingAudioCoalescer:
         self._buffer.clear()
 
 
+def _history_last_fn_call_names(history: list[Any]) -> set[str]:
+    """Return function_call names from the immediately preceding model turn, if any."""
+    if not history:
+        return set()
+    last = history[-1]
+    if getattr(last, "role", None) != "model":
+        return set()
+    names: set[str] = set()
+    for part in getattr(last, "parts", None) or []:
+        fc = getattr(part, "function_call", None)
+        if fc is not None and getattr(fc, "name", None):
+            names.add(str(fc.name))
+    return names
+
+
+def _has_fn_call_parts(content: Any) -> bool:
+    for part in getattr(content, "parts", None) or []:
+        if getattr(part, "function_call", None) is not None:
+            return True
+    return False
+
+
+def _has_fn_response_parts(content: Any) -> bool:
+    for part in getattr(content, "parts", None) or []:
+        if getattr(part, "function_response", None) is not None:
+            return True
+    return False
+
+
+def _trim_history_safely(history: list[Any], max_items: int = 20) -> list[Any]:
+    """Trim conversation history on a clean user-turn boundary without splitting tool pairs."""
+    if len(history) <= max_items:
+        return history
+    trimmed = history[-max_items:]
+    while trimmed and (
+        getattr(trimmed[0], "role", None) != "user" or _has_fn_response_parts(trimmed[0])
+    ):
+        trimmed.pop(0)
+    return trimmed
+
+
+def sanitize_spoken_error(message: str | None) -> str:
+    """Convert raw API/JSON/traceback errors into a concise, safe spoken message."""
+    raw = str(message or "").strip()
+    if not raw:
+        return FRIENDLY_API_ERROR
+    low = raw.lower()
+    if any(
+        tok in low
+        for tok in (
+            "invalid_argument",
+            "400 ",
+            "401 ",
+            "403 ",
+            "429 ",
+            "500 ",
+            "503 ",
+            "traceback",
+            "gemini api error",
+            "function response turn",
+            "resource_exhausted",
+            "{'",
+            '{"',
+        )
+    ):
+        return FRIENDLY_API_ERROR
+    return raw
+
+
 def _compute_pcm16_rms(pcm_bytes: bytes) -> float:
     """Compute normalized RMS amplitude (0.0–1.0) of 16-bit signed little-endian mono PCM."""
     even_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
@@ -342,6 +413,24 @@ class GeminiLiveSessionManager:
         self._turn_audio_bytes = 0
         self._turn_audio_chunks = 0
         self._turn_text_parts = 0
+        # Single-session mutex, monotonic turn_id, and strict function_call -> function_response tracking
+        self._session_lock = asyncio.Lock()
+        self._text_turn_lock = asyncio.Lock()
+        self._turn_id = 0
+        self._turn_open = False
+        self._live_session_gen = 0
+        self._pending_live_fc: dict[str, str] = {}
+        self._pending_live_fc_unnamed: list[str] = []
+
+    def _begin_new_turn(self) -> int:
+        self._turn_id += 1
+        self._turn_open = True
+        return self._turn_id
+
+    def _current_or_new_turn_id(self) -> int:
+        if not self._turn_open or self._turn_id == 0:
+            return self._begin_new_turn()
+        return self._turn_id
 
     @property
     def has_api_key(self) -> bool:
@@ -376,21 +465,51 @@ class GeminiLiveSessionManager:
             await self.start()
         await self.emit_status("connected", model=self.text_model)
 
-    async def start(self) -> bool:
-        """Start the Gemini Live bidirectional session if an API key is configured."""
-        if self._running:
-            return True
-        if not self.has_api_key:
-            logger.info("GEMINI_API_KEY not configured; running in local fast-path/fallback mode")
-            await self.emit_status("offline_no_key")
-            return False
-
-        self._standby_from_inactivity = False
-        self._last_error_reason = None
+    async def _cancel_runner_locked(self) -> None:
+        self._running = False
         self._ready_event.clear()
-        self._running = True
-        self._runner_task = asyncio.create_task(self._session_loop(), name="gemini-live-session")
-        return True
+        self._live_session_gen += 1
+        self._pending_live_fc.clear()
+        self._pending_live_fc_unnamed.clear()
+        self._session = None
+        if self._active_turn_task and not self._active_turn_task.done():
+            self._active_turn_task.cancel()
+            try:
+                await self._active_turn_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._active_turn_task = None
+        if self._runner_task and not self._runner_task.done():
+            self._runner_task.cancel()
+            try:
+                await self._runner_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._runner_task = None
+
+    async def start(self) -> bool:
+        """Start the Gemini Live bidirectional session (strictly one active task per session)."""
+        async with self._session_lock:
+            if self._running and self._runner_task and not self._runner_task.done():
+                return True
+            if not self.has_api_key:
+                logger.info("GEMINI_API_KEY not configured; running in local fast-path/fallback mode")
+                await self.emit_status("offline_no_key")
+                return False
+
+            # Guarantee any prior/stale Live task and socket are closed before opening a new one
+            if self._runner_task is not None or self._session is not None:
+                await self._cancel_runner_locked()
+
+            self._standby_from_inactivity = False
+            self._last_error_reason = None
+            self._ready_event.clear()
+            self._running = True
+            self._live_session_gen += 1
+            self._pending_live_fc.clear()
+            self._pending_live_fc_unnamed.clear()
+            self._runner_task = asyncio.create_task(self._session_loop(), name="gemini-live-session")
+            return True
 
     async def send_audio_stream_end(self) -> bool:
         """Signal end of mic stream so Gemini Live auto-VAD flushes and completes the active turn."""
@@ -412,20 +531,12 @@ class GeminiLiveSessionManager:
     async def stop(self) -> None:
         """Flush audio_stream_end, close the Gemini Live session, and cancel background tasks."""
         await self.send_audio_stream_end()
-        self._running = False
-        self._standby_from_inactivity = False
-        self._proactive_reconnect = False
-        self._ready_event.clear()
-        if self._active_turn_task and not self._active_turn_task.done():
-            self._active_turn_task.cancel()
-        if self._runner_task and not self._runner_task.done():
-            self._runner_task.cancel()
-            try:
-                await self._runner_task
-            except asyncio.CancelledError:
-                pass
-        self._runner_task = None
-        self._session = None
+        async with self._session_lock:
+            self._standby_from_inactivity = False
+            self._proactive_reconnect = False
+            self._turn_open = False
+            self._tts_coalescer.reset()
+            await self._cancel_runner_locked()
         await self.emit_status("connected" if self.has_api_key else "offline_no_key")
 
     def flush_outbound(self) -> None:
@@ -578,103 +689,141 @@ class GeminiLiveSessionManager:
             tools=build_gemini_tools(),
         )
 
-        self._text_history.append(
-            types.Content(role="user", parts=[types.Part(text=cleaned)])
-        )
-        if len(self._text_history) > 20:
-            self._text_history = self._text_history[-20:]
+        async with self._text_turn_lock:
+            # Strip any dangling model(function_call) left behind by an interrupted/failed prior turn
+            while self._text_history and _has_fn_call_parts(self._text_history[-1]):
+                logger.warning("Pruning dangling function_call turn from text history before new user turn")
+                self._text_history.pop()
 
-        models_to_try: list[str] = []
-        for candidate_model in (
-            self.text_model,
-            "gemini-3-flash-preview",
-            "gemini-3.1-flash-lite",
-            "gemini-flash-latest",
-        ):
-            if candidate_model and candidate_model not in models_to_try:
-                models_to_try.append(candidate_model)
+            self._text_history.append(
+                types.Content(role="user", parts=[types.Part(text=cleaned)])
+            )
+            self._text_history = _trim_history_safely(self._text_history, max_items=20)
 
-        last_exc: Exception | None = None
-        for model_name in models_to_try:
-            try:
-                for _round in range(4):
-                    if self.interrupt_bus.is_aborted():
-                        return True, None
+            models_to_try: list[str] = []
+            for candidate_model in (
+                self.text_model,
+                "gemini-3-flash-preview",
+                "gemini-3.1-flash-lite",
+                "gemini-flash-latest",
+            ):
+                if candidate_model and candidate_model not in models_to_try:
+                    models_to_try.append(candidate_model)
 
-                    response = await client.aio.models.generate_content(
-                        model=model_name,
-                        contents=self._text_history,
-                        config=config,
-                    )
-                    if self.interrupt_bus.is_aborted():
-                        return True, None
-
-                    candidates = getattr(response, "candidates", None) or []
-                    model_content = candidates[0].content if candidates else None
-                    if model_content is not None:
-                        self._text_history.append(model_content)
-
-                    fn_calls = getattr(response, "function_calls", None) or []
-                    if fn_calls:
-                        requests = [
-                            ToolCallRequest(
-                                id=str(getattr(fc, "id", "") or f"txt-{_round}-{idx}"),
-                                name=str(fc.name),
-                                args=dict(getattr(fc, "args", {}) or {}),
-                            )
-                            for idx, fc in enumerate(fn_calls)
-                        ]
-                        results = await self.pipeline.execute_chain(requests, emit=self.emit)
-
+            turn_id = self._begin_new_turn()
+            last_exc: Exception | None = None
+            for model_name in models_to_try:
+                try:
+                    for _round in range(4):
                         if self.interrupt_bus.is_aborted():
                             return True, None
 
-                        response_parts = [
-                            types.Part.from_function_response(
-                                name=res.name,
-                                response={
-                                    "success": res.success,
-                                    "denied": res.denied,
-                                    "message": res.message,
-                                    "data": res.data,
-                                },
-                            )
-                            for res in results
-                        ]
-                        self._text_history.append(
-                            types.Content(role="user", parts=response_parts)
+                        response = await client.aio.models.generate_content(
+                            model=model_name,
+                            contents=self._text_history,
+                            config=config,
                         )
-                        continue
+                        if self.interrupt_bus.is_aborted():
+                            return True, None
 
-                    reply_text = (getattr(response, "text", None) or "").strip()
-                    if reply_text:
-                        await self.emit(
-                            OutboundMessage(
-                                type=ServerMessageType.TRANSCRIPT.value,
-                                speaker="assistant",
-                                text=reply_text,
-                                is_final=True,
+                        candidates = getattr(response, "candidates", None) or []
+                        model_content = candidates[0].content if candidates else None
+                        fn_calls = getattr(response, "function_calls", None) or []
+
+                        if fn_calls:
+                            if model_content is not None:
+                                self._text_history.append(model_content)
+                            expected_names = _history_last_fn_call_names(self._text_history)
+                            if not expected_names:
+                                logger.warning(
+                                    "Skipping tool response turn because preceding model turn has no matching function_call"
+                                )
+                                return True, None
+
+                            requests = [
+                                ToolCallRequest(
+                                    id=str(getattr(fc, "id", "") or f"txt-{_round}-{idx}"),
+                                    name=str(fc.name),
+                                    args=dict(getattr(fc, "args", {}) or {}),
+                                )
+                                for idx, fc in enumerate(fn_calls)
+                            ]
+                            results = await self.pipeline.execute_chain(requests, emit=self.emit)
+
+                            if self.interrupt_bus.is_aborted():
+                                # Do not leave a dangling function_call turn when aborted
+                                if self._text_history and _has_fn_call_parts(self._text_history[-1]):
+                                    self._text_history.pop()
+                                return True, None
+
+                            # Strict pairing check: only send responses whose name matches the immediately preceding model turn
+                            current_expected = _history_last_fn_call_names(self._text_history)
+                            paired_results = [r for r in results if r.name in current_expected]
+                            if not paired_results:
+                                logger.warning(
+                                    "Dropping orphaned non-Live function_response(s) %s (expected=%s)",
+                                    [r.name for r in results],
+                                    sorted(current_expected),
+                                )
+                                if self._text_history and _has_fn_call_parts(self._text_history[-1]):
+                                    self._text_history.pop()
+                                return True, None
+
+                            response_parts = [
+                                types.Part.from_function_response(
+                                    name=res.name,
+                                    response={
+                                        "success": res.success,
+                                        "denied": res.denied,
+                                        "message": sanitize_spoken_error(res.message) if not res.success else res.message,
+                                        "data": res.data,
+                                    },
+                                )
+                                for res in paired_results
+                            ]
+                            self._text_history.append(
+                                types.Content(role="user", parts=response_parts)
                             )
-                        )
-                    await self.emit_status("connected", model=model_name)
+                            continue
+
+                        if model_content is not None:
+                            self._text_history.append(model_content)
+
+                        reply_text = (getattr(response, "text", None) or "").strip()
+                        if reply_text:
+                            await self.emit(
+                                OutboundMessage(
+                                    type=ServerMessageType.TRANSCRIPT.value,
+                                    speaker="assistant",
+                                    text=sanitize_spoken_error(reply_text),
+                                    is_final=True,
+                                    turn_id=turn_id,
+                                )
+                            )
+                        self._turn_open = False
+                        await self.emit_status("connected", model=model_name)
+                        return True, None
+
+                    self._turn_open = False
                     return True, None
+                except Exception as exc:
+                    # Clean up any dangling model(function_call) turn left behind by the error
+                    if self._text_history and _has_fn_call_parts(self._text_history[-1]):
+                        self._text_history.pop()
+                    last_exc = exc
+                    err_str = redact_secrets(str(exc), (self.api_key,))
+                    if any(tok in err_str for tok in ("503", "UNAVAILABLE", "429", "404", "NOT_FOUND")):
+                        logger.warning("Gemini model %s unavailable (%s); trying fallback model", model_name, err_str)
+                        continue
+                    info = classify_live_error(exc, (self.api_key,))
+                    logger.warning("Gemini text turn failed on %s: %s", model_name, info.reason)
+                    await self.emit_status("error", gemini_reason=info.short_label)
+                    return False, FRIENDLY_API_ERROR
 
-                return True, None
-            except Exception as exc:
-                last_exc = exc
-                err_str = redact_secrets(str(exc), (self.api_key,))
-                if any(tok in err_str for tok in ("503", "UNAVAILABLE", "429", "404", "NOT_FOUND")):
-                    logger.warning("Gemini model %s unavailable (%s); trying fallback model", model_name, err_str)
-                    continue
-                info = classify_live_error(exc, (self.api_key,))
-                logger.warning("Gemini text turn failed on %s: %s", model_name, info.reason)
-                await self.emit_status("error", gemini_reason=info.short_label)
-                return False, err_str
-
-        clean_last = redact_secrets(str(last_exc) if last_exc else "Unknown error", (self.api_key,))
-        logger.warning("All Gemini text models failed: %s", clean_last)
-        await self.emit_status("connected" if self.has_api_key else "error")
-        return False, clean_last
+            clean_last = redact_secrets(str(last_exc) if last_exc else "Unknown error", (self.api_key,))
+            logger.warning("All Gemini text models failed: %s", clean_last)
+            await self.emit_status("connected" if self.has_api_key else "error")
+            return False, FRIENDLY_API_ERROR
 
     def _build_client(self) -> Any:
         from google import genai
@@ -812,7 +961,7 @@ class GeminiLiveSessionManager:
                 await self.emit(
                     OutboundMessage(
                         type=ServerMessageType.ERROR.value,
-                        detail=f"Gemini Live error ({info.short_label}): {info.reason}",
+                        detail=f"{FRIENDLY_API_ERROR} ({info.short_label})",
                         telemetry={
                             "gemini_live": "error",
                             "gemini_status": "error",
@@ -874,7 +1023,16 @@ class GeminiLiveSessionManager:
                     self._turn_audio_bytes = 0
                     self._turn_audio_chunks = 0
                     self._turn_text_parts = 0
-                    await self.emit(OutboundMessage(type=ServerMessageType.TTS_FLUSH.value))
+                    self._turn_open = False
+                    self._live_session_gen += 1
+                    self._pending_live_fc.clear()
+                    self._pending_live_fc_unnamed.clear()
+                    await self.emit(
+                        OutboundMessage(
+                            type=ServerMessageType.TTS_FLUSH.value,
+                            turn_id=self._turn_id or None,
+                        )
+                    )
 
                 in_tx = getattr(server_content, "input_transcription", None)
                 if in_tx and getattr(in_tx, "text", None):
@@ -896,13 +1054,15 @@ class GeminiLiveSessionManager:
                 if out_tx and getattr(out_tx, "text", None) and not self.interrupt_bus.is_aborted():
                     out_tx_text = str(out_tx.text).strip()
                     if out_tx_text:
+                        tid = self._current_or_new_turn_id()
                         self._turn_text_parts += 1
                         await self.emit(
                             OutboundMessage(
                                 type=ServerMessageType.TRANSCRIPT.value,
                                 speaker="assistant",
-                                text=out_tx_text,
+                                text=sanitize_spoken_error(out_tx_text),
                                 is_final=True,
+                                turn_id=tid,
                             )
                         )
 
@@ -913,6 +1073,7 @@ class GeminiLiveSessionManager:
                         if inline is not None and getattr(inline, "data", None):
                             mime = getattr(inline, "mime_type", "") or ""
                             if "audio" in mime and not self.interrupt_bus.is_aborted():
+                                tid = self._current_or_new_turn_id()
                                 raw_data = inline.data
                                 data_bytes = (
                                     bytes(raw_data)
@@ -928,21 +1089,25 @@ class GeminiLiveSessionManager:
                                             type=ServerMessageType.TTS_AUDIO.value,
                                             audio_b64=base64.b64encode(chunk).decode("ascii"),
                                             sample_rate=chunk_rate,
+                                            turn_id=tid,
                                         )
                                     )
                         text_part = getattr(part, "text", None)
                         if text_part and not self.interrupt_bus.is_aborted():
+                            tid = self._current_or_new_turn_id()
                             self._turn_text_parts += 1
                             await self.emit(
                                 OutboundMessage(
                                     type=ServerMessageType.TRANSCRIPT.value,
                                     speaker="assistant",
-                                    text=text_part,
+                                    text=sanitize_spoken_error(text_part),
                                     is_final=True,
+                                    turn_id=tid,
                                 )
                             )
 
                 if getattr(server_content, "turn_complete", False):
+                    tid = self._turn_id or None
                     tail = self._tts_coalescer.flush()
                     if tail is not None and not self.interrupt_bus.is_aborted():
                         tail_bytes, tail_rate = tail
@@ -952,6 +1117,7 @@ class GeminiLiveSessionManager:
                                 type=ServerMessageType.TTS_AUDIO.value,
                                 audio_b64=base64.b64encode(tail_bytes).decode("ascii"),
                                 sample_rate=tail_rate,
+                                turn_id=tid,
                             )
                         )
                     if not self.interrupt_bus.is_aborted():
@@ -959,6 +1125,7 @@ class GeminiLiveSessionManager:
                             OutboundMessage(
                                 type=ServerMessageType.TTS_TURN_COMPLETE.value,
                                 sample_rate=self._tts_coalescer.sample_rate,
+                                turn_id=tid,
                             )
                         )
                     if self._turn_audio_bytes == 0 and self._turn_text_parts == 0:
@@ -968,7 +1135,8 @@ class GeminiLiveSessionManager:
                         )
                     else:
                         logger.info(
-                            "Gemini turn_complete: audio_bytes=%d coalesced_chunks=%d text_parts=%d rate=%d",
+                            "Gemini turn_complete: turn_id=%s audio_bytes=%d coalesced_chunks=%d text_parts=%d rate=%d",
+                            tid,
                             self._turn_audio_bytes,
                             self._turn_audio_chunks,
                             self._turn_text_parts,
@@ -977,6 +1145,7 @@ class GeminiLiveSessionManager:
                     self._turn_audio_bytes = 0
                     self._turn_audio_chunks = 0
                     self._turn_text_parts = 0
+                    self._turn_open = False
 
             tool_call = getattr(response, "tool_call", None)
             if tool_call is not None and not self.interrupt_bus.is_aborted():
@@ -990,22 +1159,70 @@ class GeminiLiveSessionManager:
                     for fc in fn_calls
                 ]
                 if requests:
-                    logger.info("Gemini tool_call: %s", [r.name for r in requests])
+                    for req in requests:
+                        if req.id:
+                            self._pending_live_fc[req.id] = req.name
+                        else:
+                            self._pending_live_fc_unnamed.append(req.name)
+                    gen_snapshot = self._live_session_gen
+                    logger.info("Gemini tool_call: %s (gen=%d)", [r.name for r in requests], gen_snapshot)
                     self._active_turn_task = self.interrupt_bus.register_task(
-                        asyncio.create_task(self.handle_tool_calls(session, requests))
+                        asyncio.create_task(
+                            self.handle_tool_calls(session, requests, session_gen=gen_snapshot)
+                        )
                     )
 
     async def handle_tool_calls(
         self,
         session: Any,
         requests: list[ToolCallRequest],
+        *,
+        session_gen: int | None = None,
     ) -> list[ToolResult]:
-        """Execute tool calls asynchronously and send FunctionResponse back to Gemini Live."""
+        """Execute tool calls asynchronously and send strictly paired FunctionResponses back to Gemini Live."""
         from google.genai import types
 
+        expected_gen = self._live_session_gen if session_gen is None else session_gen
         results: list[ToolResult] = await self.pipeline.execute_chain(requests, emit=self.emit)
 
         if self.interrupt_bus.is_aborted():
+            logger.warning("Dropping function_response(s) %s due to active abort", [r.name for r in results])
+            return results
+
+        if session_gen is not None and (
+            not self._running
+            or self._session is not session
+            or expected_gen != self._live_session_gen
+        ):
+            logger.warning(
+                "Dropping orphaned function_response(s) %s (session changed or interrupted)",
+                [r.name for r in results],
+            )
+            return results
+        if session_gen is None and self._running and self._session is not None and self._session is not session:
+            logger.warning(
+                "Dropping orphaned function_response(s) %s (stale session object)",
+                [r.name for r in results],
+            )
+            return results
+
+        paired: list[ToolResult] = []
+        for res in results:
+            if res.id and res.id in self._pending_live_fc:
+                if self._pending_live_fc.pop(res.id) == res.name:
+                    paired.append(res)
+                else:
+                    logger.warning("Dropping mismatched function_response id=%s name=%s", res.id, res.name)
+            elif not res.id and res.name in self._pending_live_fc_unnamed:
+                self._pending_live_fc_unnamed.remove(res.name)
+                paired.append(res)
+            elif not self._pending_live_fc and not self._pending_live_fc_unnamed and session_gen is None:
+                # Backward-compatible direct unit test invocation of handle_tool_calls(session, requests)
+                paired.append(res)
+            else:
+                logger.warning("Dropping orphaned function_response id=%r name=%s", res.id, res.name)
+
+        if not paired:
             return results
 
         fn_responses = [
@@ -1020,11 +1237,11 @@ class GeminiLiveSessionManager:
                 response={
                     "success": res.success,
                     "denied": res.denied,
-                    "message": res.message,
+                    "message": sanitize_spoken_error(res.message) if not res.success else res.message,
                     "data": res.data,
                 },
             )
-            for res in results
+            for res in paired
         ]
         await session.send_tool_response(function_responses=fn_responses)
         return results
