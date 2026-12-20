@@ -1955,6 +1955,49 @@ async def test_live_audio_uses_realtime_input_audio_transcription_and_stream_end
     assert secret_key not in caplog.text
 
 
+def test_outgoing_audio_coalescer_even_alignment_and_sample_rate() -> None:
+    """Verify OutgoingAudioCoalescer emits ~60-100ms even-byte-aligned chunks with sample rate metadata."""
+    from orchestrator.voice.gemini_live_client import OutgoingAudioCoalescer, parse_pcm_sample_rate
+
+    assert parse_pcm_sample_rate("audio/pcm;rate=24000") == 24000
+    assert parse_pcm_sample_rate("audio/pcm; rate=16000") == 16000
+    assert parse_pcm_sample_rate("audio/pcm", default=24000) == 24000
+
+    coalescer = OutgoingAudioCoalescer(target_ms=80.0, default_sample_rate=24000)
+    # 80 ms at 24 kHz Int16 mono = 3840 bytes
+    source = bytes(i % 256 for i in range(9001))  # Deliberately odd total byte count
+
+    emitted: list[tuple[bytes, int]] = []
+    pos = 0
+    step_sizes = [333, 511, 200, 777, 1001]  # Deliberately tiny & odd-length chunks
+    idx = 0
+    while pos < len(source):
+        step = step_sizes[idx % len(step_sizes)]
+        idx += 1
+        emitted.extend(coalescer.push(source[pos : pos + step], sample_rate=24000))
+        pos += step
+
+    tail = coalescer.flush()
+    if tail is not None:
+        emitted.append(tail)
+
+    assert len(emitted) == 3  # 3840 + 3840 + 1320
+    for chunk_bytes, rate in emitted:
+        assert rate == 24000
+        assert len(chunk_bytes) % 2 == 0  # Strictly even-byte aligned
+
+    assert len(emitted[0][0]) == 3840
+    assert len(emitted[1][0]) == 3840
+    assert len(emitted[2][0]) == 1320
+    reconstructed = b"".join(c for c, _ in emitted)
+    assert reconstructed == source[:-1]  # Only dangling 9001st odd byte dropped on final flush
+
+    # Reset drops any buffered odd fragment cleanly
+    coalescer.push(b"\x01\x02\x03", sample_rate=24000)
+    coalescer.reset()
+    assert coalescer.flush() is None
+
+
 
 
 

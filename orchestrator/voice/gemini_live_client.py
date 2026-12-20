@@ -215,6 +215,71 @@ def _parse_go_away_seconds(time_left: Any) -> float:
     return 0.0
 
 
+_PCM_RATE_RE = re.compile(r"rate\s*=\s*(\d{4,6})", re.IGNORECASE)
+
+
+def parse_pcm_sample_rate(mime_type: str | None, default: int = 24000) -> int:
+    """Parse sample rate from a MIME type like 'audio/pcm;rate=24000'."""
+    if not mime_type:
+        return default
+    m = _PCM_RATE_RE.search(mime_type)
+    if m:
+        rate = int(m.group(1))
+        if 8000 <= rate <= 48000:
+            return rate
+    return default
+
+
+class OutgoingAudioCoalescer:
+    """Coalesces small Gemini Live PCM16 chunks into steady ~60-100ms even-byte-aligned frames."""
+
+    def __init__(self, *, target_ms: float = 80.0, default_sample_rate: int = 24000) -> None:
+        self._target_ms = max(60.0, min(100.0, float(target_ms)))
+        self._sample_rate = default_sample_rate
+        self._buffer = bytearray()
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sample_rate
+
+    def _target_bytes(self, sample_rate: int) -> int:
+        raw = int(round(sample_rate * 2 * (self._target_ms / 1000.0)))
+        return max(2, raw - (raw % 2))
+
+    def push(self, data: bytes | bytearray, sample_rate: int | None = None) -> list[tuple[bytes, int]]:
+        """Buffer incoming PCM bytes and emit steady even-byte-aligned chunks."""
+        out: list[tuple[bytes, int]] = []
+        rate = int(sample_rate) if sample_rate else self._sample_rate
+        if rate != self._sample_rate:
+            flushed = self.flush()
+            if flushed is not None:
+                out.append(flushed)
+            self._sample_rate = rate
+
+        if data:
+            self._buffer.extend(data)
+
+        target = self._target_bytes(self._sample_rate)
+        while len(self._buffer) >= target:
+            chunk = bytes(self._buffer[:target])
+            del self._buffer[:target]
+            out.append((chunk, self._sample_rate))
+        return out
+
+    def flush(self) -> tuple[bytes, int] | None:
+        """Emit remaining even-aligned bytes on turn completion (dropping any dangling odd byte)."""
+        even_len = len(self._buffer) - (len(self._buffer) % 2)
+        if even_len <= 0:
+            self._buffer.clear()
+            return None
+        chunk = bytes(self._buffer[:even_len])
+        self._buffer.clear()
+        return (chunk, self._sample_rate)
+
+    def reset(self) -> None:
+        self._buffer.clear()
+
+
 def _compute_pcm16_rms(pcm_bytes: bytes) -> float:
     """Compute normalized RMS amplitude (0.0–1.0) of 16-bit signed little-endian mono PCM."""
     even_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
@@ -273,6 +338,10 @@ class GeminiLiveSessionManager:
         self._rx_bytes = 0
         self._rx_rms_sum = 0.0
         self._rx_last_log_at = 0.0
+        self._tts_coalescer = OutgoingAudioCoalescer(target_ms=80.0, default_sample_rate=24000)
+        self._turn_audio_bytes = 0
+        self._turn_audio_chunks = 0
+        self._turn_text_parts = 0
 
     @property
     def has_api_key(self) -> bool:
@@ -360,6 +429,10 @@ class GeminiLiveSessionManager:
         await self.emit_status("connected" if self.has_api_key else "offline_no_key")
 
     def flush_outbound(self) -> None:
+        self._tts_coalescer.reset()
+        self._turn_audio_bytes = 0
+        self._turn_audio_chunks = 0
+        self._turn_text_parts = 0
         while not self._audio_queue.empty():
             try:
                 self._audio_queue.get_nowait()
@@ -797,6 +870,10 @@ class GeminiLiveSessionManager:
             server_content = getattr(response, "server_content", None)
             if server_content is not None:
                 if getattr(server_content, "interrupted", False):
+                    self._tts_coalescer.reset()
+                    self._turn_audio_bytes = 0
+                    self._turn_audio_chunks = 0
+                    self._turn_text_parts = 0
                     await self.emit(OutboundMessage(type=ServerMessageType.TTS_FLUSH.value))
 
                 in_tx = getattr(server_content, "input_transcription", None)
@@ -819,7 +896,7 @@ class GeminiLiveSessionManager:
                 if out_tx and getattr(out_tx, "text", None) and not self.interrupt_bus.is_aborted():
                     out_tx_text = str(out_tx.text).strip()
                     if out_tx_text:
-                        logger.info("Gemini output_transcription: %r", out_tx_text)
+                        self._turn_text_parts += 1
                         await self.emit(
                             OutboundMessage(
                                 type=ServerMessageType.TRANSCRIPT.value,
@@ -830,37 +907,32 @@ class GeminiLiveSessionManager:
                         )
 
                 model_turn = getattr(server_content, "model_turn", None)
-                turn_had_content = bool(out_tx_text)
                 if model_turn is not None and not self.interrupt_bus.is_aborted():
-                    model_audio_bytes = 0
-                    model_text_parts: list[str] = []
                     for part in getattr(model_turn, "parts", []) or []:
                         inline = getattr(part, "inline_data", None)
                         if inline is not None and getattr(inline, "data", None):
                             mime = getattr(inline, "mime_type", "") or ""
                             if "audio" in mime and not self.interrupt_bus.is_aborted():
-                                data_bytes = inline.data
-                                model_audio_bytes += (
-                                    len(data_bytes)
-                                    if isinstance(data_bytes, (bytes, bytearray))
-                                    else len(str(data_bytes))
+                                raw_data = inline.data
+                                data_bytes = (
+                                    bytes(raw_data)
+                                    if isinstance(raw_data, (bytes, bytearray))
+                                    else base64.b64decode(raw_data)
                                 )
-                                turn_had_content = True
-                                b64 = (
-                                    base64.b64encode(data_bytes).decode("ascii")
-                                    if isinstance(data_bytes, (bytes, bytearray))
-                                    else str(data_bytes)
-                                )
-                                await self.emit(
-                                    OutboundMessage(
-                                        type=ServerMessageType.TTS_AUDIO.value,
-                                        audio_b64=b64,
+                                rate = parse_pcm_sample_rate(mime, default=24000)
+                                self._turn_audio_bytes += len(data_bytes)
+                                for chunk, chunk_rate in self._tts_coalescer.push(data_bytes, sample_rate=rate):
+                                    self._turn_audio_chunks += 1
+                                    await self.emit(
+                                        OutboundMessage(
+                                            type=ServerMessageType.TTS_AUDIO.value,
+                                            audio_b64=base64.b64encode(chunk).decode("ascii"),
+                                            sample_rate=chunk_rate,
+                                        )
                                     )
-                                )
                         text_part = getattr(part, "text", None)
                         if text_part and not self.interrupt_bus.is_aborted():
-                            turn_had_content = True
-                            model_text_parts.append(str(text_part))
+                            self._turn_text_parts += 1
                             await self.emit(
                                 OutboundMessage(
                                     type=ServerMessageType.TRANSCRIPT.value,
@@ -869,18 +941,42 @@ class GeminiLiveSessionManager:
                                     is_final=True,
                                 )
                             )
-                    if model_audio_bytes or model_text_parts:
-                        logger.info(
-                            "Gemini model_turn: text_parts=%d audio_bytes=%d",
-                            len(model_text_parts),
-                            model_audio_bytes,
-                        )
 
-                if getattr(server_content, "turn_complete", False) and not turn_had_content:
-                    logger.info(
-                        "Gemini turn_complete received with no model_turn/output_transcription (reason=%s)",
-                        getattr(server_content, "turn_complete_reason", None),
-                    )
+                if getattr(server_content, "turn_complete", False):
+                    tail = self._tts_coalescer.flush()
+                    if tail is not None and not self.interrupt_bus.is_aborted():
+                        tail_bytes, tail_rate = tail
+                        self._turn_audio_chunks += 1
+                        await self.emit(
+                            OutboundMessage(
+                                type=ServerMessageType.TTS_AUDIO.value,
+                                audio_b64=base64.b64encode(tail_bytes).decode("ascii"),
+                                sample_rate=tail_rate,
+                            )
+                        )
+                    if not self.interrupt_bus.is_aborted():
+                        await self.emit(
+                            OutboundMessage(
+                                type=ServerMessageType.TTS_TURN_COMPLETE.value,
+                                sample_rate=self._tts_coalescer.sample_rate,
+                            )
+                        )
+                    if self._turn_audio_bytes == 0 and self._turn_text_parts == 0:
+                        logger.info(
+                            "Gemini turn_complete received with no model_turn/output_transcription (reason=%s)",
+                            getattr(server_content, "turn_complete_reason", None),
+                        )
+                    else:
+                        logger.info(
+                            "Gemini turn_complete: audio_bytes=%d coalesced_chunks=%d text_parts=%d rate=%d",
+                            self._turn_audio_bytes,
+                            self._turn_audio_chunks,
+                            self._turn_text_parts,
+                            self._tts_coalescer.sample_rate,
+                        )
+                    self._turn_audio_bytes = 0
+                    self._turn_audio_chunks = 0
+                    self._turn_text_parts = 0
 
             tool_call = getattr(response, "tool_call", None)
             if tool_call is not None and not self.interrupt_bus.is_aborted():

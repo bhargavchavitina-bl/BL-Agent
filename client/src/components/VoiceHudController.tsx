@@ -97,11 +97,11 @@ export function VoiceHudController({
           }}
         >
           {BAR_FACTORS.map((factor, idx) => {
-            // Scale real RMS smoothly so normal speech (RMS ~0.015-0.12) clearly animates
-            const normalizedRms = Math.min(1, Math.sqrt(Math.max(0, state.audioLevel)) * 2.2);
+            // Unboosted laptop mics typically sit at RMS 0.005-0.06 during normal speech
+            const visualGain = Math.min(1, Math.sqrt(Math.max(0, state.audioLevel)) * 3.5);
             const energy =
               state.micActive && !state.micMuted
-                ? Math.max(0.14, Math.min(1, normalizedRms * (0.6 + 0.55 * factor)))
+                ? Math.max(0.14, Math.min(1, visualGain * (0.55 + 0.6 * factor)))
                 : 0.14;
             return (
               <span
@@ -111,7 +111,7 @@ export function VoiceHudController({
                   height: `${Math.round(energy * 24)}px`,
                   borderRadius: 2,
                   background: state.micActive && !state.micMuted ? dotColor : "#475569",
-                  transition: "height 60ms ease",
+                  transition: "height 55ms ease-out",
                 }}
               />
             );

@@ -229,11 +229,15 @@ export class OrchestratorWsClient {
         if (msg.audio_b64) {
           this.lastTtsAudioAtMs = Date.now();
           try {
-            this.audioPlayer.enqueueBase64Pcm16(msg.audio_b64);
+            this.audioPlayer.enqueueBase64Pcm16(msg.audio_b64, msg.sample_rate);
           } catch {
             // Ignore malformed PCM frames without breaking session
           }
         }
+        break;
+
+      case "TTS_TURN_COMPLETE":
+        this.audioPlayer.finishTurn();
         break;
 
       case "TTS_FLUSH":
@@ -254,7 +258,8 @@ export class OrchestratorWsClient {
             actionLabel: msg.action_label,
             actionUrl: msg.action_url,
           });
-          const nativeAudioActive = Date.now() - this.lastTtsAudioAtMs < 1500;
+          const nativeAudioActive =
+            this.audioPlayer.isSpeaking || Date.now() - this.lastTtsAudioAtMs < 1500;
           if (
             speaker === "assistant" &&
             !nativeAudioActive &&

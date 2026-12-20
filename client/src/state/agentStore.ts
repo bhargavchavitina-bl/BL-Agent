@@ -19,6 +19,7 @@ export interface AgentStoreState {
   micStreaming: boolean;
   micMuted: boolean;
   micWarning: string | null;
+  assistantSpeaking: boolean;
   vadSpeaking: boolean;
   audioLevel: number;
   lastAction: string;
@@ -75,6 +76,7 @@ const initialState: AgentStoreState = {
   micStreaming: false,
   micMuted: false,
   micWarning: null,
+  assistantSpeaking: false,
   vadSpeaking: false,
   audioLevel: 0,
   lastAction: "Ready",

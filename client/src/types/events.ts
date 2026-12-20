@@ -94,6 +94,7 @@ export interface ServerEnvelope {
   speaker?: "user" | "assistant" | "system";
   is_final?: boolean;
   audio_b64?: string;
+  sample_rate?: number;
   workflow_id?: string;
   goal?: string;
   step_index?: number;

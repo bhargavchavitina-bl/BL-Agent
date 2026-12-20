@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RingBufferAudioPlayer } from "./audio/audioPlayer";
 import { MicStream } from "./audio/micStream";
+import { SilenceGuard } from "./audio/silenceGuard";
 import { StopKeywordSpotter } from "./audio/stopKeywordSpotter";
 import { VadDetector } from "./audio/vadDetector";
 import { CapabilitiesDeck } from "./components/CapabilitiesDeck";
@@ -45,14 +46,22 @@ export function App() {
   const spotterRef = useRef<StopKeywordSpotter | null>(null);
   const playerRef = useRef<RingBufferAudioPlayer | null>(null);
   const micActiveRef = useRef(false);
-  const lastNonZeroRmsAtRef = useRef(0);
-  const silenceWarnedRef = useRef(false);
+  const smoothedRmsRef = useRef(0);
+  const silenceGuardRef = useRef(new SilenceGuard());
   const autoPromptedRef = useRef(false);
   const bootstrapRef = useRef<BootstrapSessionData | null>(null);
   const bootstrapInFlightRef = useRef<Promise<BootstrapSessionData | null> | null>(null);
 
   useEffect(() => {
-    const player = new RingBufferAudioPlayer(24000);
+    const player = new RingBufferAudioPlayer(24000, (speaking) => {
+      agentStore.setState({ assistantSpeaking: speaking });
+      if (speaking) {
+        silenceGuardRef.current.noteUserActivity(Date.now());
+        if (agentStore.getState().micWarning) {
+          agentStore.setState({ micWarning: null });
+        }
+      }
+    });
     const ws = new OrchestratorWsClient(WS_URL, player);
     playerRef.current = player;
     wsRef.current = ws;
@@ -69,6 +78,7 @@ export function App() {
       },
       {
         onInterimTranscript: (text, isFinal) => {
+          silenceGuardRef.current.noteUserActivity(Date.now());
           ws.sendTranscript(text, isFinal);
         },
       }
@@ -80,29 +90,28 @@ export function App() {
         spotter.processAudioFrame(float32);
         const decision = vad.processFrame(float32);
         if (micActiveRef.current) {
-          agentStore.setState({ audioLevel: decision.rms });
-          const now = Date.now();
-          if (decision.rms >= 0.002) {
-            lastNonZeroRmsAtRef.current = now;
-            if (silenceWarnedRef.current) {
-              silenceWarnedRef.current = false;
-              agentStore.setState({ micWarning: null });
-            }
-          } else if (
-            lastNonZeroRmsAtRef.current > 0 &&
-            now - lastNonZeroRmsAtRef.current >= 3000 &&
-            !silenceWarnedRef.current &&
-            !agentStore.getState().micMuted
-          ) {
-            silenceWarnedRef.current = true;
-            const warning =
-              "Audio input has been silent for 3s — check that the right microphone is selected and not muted.";
-            agentStore.setState({ micWarning: warning });
-            agentStore.appendTranscript({
-              speaker: "system",
-              text: warning,
-              timestampMs: now,
-            });
+          // Fast attack / smooth decay envelope for responsive dotted waveform
+          const prev = smoothedRmsRef.current;
+          const next =
+            decision.rms >= prev
+              ? prev * 0.25 + decision.rms * 0.75
+              : prev * 0.8 + decision.rms * 0.2;
+          smoothedRmsRef.current = next;
+
+          const cur = agentStore.getState();
+          const guardRes = silenceGuardRef.current.update({
+            nowMs: Date.now(),
+            rms: decision.rms,
+            micActive: cur.micActive,
+            micStreaming: cur.micStreaming,
+            micMuted: cur.micMuted,
+            isAssistantSpeaking: player.isSpeaking,
+          });
+          // Never spam silence notices into Live Transcript; update quiet inline banner only
+          if (guardRes.changed) {
+            agentStore.setState({ audioLevel: next, micWarning: guardRes.warningText });
+          } else {
+            agentStore.setState({ audioLevel: next });
           }
         }
       },
@@ -118,6 +127,10 @@ export function App() {
           }
         },
         onTrackMuteChange: (muted) => {
+          if (muted) {
+            smoothedRmsRef.current = 0;
+            silenceGuardRef.current.reset(Date.now());
+          }
           agentStore.setState({
             micMuted: muted,
             ...(muted
@@ -132,8 +145,8 @@ export function App() {
         },
         onTrackEnded: (reason) => {
           micActiveRef.current = false;
-          silenceWarnedRef.current = false;
-          lastNonZeroRmsAtRef.current = 0;
+          smoothedRmsRef.current = 0;
+          silenceGuardRef.current.reset(0);
           spotter.stop();
           ws.sendStopListening();
           agentStore.setState({
@@ -179,8 +192,8 @@ export function App() {
 
     if (micActiveRef.current) {
       micActiveRef.current = false;
-      silenceWarnedRef.current = false;
-      lastNonZeroRmsAtRef.current = 0;
+      smoothedRmsRef.current = 0;
+      silenceGuardRef.current.reset(0);
       spotterRef.current.stop();
       await micRef.current.stop();
       wsRef.current.sendStopListening();
@@ -201,8 +214,8 @@ export function App() {
       void playerRef.current?.resume();
       await micRef.current.start();
       micActiveRef.current = true;
-      silenceWarnedRef.current = false;
-      lastNonZeroRmsAtRef.current = Date.now();
+      smoothedRmsRef.current = 0;
+      silenceGuardRef.current.reset(Date.now());
       spotterRef.current.start();
       wsRef.current.connect();
       wsRef.current.sendStartListening();
@@ -219,8 +232,8 @@ export function App() {
       });
     } catch (err) {
       micActiveRef.current = false;
-      silenceWarnedRef.current = false;
-      lastNonZeroRmsAtRef.current = 0;
+      smoothedRmsRef.current = 0;
+      silenceGuardRef.current.reset(0);
       const message = err instanceof Error ? err.message : "Microphone access denied";
       agentStore.setState({
         micActive: false,
@@ -246,6 +259,9 @@ export function App() {
   };
 
   const handleSendCommand = (text: string) => {
+    // Unlock persistent output AudioContext inside the Run click gesture too
+    void playerRef.current?.resume();
+    silenceGuardRef.current.noteUserActivity(Date.now());
     wsRef.current?.sendTextCommand(text);
   };
 
