@@ -270,22 +270,29 @@ class ToolDispatcher:
                     else:
                         raise
 
+                data_dict = data if isinstance(data, dict) else {}
+                explicit_status = str(data_dict.get("status") or "").strip().lower()
+                is_honest_failure = (
+                    data_dict.get("ok") is False
+                    or explicit_status in {"blocked", "not_found", "failed"}
+                )
+                step_msg = (
+                    str(data_dict.get("detail") or data_dict.get("tab_action") or call.description or f"{call.name} completed")
+                    if data_dict
+                    else (call.description or f"{call.name} completed")
+                )
                 res = ToolResult(
                     id=call.id,
                     name=call.name,
-                    success=True,
-                    message=(
-                        str(data["tab_action"])
-                        if isinstance(data, dict) and data.get("tab_action")
-                        else (call.description or f"{call.name} completed")
-                    ),
+                    success=not is_honest_failure,
+                    message=step_msg,
                     data=data,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                     step_index=step_index,
                     total_steps=total_steps,
                     workflow_id=workflow_id,
                     layer=used_layer,
-                    verified=True,
+                    verified=not is_honest_failure and bool(data_dict.get("verified", True)),
                 )
             except PermissionDeniedError as exc:
                 res = ToolResult(
@@ -354,8 +361,8 @@ class ToolDispatcher:
                     step_index=step_index,
                     total_steps=total_steps,
                     app_name=(
-                        str(res.data["browser_name"])
-                        if isinstance(res.data, dict) and res.data.get("browser_name")
+                        str(res.data.get("browser_or_app") or res.data.get("browser_name"))
+                        if isinstance(res.data, dict) and (res.data.get("browser_or_app") or res.data.get("browser_name"))
                         else (app_hint or None)
                     ),
                     tool_name=res.name,

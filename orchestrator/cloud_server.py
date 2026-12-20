@@ -49,11 +49,13 @@ from orchestrator.core.event_types import (
     build_navigation_url,
     normalize_stt_text,
 )
+from orchestrator.core.app_tab_registry import AppTabRegistry
 from orchestrator.core.interrupt_bus import InterruptBus, OperationAbortedError
 from orchestrator.core.state_machine import AgentStateMachine
-from orchestrator.core.workflow_memory import ActiveTabContext, RecentContext
+from orchestrator.core.workflow_memory import ActiveTabContext, RecentContext, extract_domain
 from orchestrator.engine.four_layer_engine import choose_execution_layer
 from orchestrator.security.permission_gate import EmitCallback, PermissionGate
+from orchestrator.skills.daily_tasks import load_active_registry_summary
 from orchestrator.tools.dispatcher import ExecuteTaskSequenceParams
 from orchestrator.voice.fast_path_router import FastPathRouter, fallback_plan_from_text
 from orchestrator.voice.gemini_live_client import GeminiLiveSessionManager
@@ -1066,6 +1068,7 @@ class CloudToolDispatcher:
         local_relay: ClientLocalRelayBridge | None = None,
         recent_context: RecentContext | None = None,
         active_tab_context: ActiveTabContext | None = None,
+        app_tab_registry: AppTabRegistry | None = None,
     ) -> None:
         self.interrupt_bus = interrupt_bus
         self.state_machine = state_machine
@@ -1075,6 +1078,7 @@ class CloudToolDispatcher:
         self.local_relay = local_relay
         self.recent_context = recent_context or RecentContext()
         self.active_tab_context = active_tab_context or ActiveTabContext()
+        self.app_tab_registry = app_tab_registry or AppTabRegistry()
 
     def set_pair_code(self, pair_code: str) -> str:
         self.pair_code = normalize_pair_code(pair_code)
@@ -1270,22 +1274,29 @@ class CloudToolDispatcher:
                         interrupt_bus=self.interrupt_bus,
                         wait_for_window=wait_for_window,
                     )
+                    data_dict = data if isinstance(data, dict) else {}
+                    explicit_status = str(data_dict.get("status") or "").strip().lower()
+                    is_honest_failure = (
+                        data_dict.get("ok") is False
+                        or explicit_status in {"blocked", "not_found", "failed"}
+                    )
+                    step_msg = (
+                        str(data_dict.get("detail") or data_dict.get("tab_action") or call.description or f"{call.name} completed")
+                        if data_dict
+                        else (call.description or f"{call.name} completed")
+                    )
                     res = ToolResult(
                         id=call.id,
                         name=call.name,
-                        success=True,
-                        message=(
-                            str(data["tab_action"])
-                            if isinstance(data, dict) and data.get("tab_action")
-                            else (call.description or f"{call.name} completed")
-                        ),
+                        success=not is_honest_failure,
+                        message=step_msg,
                         data=data,
                         duration_ms=(time.perf_counter() - t0) * 1000.0,
                         step_index=step_index,
                         total_steps=total_steps,
                         workflow_id=workflow_id,
                         layer=used_layer,
-                        verified=True,
+                        verified=not is_honest_failure and bool(data_dict.get("verified", True)),
                     )
                 elif self.pair_code and self.bridge_hub.is_connected(self.pair_code):
                     data = await self.bridge_hub.execute_remote_step(
@@ -1294,22 +1305,29 @@ class CloudToolDispatcher:
                         interrupt_bus=self.interrupt_bus,
                         wait_for_window=wait_for_window,
                     )
+                    data_dict = data if isinstance(data, dict) else {}
+                    explicit_status = str(data_dict.get("status") or "").strip().lower()
+                    is_honest_failure = (
+                        data_dict.get("ok") is False
+                        or explicit_status in {"blocked", "not_found", "failed"}
+                    )
+                    step_msg = (
+                        str(data_dict.get("detail") or data_dict.get("tab_action") or call.description or f"{call.name} completed")
+                        if data_dict
+                        else (call.description or f"{call.name} completed")
+                    )
                     res = ToolResult(
                         id=call.id,
                         name=call.name,
-                        success=True,
-                        message=(
-                            str(data["tab_action"])
-                            if isinstance(data, dict) and data.get("tab_action")
-                            else (call.description or f"{call.name} completed")
-                        ),
+                        success=not is_honest_failure,
+                        message=step_msg,
                         data=data,
                         duration_ms=(time.perf_counter() - t0) * 1000.0,
                         step_index=step_index,
                         total_steps=total_steps,
                         workflow_id=workflow_id,
                         layer=used_layer,
-                        verified=True,
+                        verified=not is_honest_failure and bool(data_dict.get("verified", True)),
                     )
                 else:
                     # Zero-Install Browser Fallback (Web Mode) when no desktop agent is paired
@@ -1387,23 +1405,57 @@ class CloudToolDispatcher:
                 )
 
         if res.success:
-            fg_after = ""
-            if isinstance(res.data, dict):
-                fg_after = str(res.data.get("window_title") or res.data.get("title") or "")
-            self.recent_context.update_from_tool_result(
-                call.name,
-                call.args,
-                res.data if isinstance(res.data, dict) else None,
-                window_title=fg_after,
-                app_hint=app_hint,
-            )
-            self.active_tab_context.update_from_tool_result(
-                call.name,
-                call.args,
-                res.data if isinstance(res.data, dict) else None,
-                window_title=fg_after,
-                app_hint=app_hint,
-            )
+            d_ok = res.data if isinstance(res.data, dict) else {}
+            if d_ok.get("tab_decision") == "closed":
+                closed_dom = extract_domain(
+                    str(d_ok.get("verified_url") or call.args.get("site") or call.args.get("url") or "")
+                )
+                if closed_dom:
+                    self.app_tab_registry.remove_browser_tab(closed_dom)
+                    if self.active_tab_context.last_domain == closed_dom:
+                        self.active_tab_context.clear()
+            else:
+                fg_after = str(d_ok.get("verified_title") or d_ok.get("window_title") or d_ok.get("title") or "")
+                self.recent_context.update_from_tool_result(
+                    call.name,
+                    call.args,
+                    d_ok if d_ok else None,
+                    window_title=fg_after,
+                    app_hint=app_hint,
+                )
+                self.active_tab_context.update_from_tool_result(
+                    call.name,
+                    call.args,
+                    d_ok if d_ok else None,
+                    window_title=fg_after,
+                    app_hint=app_hint,
+                )
+                if call.name in {"browser_task", "compose_email"}:
+                    dom_val = extract_domain(
+                        str(d_ok.get("verified_url") or d_ok.get("url") or call.args.get("site") or "")
+                    )
+                    if dom_val:
+                        self.app_tab_registry.record_browser_tab(
+                            dom_val,
+                            browser_name=str(d_ok.get("browser_name") or d_ok.get("browser_or_app") or ""),
+                            browser_process=str(d_ok.get("browser_process") or ""),
+                            hwnd=d_ok.get("hwnd"),
+                            tab_index=d_ok.get("tab_index"),
+                            tab_title=str(d_ok.get("verified_title") or d_ok.get("tab_title") or ""),
+                            last_url=str(d_ok.get("verified_url") or d_ok.get("url") or ""),
+                            last_query=str(call.args.get("query") or ""),
+                            cdp_target_id=str(d_ok.get("cdp_target_id") or ""),
+                            opened_by_agent=(d_ok.get("tab_decision") == "opened_new")
+                            if d_ok.get("tab_decision")
+                            else None,
+                        )
+                elif call.name == "launch_or_focus_app" and d_ok.get("app"):
+                    self.app_tab_registry.record_native_app(
+                        str(d_ok.get("app") or app_hint),
+                        exe=str(d_ok.get("exe") or ""),
+                        hwnd=d_ok.get("hwnd"),
+                        window_title=str(d_ok.get("window_title") or d_ok.get("verified_title") or ""),
+                    )
 
         if emit is not None:
             await emit(
@@ -1414,8 +1466,8 @@ class CloudToolDispatcher:
                     step_index=step_index,
                     total_steps=total_steps,
                     app_name=(
-                        str(res.data["browser_name"])
-                        if isinstance(res.data, dict) and res.data.get("browser_name")
+                        str(res.data.get("browser_or_app") or res.data.get("browser_name"))
+                        if isinstance(res.data, dict) and (res.data.get("browser_or_app") or res.data.get("browser_name"))
                         else (app_hint or None)
                     ),
                     tool_name=res.name,
@@ -1866,6 +1918,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
         local_relay = ClientLocalRelayBridge(emit)
         recent_context = RecentContext()
         active_tab_context = ActiveTabContext()
+        app_tab_registry = AppTabRegistry()
         dispatcher = CloudToolDispatcher(
             interrupt_bus=interrupt_bus,
             state_machine=state_machine,
@@ -1875,6 +1928,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             local_relay=local_relay,
             recent_context=recent_context,
             active_tab_context=active_tab_context,
+            app_tab_registry=app_tab_registry,
         )
 
         async def emit_bridge_telemetry(code: str = "") -> None:
@@ -1931,6 +1985,9 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
 
         def _build_session_context() -> str:
             parts: list[str] = []
+            reg_summary = load_active_registry_summary(app_tab_registry)
+            if reg_summary:
+                parts.append(f"app_tab_registry=({reg_summary})")
             tab_summary = active_tab_context.format_summary()
             if tab_summary:
                 parts.append(f"active_tab_context=({tab_summary})")

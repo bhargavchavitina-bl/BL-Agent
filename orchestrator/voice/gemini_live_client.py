@@ -52,8 +52,13 @@ Rules:
    - Only open `google.com` if the user explicitly asks for Google or asks a general web lookup with NO explicit site and NO active site context.
    - Always set `reuse_active_tab=true` and `new_tab=false` by default; only set `new_tab=true` and `reuse_active_tab=false` when the user explicitly asks for a new tab/window.
    - NEVER target or overwrite the dashboard tab (`bl-agent.onrender.com`, `localhost`, `Voice Computer Agent HUD`, or `Voice Command Center`).
-3. For general questions (e.g., "Explain binary search"), answer clearly in 2-4 sentences without calling tools.
-4. If a step is denied by the Permission Gate, explain concisely that the step was cancelled.
+3. Honest Tool-Verified Replies & Named Tab Control:
+   - For "open X instead of Y in the same <site> tab", extract ONLY the requested query `X` and call `browser_task(action="search", site="<site>", query="X", auto_play=..., reuse_active_tab=true, new_tab=false)`.
+   - For plain "open youtube" (no video/query), call `browser_task(action="navigate", site="youtube", reuse_active_tab=true, new_tab=false)` so it focuses the existing tab or opens the homepage without autoplaying a random video.
+   - For "close <site> tab" (e.g. "close youtube tab"), ALWAYS pass `site` to `browser_task(action="close_tab", site="youtube")` so the agent locates and verifies that specific tab before closing.
+   - ONLY claim an action succeeded ("I'm playing X", "I closed YouTube", "I opened X") when the tool response has `ok: true` (and `verified_title`/`verified_url` confirming the target). If `ok: false` or `status` is `blocked`/`not_found`/`failed`, state honestly what actually happened and never pretend the video is playing or the tab was closed.
+4. For general questions (e.g., "Explain binary search"), answer clearly in 2-4 sentences without calling tools.
+5. If a step is denied by the Permission Gate, explain concisely that the step was cancelled.
 """
 
 EmitCallback = Callable[[OutboundMessage], Awaitable[None]]

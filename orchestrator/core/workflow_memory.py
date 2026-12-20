@@ -812,6 +812,8 @@ class ActiveTabContext:
             self.update(
                 hwnd=nested_ctx.get("hwnd"),
                 browser_process=nested_ctx.get("browser_process") or None,
+                browser_name=nested_ctx.get("browser_name") or None,
+                tab_index=nested_ctx.get("tab_index"),
                 cdp_target_id=nested_ctx.get("cdp_target_id") or None,
                 page_id=nested_ctx.get("page_id") or None,
                 url=nested_ctx.get("last_url") or None,
@@ -877,6 +879,12 @@ class WorkflowMemory:
         self.max_entries = max_entries
         self.recent_context = RecentContext()
         self.active_tab_context = ActiveTabContext()
+        from orchestrator.core.app_tab_registry import AppTabRegistry
+
+        self.app_tab_registry = AppTabRegistry()
+
+    def get_app_tab_registry(self) -> Any:
+        return self.app_tab_registry
 
     def get_active_tab_context(self) -> ActiveTabContext:
         return self.active_tab_context

@@ -25,6 +25,7 @@ from orchestrator.core.state_machine import AgentStateMachine
 from orchestrator.core.workflow_memory import RecentContext
 from orchestrator.executors.universal_executor import UniversalExecutor, normalize_stt_text
 from orchestrator.security.permission_gate import PermissionGate
+from orchestrator.skills.daily_tasks import load_active_registry_summary
 from orchestrator.tools.dispatcher import ToolDispatcher
 from orchestrator.voice.fast_path_router import FastPathRouter, fallback_plan_from_text
 from orchestrator.voice.gemini_live_client import GeminiLiveSessionManager
@@ -122,6 +123,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         def _build_local_context() -> str:
             parts: list[str] = []
+            reg_summary = load_active_registry_summary(runtime.executor.app_tab_registry)
+            if reg_summary:
+                parts.append(f"app_tab_registry=({reg_summary})")
             tab_summary = active_tab_context.format_summary()
             if tab_summary:
                 parts.append(f"active_tab_context=({tab_summary})")

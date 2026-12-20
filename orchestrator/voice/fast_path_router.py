@@ -243,6 +243,7 @@ from orchestrator.core.workflow_memory import (
     extract_domain,
     resolve_target_site,
 )
+from orchestrator.skills.daily_tasks import extract_replace_query
 
 _NEW_TAB_RE = re.compile(
     r"\b(?:in\s+)?(?:a\s+|an\s+)?(?:new|another|separate)\s+(?:tab|window)\b",
@@ -398,6 +399,50 @@ def fallback_plan_from_text(
                     "new_tab": explicit_new_tab,
                     "reuse_active_tab": not explicit_new_tab,
                     "target_description": "first video",
+                },
+            )
+        ]
+
+    # Named tab close: "close youtube tab", "close github tab", "close gmail tab"
+    # MUST run before generic blind Ctrl+W so the agent locates & verifies the named tab first!
+    m_close_site = re.match(
+        r"^(?:(?:please|can you)\s+)?close\s+(?:the\s+)?(youtube|yt|google|gmail|github|reddit|wikipedia|whatsapp|spotify|docs|drive)\s+tab$",
+        cleaned_no_tab,
+        re.IGNORECASE,
+    )
+    if m_close_site:
+        raw_site = m_close_site.group(1).strip().lower()
+        site_norm = "youtube" if raw_site == "yt" else raw_site
+        return [
+            ToolCallRequest(
+                id=f"close-site-{site_norm}",
+                name="browser_task",
+                app_name=site_norm.capitalize(),
+                description=f"Close {site_norm} tab",
+                args={"action": "close_tab", "site": site_norm},
+            )
+        ]
+
+    # Replace-in-same-tab: "open munna bhai videos instead of avenger's doomsday trailer in the same youtube tab"
+    # MUST run before generic m_open / m_play_watch / m_videos_topic!
+    replace_query, replace_site_dom = extract_replace_query(cleaned)
+    if replace_query:
+        target_dom = replace_site_dom or (ctx_domain if ctx_domain else "youtube.com")
+        site_label = "youtube" if target_dom == "youtube.com" else target_dom
+        return [
+            ToolCallRequest(
+                id="replace-in-tab",
+                name="browser_task",
+                app_name="YouTube" if target_dom == "youtube.com" else site_label.capitalize(),
+                description=f"Open '{replace_query}' in the same {site_label} tab",
+                args={
+                    "action": "search",
+                    "site": site_label,
+                    "query": replace_query,
+                    "auto_play": target_dom == "youtube.com",
+                    "new_tab": False,
+                    "reuse_active_tab": True,
+                    "target_description": replace_query,
                 },
             )
         ]

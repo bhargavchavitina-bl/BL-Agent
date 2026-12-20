@@ -2674,6 +2674,302 @@ async def test_edge_no_orphan_tab_collapsed_youtube_play_and_no_google_leak() ->
     assert "youtube.com" in r2["url"] and "google.com" not in r2["url"]
 
 
+@pytest.mark.asyncio
+async def test_registry_real_title_replace_query_named_close_and_honest_status() -> None:
+    """Verify all 4 live-test bug fixes, AppTabRegistry, DailyTask skills, and honest ToolResult status."""
+    from orchestrator.cloud_server import CloudToolDispatcher, RemoteBridgeHub
+    from orchestrator.core.app_tab_registry import AppTabRegistry, _is_placeholder_tab_title
+    from orchestrator.core.workflow_memory import ActiveTabContext, is_protected_app_tab
+    from orchestrator.skills.daily_tasks import extract_replace_query, load_active_registry_summary, lookup_skill
+
+    # 1. Placeholder title rejection & Daily-Task skill registry
+    assert _is_placeholder_tab_title("youtube.com", "youtube.com") is True
+    assert _is_placeholder_tab_title("New tab", "youtube.com") is True
+    assert _is_placeholder_tab_title("(137) Avengers doomsday trailer", "youtube.com") is False
+    assert lookup_skill("youtube") is not None
+    assert lookup_skill("notepad") is not None
+    assert extract_replace_query("open munna bhai videos instead of avenger's doomsday trailer in the same youtube tab") == (
+        "munna bhai videos",
+        "youtube.com",
+    )
+
+    class _EdgeRegistryPlatform(FakeOSPlatform):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fg_title = "Voice Computer Agent HUD and 1 more page - Personal - Microsoft Edge"
+            self.tabs: list[dict[str, Any]] = [
+                {
+                    "hwnd": 77,
+                    "browser_process": "msedge.exe",
+                    "browser_name": "Microsoft Edge",
+                    "tab_index": 0,
+                    "tab_title": "Voice Computer Agent HUD",
+                    "url": "https://bl-agent.onrender.com/",
+                    "is_selected": True,
+                    "is_foreground": True,
+                    "is_audio_playing": False,
+                }
+            ]
+            self.hotkeys: list[list[str]] = []
+            self.inplace_urls: list[str] = []
+            self.live_seq: list[tuple[str, str]] = []
+            self.selected_log: list[tuple[int, str]] = []
+            self.active_tab_idx = 0
+            self.focused_hwnds: list[int] = []
+            self.native_hwnds: dict[str, int] = {}
+
+        def get_active_window_info(self) -> tuple[str, str]:
+            return self.fg_title, "msedge.exe"
+
+        def get_active_window_hwnd(self) -> int:
+            return self.native_hwnds.get(self.fg_title, 77)
+
+        def focus_hwnd(self, hwnd: int) -> str | None:
+            self.focused_hwnds.append(hwnd)
+            for name, h in self.native_hwnds.items():
+                if h == hwnd:
+                    self.fg_title = name
+                    return name
+            if hwnd == 77:
+                return self.fg_title
+            return None
+
+        def focus_matching_window(self, candidates: list[str]) -> str | None:
+            if any(c.lower() in {"edge", "chrome", "brave", "firefox"} for c in candidates):
+                return "Microsoft Edge"
+            return super().focus_matching_window(candidates)
+
+        def launch_entry(self, entry: AppEntry) -> bool:
+            ok = super().launch_entry(entry)
+            self.native_hwnds[entry.name] = 200 + len(self.native_hwnds)
+            return ok
+
+        def find_all_browser_tabs(self) -> list[dict[str, Any]]:
+            return [t for t in self.tabs if not is_protected_app_tab(t["url"], t["tab_title"])]
+
+        def read_active_tab_live_info(self) -> tuple[str, str]:
+            if self.live_seq:
+                return self.live_seq.pop(0)
+            if 0 <= self.active_tab_idx < len(self.tabs):
+                cur = self.tabs[self.active_tab_idx]
+                return (cur["url"] or "https://www.youtube.com/watch?v=avengers", cur["tab_title"])
+            return ("", "")
+
+        def send_hotkey(self, keys: list[str]) -> None:
+            self.hotkeys.append(keys)
+            if keys == ["ctrl", "w"] and 0 <= self.active_tab_idx < len(self.tabs):
+                if not is_protected_app_tab(self.tabs[self.active_tab_idx]["url"], self.tabs[self.active_tab_idx]["tab_title"]):
+                    self.tabs.pop(self.active_tab_idx)
+                    self.active_tab_idx = 0
+
+        def navigate_active_tab_in_place(self, url: str) -> bool:
+            self.inplace_urls.append(url)
+            if "munna" in url.lower():
+                self.tabs[self.active_tab_idx]["tab_title"] = "Munna Bhai videos - YouTube"
+                self.tabs[self.active_tab_idx]["url"] = url
+            else:
+                if len(self.tabs) == 1:
+                    self.tabs.append(
+                        {
+                            "hwnd": 77,
+                            "browser_process": "msedge.exe",
+                            "browser_name": "Microsoft Edge",
+                            "tab_index": 1,
+                            "tab_title": "(137) Avengers doomsday trailer",
+                            "url": "",  # simulates background tab without "YouTube" word!
+                            "is_selected": True,
+                            "is_foreground": True,
+                            "is_audio_playing": True,
+                        }
+                    )
+                    self.active_tab_idx = 1
+                else:
+                    self.tabs[self.active_tab_idx]["url"] = url
+            return True
+
+        def select_tab_in_window(self, hwnd: int, tab_title: str) -> bool:
+            self.selected_log.append((hwnd, tab_title))
+            for idx, t in enumerate(self.tabs):
+                if t["tab_title"] == tab_title:
+                    self.active_tab_idx = idx
+                    return True
+            return False
+
+        def capture_ui_tree(self, max_nodes: int = 80, max_depth: int = 8) -> UITreeSnapshot:
+            return UITreeSnapshot(window_title=self.fg_title, nodes=[])
+
+    bus = InterruptBus()
+    sm = AgentStateMachine(AgentMode.LISTENING)
+    gate = PermissionGate(bus, sm)
+    indexer = AppIndexer()
+    indexer.register_custom_apps(
+        [
+            AppEntry(name="Notepad", normalized_name="notepad", launch_target="notepad.exe", process_hint="notepad.exe"),
+        ]
+    )
+    tab_ctx = ActiveTabContext()
+    registry = AppTabRegistry()
+    edge = _EdgeRegistryPlatform()
+    executor = UniversalExecutor(
+        bus,
+        sm,
+        indexer,
+        gate,
+        platform=edge,
+        cdp_endpoint="http://127.0.0.1:59999",
+        active_tab_context=tab_ctx,
+        app_tab_registry=registry,
+    )
+    dispatcher = ToolDispatcher(bus, sm, executor)
+
+    # Bug #4 + Bug #1: plain "open youtube" opens homepage & stores REAL post-load title (rejecting bare "youtube.com"!)
+    edge.live_seq = [
+        ("edge://newtab", "New tab"),
+        ("https://www.youtube.com/", "youtube.com"),  # placeholder — must be skipped!
+        ("https://www.youtube.com/watch?v=avengers", "(137) Avengers doomsday trailer"),
+    ]
+    r_open = await dispatcher.execute_tool(
+        ToolCallRequest(id="t1", name="browser_task", args={"action": "navigate", "site": "youtube"})
+    )
+    assert r_open.success is True
+    assert r_open.data["ok"] is True
+    assert r_open.data["tab_decision"] == "opened_new"
+    assert r_open.data["verified_title"] == "(137) Avengers doomsday trailer"
+    assert r_open.data["browser_or_app"] == "Microsoft Edge"
+    yt_entry = registry.get_browser_tab("youtube.com")
+    assert yt_entry is not None
+    assert yt_entry.tab_title == "(137) Avengers doomsday trailer"
+    assert yt_entry.tab_index == 1
+    assert "Avengers doomsday trailer" in load_active_registry_summary(registry)
+    assert edge.hotkeys.count(["ctrl", "t"]) == 1
+
+    # Simulate returning to HUD tab in foreground (tab 0 focused)
+    edge.active_tab_idx = 0
+
+    # Bug #2: "open munna bhai videos instead of avenger's doomsday trailer in the same youtube tab"
+    # Finds "(137) Avengers doomsday trailer" via AppTabRegistry despite NO "YouTube" word & url=""!
+    rep_plan = fallback_plan_from_text(
+        "open munna bhai videos instead of avenger's doomsday trailer in the same youtube tab",
+        active_tab_context=tab_ctx,
+    )
+    assert len(rep_plan) == 1
+    assert rep_plan[0].name == "browser_task"
+    assert rep_plan[0].args["query"] == "munna bhai videos"
+    assert rep_plan[0].args["site"] == "youtube"
+    assert rep_plan[0].args["new_tab"] is False
+    edge.live_seq = [
+        ("https://www.youtube.com/watch?v=avengers", "(137) Avengers doomsday trailer"),
+        ("https://www.youtube.com/results?search_query=munna+bhai+videos", "Munna Bhai videos - YouTube"),
+    ]
+    r_rep = await dispatcher.execute_tool(rep_plan[0])
+    assert r_rep.success is True
+    assert r_rep.data["tab_decision"] == "reused"
+    assert edge.hotkeys.count(["ctrl", "t"]) == 1  # ZERO new tabs!
+    assert "munna+bhai+videos" in edge.inplace_urls[-1].lower()
+    assert registry.get_browser_tab("youtube.com").tab_title == "Munna Bhai videos - YouTube"
+
+    # Bug #3: "close youtube tab" selects YouTube FIRST even while HUD tab is active, closes ONLY YouTube
+    edge.active_tab_idx = 0
+    close_plan = fallback_plan_from_text("close youtube tab", active_tab_context=tab_ctx)
+    assert len(close_plan) == 1 and close_plan[0].args == {"action": "close_tab", "site": "youtube"}
+    edge.live_seq = [("https://www.youtube.com/results?search_query=munna+bhai+videos", "Munna Bhai videos - YouTube")]
+    r_close = await dispatcher.execute_tool(close_plan[0])
+    assert r_close.success is True
+    assert r_close.data["ok"] is True
+    assert r_close.data["tab_decision"] == "closed"
+    assert r_close.data["browser_or_app"] == "Microsoft Edge"
+    assert registry.get_browser_tab("youtube.com") is None
+    assert len(edge.tabs) == 1 and "Voice Computer Agent HUD" in edge.tabs[0]["tab_title"]
+
+    # Calling "close youtube tab" when NONE exists -> honest NOT_FOUND (never green SUCCESS!)
+    r_close_nf = await dispatcher.execute_tool(close_plan[0])
+    assert r_close_nf.success is False
+    assert r_close_nf.verified is False
+    assert r_close_nf.data["ok"] is False
+    assert r_close_nf.data["status"] == "not_found"
+    assert r_close_nf.data["tab_decision"] == "not_found"
+
+    # Generic close_tab on protected HUD tab -> honest BLOCKED (never green SUCCESS!)
+    edge.live_seq = [("https://bl-agent.onrender.com/", "Voice Computer Agent HUD")]
+    r_close_blk = await dispatcher.execute_tool(
+        ToolCallRequest(id="t-blk", name="browser_task", args={"action": "close_tab"})
+    )
+    assert r_close_blk.success is False
+    assert r_close_blk.verified is False
+    assert r_close_blk.data["ok"] is False
+    assert r_close_blk.data["status"] == "blocked"
+    assert r_close_blk.data["tab_decision"] == "blocked"
+
+    # BFCL-style native app switching: open notepad -> open youtube -> open notepad (reuses tracked hwnd!)
+    r_np1 = await dispatcher.execute_tool(
+        ToolCallRequest(id="np1", name="launch_or_focus_app", args={"app_name": "notepad"})
+    )
+    assert r_np1.success is True and r_np1.data["tab_decision"] == "launched"
+    np_hwnd = registry.get_native_app("notepad").hwnd
+    assert np_hwnd is not None
+    r_np2 = await dispatcher.execute_tool(
+        ToolCallRequest(id="np2", name="launch_or_focus_app", args={"app_name": "notepad"})
+    )
+    assert r_np2.success is True and r_np2.data["tab_decision"] == "focused"
+    assert np_hwnd in edge.focused_hwnds
+    assert edge.launched_apps.count("Notepad") == 1  # Zero duplicate launches!
+
+    # Reopening YouTube after close opens exactly 1 fresh tab (2nd Ctrl+T total)
+    edge.live_seq = [
+        ("edge://newtab", "New tab"),
+        ("https://www.youtube.com/", "YouTube"),
+    ]
+    r_reopen = await dispatcher.execute_tool(
+        ToolCallRequest(id="yt2", name="browser_task", args={"action": "navigate", "site": "youtube"})
+    )
+    assert r_reopen.success is True and r_reopen.data["tab_decision"] == "opened_new"
+    assert edge.hotkeys.count(["ctrl", "t"]) == 2
+
+    # Unverified play_first_video does NOT lie with ok=True
+    edge.live_seq = [("https://www.youtube.com/", "YouTube")]
+    r_play_fail = await dispatcher.execute_tool(
+        ToolCallRequest(id="pf1", name="browser_task", args={"action": "play_first_video", "site": "youtube"})
+    )
+    assert r_play_fail.success is False
+    assert r_play_fail.data["ok"] is False
+    assert r_play_fail.data["status"] == "not_found"
+
+    # CloudToolDispatcher maps remote ok=False/status="blocked" to ToolResult.success=False
+    class _StubRelay:
+        connected = True
+        indexed_apps = 1
+        capabilities: dict[str, Any] = {}
+
+        async def get_foreground_context(self) -> tuple[str, str]:
+            return "Voice Computer Agent HUD", "msedge.exe"
+
+        async def execute_remote_step(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {
+                "ok": False,
+                "status": "blocked",
+                "browser_or_app": "Microsoft Edge",
+                "tab_decision": "blocked",
+                "detail": "Refused Ctrl+W on protected tab",
+            }
+
+    c_reg = AppTabRegistry()
+    c_disp = CloudToolDispatcher(
+        interrupt_bus=bus,
+        state_machine=sm,
+        permission_gate=gate,
+        bridge_hub=RemoteBridgeHub(),
+        local_relay=_StubRelay(),  # type: ignore[arg-type]
+        app_tab_registry=c_reg,
+    )
+    c_res = await c_disp.execute_tool(
+        ToolCallRequest(id="c1", name="browser_task", args={"action": "close_tab", "site": "youtube"})
+    )
+    assert c_res.success is False
+    assert c_res.verified is False
+    assert "Refused Ctrl+W" in c_res.message
+
+
+
 
 
 
