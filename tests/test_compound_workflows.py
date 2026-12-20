@@ -2164,6 +2164,13 @@ async def test_single_tab_reuse_dashboard_protection_and_reconnect_persistence()
         def focus_hwnd(self, hwnd: int) -> str | None:
             return self.fg_title if hwnd == self.hwnd_counter else None
 
+        def list_browser_tabs(self, hwnd: int | None = None) -> list[dict[str, Any]]:
+            return [
+                {"name": tab, "hwnd": self.hwnd_counter, "selected": tab == self.fg_title}
+                for tab in self.tabs
+                if not is_protected_dashboard_tab(tab, "")
+            ]
+
         def select_browser_tab(self, match_candidates: list[str], hwnd: int | None = None) -> str | None:
             for tab in self.tabs:
                 if is_protected_dashboard_tab(tab, ""):
@@ -2213,7 +2220,7 @@ async def test_single_tab_reuse_dashboard_protection_and_reconnect_persistence()
     # First navigation opens the initial single agent tab (1 external open)
     r1 = await executor.browser_task(action="navigate", site="youtube", skip_permission=True)
     assert r1["reused_tab"] is False
-    assert "Opened initial agent tab:" in r1["tab_action"]
+    assert "Opened new youtube tab:" in r1["tab_action"]
     assert len(plat.opened_urls) == 1
     assert tab_ctx.opened_by_agent is True
     assert tab_ctx.last_domain == "youtube.com"
@@ -2236,7 +2243,7 @@ async def test_single_tab_reuse_dashboard_protection_and_reconnect_persistence()
     assert plan_new[0].args["reuse_active_tab"] is False
     r3 = await executor.browser_task(**plan_new[0].args, skip_permission=True)
     assert r3["reused_tab"] is False
-    assert "Opened new tab:" in r3["tab_action"]
+    assert "Opened new " in r3["tab_action"]
     assert len(plat.opened_urls) == 2
 
     # 3. CDP path skips dashboard tab and reuses YouTube tab via page.goto (0 new_page calls!)
@@ -2416,7 +2423,7 @@ async def test_cross_window_tab_discovery_normalization_tiebreak_and_exclusions(
     # Bare "open YouTube" focuses existing YouTube tab without reloading or opening a new tab
     r_focus = await executor.browser_task(action="navigate", site="youtube", skip_permission=True)
     assert r_focus["reused_tab"] is True
-    assert "Focused existing YouTube tab:" in r_focus["tab_action"]
+    assert "Reused existing YouTube tab:" in r_focus["tab_action"]
     assert plat.opened_urls == []  # 0 external opens!
     assert fresh_ctx.opened_by_agent is False  # Preserves user-opened ownership
     assert fresh_ctx.last_domain == "youtube.com"
@@ -2434,6 +2441,97 @@ async def test_cross_window_tab_discovery_normalization_tiebreak_and_exclusions(
     assert r_gh["reused_tab"] is False
     assert len(plat.opened_urls) == 1
     assert "github.com" in plat.opened_urls[0]
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_protected_tab_guard_and_youtube_intent_routing(monkeypatch: Any) -> None:
+    """Verify fail-closed refusal on protected/unreadable tabs, verified Ctrl+T blank check, and YouTube routing."""
+    from orchestrator.core.workflow_memory import ActiveTabContext, is_blank_new_tab, is_protected_app_tab
+
+    # 1. Centralized is_protected_app_tab checks hardcoded, env, dynamic extra_hosts, and Render dashboard
+    monkeypatch.setenv("APP_BASE_URL", "https://voice.mycompany.example")
+    assert is_protected_app_tab("https://bl-agent.onrender.com/", "") is True
+    assert is_protected_app_tab("https://dashboard.render.com/web/srv-123", "BL-Agent · Render") is True
+    assert is_protected_app_tab("https://voice.mycompany.example/session", "App") is True
+    assert is_protected_app_tab("https://custom-host.local:8443/", "", extra_hosts={"custom-host.local:8443"}) is True
+    assert is_protected_app_tab("", "Voice Command Center - Microsoft Edge") is True
+    assert is_protected_app_tab("https://www.youtube.com/", "YouTube") is False
+
+    # Blank new tab check
+    assert is_blank_new_tab("edge://newtab", "New Tab") is True
+    assert is_blank_new_tab("chrome://newtab/", "") is True
+    assert is_blank_new_tab("about:blank", "") is True
+    assert is_blank_new_tab("https://bl-agent.onrender.com/", "New Tab") is False
+
+    # 2. Strict YouTube intent routing (video/play/watch queries go to youtube.com, NOT google.com)
+    for phrase in ("play lo-fi music", "watch python tutorial", "funny cat videos", "search python videos"):
+        planned = fallback_plan_from_text(phrase)
+        assert len(planned) == 1, f"Expected plan for {phrase!r}"
+        assert planned[0].name == "browser_task"
+        assert planned[0].args.get("site") == "youtube"
+
+    # 3. Fail-closed refusal on protected OR unreadable tab -> opens verified blank new tab via Ctrl+T
+    class _FailClosedPlatform(FakeOSPlatform):
+        def __init__(self, live_seq: list[tuple[str, str]]) -> None:
+            super().__init__()
+            self.fg_title = "YouTube - Microsoft Edge"
+            self.live_seq = list(live_seq)
+            self.hotkeys: list[list[str]] = []
+            self.inplace_urls: list[str] = []
+
+        def find_all_browser_tabs(self) -> list[dict[str, Any]]:
+            return [
+                {"hwnd": 77, "browser_process": "msedge.exe", "tab_title": "(136) YouTube - Microsoft Edge", "url": "", "is_selected": False, "is_foreground": False, "is_audio_playing": False}
+            ]
+
+        def select_tab_in_window(self, hwnd: int, tab_title: str) -> bool:
+            return True
+
+        def read_active_tab_live_info(self) -> tuple[str, str]:
+            if self.live_seq:
+                return self.live_seq.pop(0)
+            return ("", "")
+
+        def focus_matching_window(self, candidates: list[str]) -> str | None:
+            return "Microsoft Edge"
+
+        def send_hotkey(self, keys: list[str]) -> None:
+            self.hotkeys.append(keys)
+
+        def navigate_active_tab_in_place(self, url: str) -> bool:
+            self.inplace_urls.append(url)
+            return True
+
+    bus = InterruptBus()
+    sm = AgentStateMachine(AgentMode.LISTENING)
+    gate = PermissionGate(bus, sm)
+    indexer = AppIndexer()
+
+    # Case A: live URL unexpectedly shows bl-agent.onrender.com -> REFUSES in-place Ctrl+L, opens verified Ctrl+T blank tab!
+    plat_app = _FailClosedPlatform([
+        ("https://bl-agent.onrender.com/", "Voice Command Center"),  # verify after selecting tab -> BLOCKED!
+        ("edge://newtab", "New Tab"),  # verify after Ctrl+T -> SAFE BLANK!
+    ])
+    ex_app = UniversalExecutor(bus, sm, indexer, gate, platform=plat_app, cdp_endpoint="http://127.0.0.1:59999", active_tab_context=ActiveTabContext())
+    res_app = await ex_app.safe_navigate_tab("https://www.youtube.com/results?search_query=lofi", site="youtube", query="lofi")
+    assert res_app["mode"] == "uia_verified_new_tab"
+    assert res_app["reused_tab"] is False
+    assert ["ctrl", "t"] in plat_app.hotkeys
+    assert plat_app.inplace_urls == ["https://www.youtube.com/results?search_query=lofi"]
+
+    # Case B: live URL & title are unreadable ("", "") -> REFUSES in-place action & refuses Ctrl+W close_tab!
+    plat_unreadable = _FailClosedPlatform([("", ""), ("", "")])
+    ex_un = UniversalExecutor(bus, sm, indexer, gate, platform=plat_unreadable, cdp_endpoint="http://127.0.0.1:59999", active_tab_context=ActiveTabContext())
+    res_close = await ex_un.browser_task(action="close_tab", skip_permission=True)
+    assert res_close["mode"] == "blocked_protected_tab"
+    assert ["ctrl", "w"] not in plat_unreadable.hotkeys
+
+    # Case C: close_tab on protected app tab is strictly refused
+    plat_prot_close = _FailClosedPlatform([("https://bl-agent.onrender.com/", "Voice Command Center")])
+    ex_prot = UniversalExecutor(bus, sm, indexer, gate, platform=plat_prot_close, cdp_endpoint="http://127.0.0.1:59999", active_tab_context=ActiveTabContext())
+    res_prot_close = await ex_prot.browser_task(action="close_tab", skip_permission=True)
+    assert res_prot_close["mode"] == "blocked_protected_tab"
+    assert ["ctrl", "w"] not in plat_prot_close.hotkeys
 
 
 

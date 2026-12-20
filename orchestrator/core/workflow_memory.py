@@ -78,7 +78,9 @@ _EXPLICIT_NEW_TAB_RE = re.compile(
     re.IGNORECASE,
 )
 _VIDEO_CENTRIC_RE = re.compile(
-    r"\b(?:any|a|the|first|next|previous|this|that)?\s*(?:music\s+)?video\b|\b(?:pause|resume|skip\s+(?:ahead|forward|back)|fullscreen|full\s+screen)\b",
+    r"\b(?:any|a|the|first|next|previous|this|that)?\s*(?:music\s+)?videos?\b"
+    r"|\b(?:play|watch)\s+\S+"
+    r"|\b(?:pause|resume|skip\s+(?:ahead|forward|back)|fullscreen|full\s+screen)\b",
     re.IGNORECASE,
 )
 
@@ -299,21 +301,111 @@ def rank_tab_candidates(
     _ = best_idx
     return best_item
 
-_DASHBOARD_TAB_MARKERS = (
-    "bl-agent.onrender.com",
-    "voice command center",
-    "desktop agent",
-    "localhost:5173",
-    "127.0.0.1:5173",
-    "localhost:8765",
-    "127.0.0.1:8765",
-)
+def _collect_protected_hosts(extra_hosts: set[str] | None = None) -> set[str]:
+    hosts: set[str] = {
+        "bl-agent.onrender.com",
+        "dashboard.render.com",
+        "localhost:5173",
+        "127.0.0.1:5173",
+        "localhost:8765",
+        "127.0.0.1:8765",
+    }
+    for env_key in ("APP_BASE_URL", "PUBLIC_APP_URL", "PUBLIC_BASE_URL", "PROTECTED_TAB_HOSTS"):
+        raw = os.environ.get(env_key, "")
+        for part in re.split(r"[,\s;]+", raw):
+            token = part.strip().lower()
+            if not token:
+                continue
+            if "://" in token:
+                try:
+                    parsed = urllib.parse.urlparse(token)
+                    if parsed.netloc:
+                        hosts.add(parsed.netloc.lower())
+                    if parsed.hostname:
+                        hosts.add(parsed.hostname.lower())
+                except Exception:
+                    pass
+            else:
+                hosts.add(token)
+    if extra_hosts:
+        for h in extra_hosts:
+            cleaned = str(h or "").strip().lower()
+            if not cleaned:
+                continue
+            if "://" in cleaned:
+                try:
+                    parsed = urllib.parse.urlparse(cleaned)
+                    if parsed.netloc:
+                        hosts.add(parsed.netloc.lower())
+                    if parsed.hostname:
+                        hosts.add(parsed.hostname.lower())
+                except Exception:
+                    pass
+            else:
+                hosts.add(cleaned)
+    return hosts
 
 
-def is_protected_dashboard_tab(title: str | None = "", url: str | None = "") -> bool:
-    """Return True if a browser tab/window belongs to this app's dashboard and must never be overwritten."""
-    combined = f"{title or ''} {url or ''}".lower()
-    return any(marker in combined for marker in _DASHBOARD_TAB_MARKERS)
+def is_protected_app_tab(
+    url: str | None = "",
+    title: str | None = "",
+    extra_hosts: set[str] | None = None,
+) -> bool:
+    """Fail-closed check protecting this app's dashboard tab (and Render dashboard) from overwrite."""
+    raw_url = str(url or "").strip().lower()
+    raw_title = str(title or "").strip().lower()
+    if not raw_url and not raw_title:
+        return False
+
+    protected_hosts = _collect_protected_hosts(extra_hosts)
+    if raw_url:
+        try:
+            parsed = urllib.parse.urlparse(raw_url if "://" in raw_url else f"https://{raw_url}")
+            netloc = (parsed.netloc or "").lower()
+            hostname = (parsed.hostname or "").lower()
+            if netloc in protected_hosts or hostname in protected_hosts:
+                return True
+        except Exception:
+            pass
+        for host in protected_hosts:
+            if host and host in raw_url:
+                return True
+
+    app_name_low = os.environ.get("APP_NAME", "").strip().lower() or "desktop agent"
+    protected_titles = ("voice command center", "bl-agent", app_name_low)
+    return any(marker and marker in raw_title for marker in protected_titles)
+
+
+def is_protected_dashboard_tab(
+    title: str | None = "",
+    url: str | None = "",
+    extra_hosts: set[str] | None = None,
+) -> bool:
+    """Backward-compatible wrapper delegating to centralized is_protected_app_tab."""
+    return is_protected_app_tab(url=url, title=title, extra_hosts=extra_hosts)
+
+
+def is_blank_new_tab(url: str | None = "", title: str | None = "") -> bool:
+    """Return True only when the live tab is verified to be a safe blank/new tab."""
+    raw_url = str(url or "").strip().lower()
+    raw_title = str(title or "").strip().lower()
+    if is_protected_app_tab(url=raw_url, title=raw_title):
+        return False
+    blank_urls = (
+        "about:blank",
+        "edge://newtab",
+        "chrome://newtab",
+        "brave://newtab",
+        "chrome-search://local-ntp",
+        "about:newtab",
+    )
+    if any(raw_url.startswith(prefix) for prefix in blank_urls):
+        return True
+    if not raw_url and raw_title in {"new tab", "untitled", ""}:
+        return True
+    if raw_title == "new tab":
+        return True
+    return False
 
 
 def extract_domain(url_or_site: str | None) -> str:

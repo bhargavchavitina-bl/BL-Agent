@@ -402,6 +402,46 @@ def fallback_plan_from_text(
             )
         ]
 
+    # Route video queries ("play lo-fi music", "watch python tutorial", "funny cat videos") strictly to YouTube
+    m_play_watch = re.match(r"^(?:play|watch)\s+(.+)$", cleaned_no_tab, re.IGNORECASE)
+    if m_play_watch and not re.search(r"\b(?:spotify|vlc|netflix|prime|music\s+app)\b", low):
+        yt_query = m_play_watch.group(1).strip()
+        if yt_query.lower() not in {"music", "audio", "pause", "next", "previous"}:
+            return [
+                ToolCallRequest(
+                    id="yt-play-query",
+                    name="browser_task",
+                    app_name="YouTube",
+                    description=f"Search YouTube for '{yt_query}'",
+                    args={
+                        "action": "search",
+                        "site": "youtube",
+                        "query": yt_query,
+                        "new_tab": explicit_new_tab,
+                        "reuse_active_tab": not explicit_new_tab,
+                    },
+                )
+            ]
+
+    m_videos_topic = re.match(r"^(?:search\s+(?:for\s+)?)?(.+?\s+videos?)$", cleaned_no_tab, re.IGNORECASE)
+    if m_videos_topic and "google" not in low:
+        vid_query = m_videos_topic.group(1).strip()
+        return [
+            ToolCallRequest(
+                id="yt-videos-query",
+                name="browser_task",
+                app_name="YouTube",
+                description=f"Search YouTube for '{vid_query}'",
+                args={
+                    "action": "search",
+                    "site": "youtube",
+                    "query": vid_query,
+                    "new_tab": explicit_new_tab,
+                    "reuse_active_tab": not explicit_new_tab,
+                },
+            )
+        ]
+
     m_email = re.search(
         r"(?:write|draft|compose|send)\s+(?:an?\s+)?(.+?)\s+to\s+([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})",
         cleaned,
@@ -585,7 +625,7 @@ def fallback_plan_from_text(
         explicit_site = (m_search.group(1) or "").strip().lower()
         inferred_site = explicit_site
         if not inferred_site:
-            if on_youtube:
+            if on_youtube or re.search(r"\bvideos?\b", query.lower()):
                 inferred_site = "youtube"
             elif ctx_domain == "github.com":
                 inferred_site = "github"

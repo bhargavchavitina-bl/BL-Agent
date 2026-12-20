@@ -293,6 +293,19 @@ export function App() {
     wsRef.current?.sendStop("hud_button");
   };
 
+  // Standalone backup guard against accidental in-place reload/navigation of the active dashboard tab
+  useEffect(() => {
+    if (!state.connected && !state.micActive) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, [state.connected, state.micActive]);
+
   const handleSendCommand = (text: string) => {
     // Unlock persistent output AudioContext inside the Run click gesture too
     void playerRef.current?.resume();
