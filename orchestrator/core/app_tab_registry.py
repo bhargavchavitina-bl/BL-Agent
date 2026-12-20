@@ -16,12 +16,16 @@ from orchestrator.core.workflow_memory import (
 
 
 def _is_placeholder_tab_title(title: str | None, domain: str | None = "") -> bool:
-    """Reject bare hostnames or blank/new-tab labels from overwriting a real post-load tab title."""
+    """Reject bare hostnames, loading labels, or blank/new-tab strings from overwriting real tab titles."""
     cleaned = str(title or "").strip()
     if not cleaned:
         return True
     low = cleaned.lower()
-    if low in {"new tab", "untitled", "about:blank", "browser"}:
+    if low in {"new tab", "untitled", "about:blank", "browser", "loading"}:
+        return True
+    if "title loading" in low or "(loading" in low or low.endswith("loading..."):
+        return True
+    if low.startswith("loading ") and len(low) < 28:
         return True
     dom = extract_domain(domain)
     if dom and (low == dom or low == f"www.{dom}" or low == dom.split(".")[0]):

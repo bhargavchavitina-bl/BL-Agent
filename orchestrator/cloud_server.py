@@ -1079,6 +1079,10 @@ class CloudToolDispatcher:
         self.recent_context = recent_context or RecentContext()
         self.active_tab_context = active_tab_context or ActiveTabContext()
         self.app_tab_registry = app_tab_registry or AppTabRegistry()
+        self._last_user_utterance: str = ""
+
+    def set_last_user_utterance(self, text: str) -> None:
+        self._last_user_utterance = str(text or "").strip()
 
     def set_pair_code(self, pair_code: str) -> str:
         self.pair_code = normalize_pair_code(pair_code)
@@ -1269,6 +1273,8 @@ class CloudToolDispatcher:
                         verified=False,
                     )
                 elif self.local_relay is not None and self.local_relay.connected:
+                    if call.name == "browser_task" and self._last_user_utterance and "raw_utterance" not in call.args:
+                        call.args["raw_utterance"] = self._last_user_utterance
                     data = await self.local_relay.execute_remote_step(
                         call,
                         interrupt_bus=self.interrupt_bus,
@@ -1278,7 +1284,7 @@ class CloudToolDispatcher:
                     explicit_status = str(data_dict.get("status") or "").strip().lower()
                     is_honest_failure = (
                         data_dict.get("ok") is False
-                        or explicit_status in {"blocked", "not_found", "failed"}
+                        or explicit_status in {"blocked", "not_found", "failed", "partial"}
                     )
                     step_msg = (
                         str(data_dict.get("detail") or data_dict.get("tab_action") or call.description or f"{call.name} completed")
@@ -1299,6 +1305,8 @@ class CloudToolDispatcher:
                         verified=not is_honest_failure and bool(data_dict.get("verified", True)),
                     )
                 elif self.pair_code and self.bridge_hub.is_connected(self.pair_code):
+                    if call.name == "browser_task" and self._last_user_utterance and "raw_utterance" not in call.args:
+                        call.args["raw_utterance"] = self._last_user_utterance
                     data = await self.bridge_hub.execute_remote_step(
                         self.pair_code,
                         call,
@@ -1309,7 +1317,7 @@ class CloudToolDispatcher:
                     explicit_status = str(data_dict.get("status") or "").strip().lower()
                     is_honest_failure = (
                         data_dict.get("ok") is False
-                        or explicit_status in {"blocked", "not_found", "failed"}
+                        or explicit_status in {"blocked", "not_found", "failed", "partial"}
                     )
                     step_msg = (
                         str(data_dict.get("detail") or data_dict.get("tab_action") or call.description or f"{call.name} completed")
@@ -1351,7 +1359,15 @@ class CloudToolDispatcher:
                             name=call.name,
                             success=True,
                             message=f"Opened in browser (Web Mode): {web_url}",
-                            data={"mode": "web_mode", "url": web_url},
+                            data={
+                                "ok": True,
+                                "status": "success",
+                                "browser_or_app": "Browser",
+                                "tab_decision": "opened_new",
+                                "verified_url": web_url,
+                                "mode": "web_mode",
+                                "url": web_url,
+                            },
                             duration_ms=(time.perf_counter() - t0) * 1000.0,
                             step_index=step_index,
                             total_steps=total_steps,
@@ -2036,6 +2052,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             text = normalize_stt_text(raw_text_cmd)
             if not text:
                 return
+            dispatcher.set_last_user_utterance(raw_text_cmd)
 
             handled, approved = permission_gate.try_resolve_by_voice(text)
             if handled:

@@ -124,8 +124,26 @@ def choose_execution_layer(
 
     if name == "browser_task":
         action = str(call.args.get("action") or "navigate").lower()
-        if action in {"navigate", "search", "open_url", "new_tab", "close_tab", "next_tab", "prev_tab"}:
-            return "API", ["Browser DOM", "Vision"]
+        if action in {
+            "navigate",
+            "search",
+            "open_url",
+            "focus_site",
+            "play_first_video",
+            "pause_video",
+            "resume_video",
+            "mute_video",
+            "unmute_video",
+            "next_video",
+            "skip_forward",
+            "skip_back",
+            "fullscreen",
+            "new_tab",
+            "close_tab",
+            "next_tab",
+            "prev_tab",
+        }:
+            return "API", ["Browser DOM", "Vision"] if "vision_gui" in available else ["Browser DOM"]
         if "browser_dom" in available:
             return "Browser DOM", ["UI Tree", "Vision"]
         return "UI Tree", ["Vision"]

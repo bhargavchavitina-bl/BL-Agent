@@ -134,6 +134,23 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "focus",
                     ],
                 },
+                "action_intent": {
+                    "type": "string",
+                    "enum": [
+                        "open_only",
+                        "search_only",
+                        "search_and_play",
+                        "control_existing",
+                        "close_target",
+                    ],
+                    "description": (
+                        "Strict intent: open_only (clean homepage / focus existing tab, NO query), "
+                        "search_only (results page, do NOT claim playing), "
+                        "search_and_play (navigate to results AND click/verify /watch?v=), "
+                        "control_existing (pause/resume/mute/next/fullscreen on focused YouTube tab), "
+                        "close_target (locate, verify not protected, and close named tab)."
+                    ),
+                },
                 "url": {"type": "string", "nullable": True},
                 "query": {"type": "string", "nullable": True},
                 "site": {"type": "string", "nullable": True},

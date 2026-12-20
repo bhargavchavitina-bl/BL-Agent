@@ -54,7 +54,7 @@ def build_navigation_url(
         return (
             f"https://www.youtube.com/results?search_query={encoded_q}"
             if encoded_q
-            else "https://www.youtube.com"
+            else "https://www.youtube.com/"
         )
     if site_key in {"gmail", "mail"}:
         return (

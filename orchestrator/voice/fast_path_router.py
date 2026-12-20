@@ -237,6 +237,7 @@ def _build_leave_letter(recipient: str, topic: str) -> tuple[str, str]:
     return subject, body
 
 
+from orchestrator.core.target_resolver import detect_target_overrides
 from orchestrator.core.workflow_memory import (
     ActiveTabContext,
     RecentContext,
@@ -382,11 +383,12 @@ def fallback_plan_from_text(
                     )
                 ]
 
-    # Context-dependent & video-centric playback follow-ups (works even on a fresh session!)
+    # Context-dependent & video-centric playback follow-ups ("now play the trailer", "play it", "open any video")
     if on_youtube and re.fullmatch(
-        r"(?:open|play|watch|start)\s+(?:any|a|the\s+first|first|next|that|it|this|one)?\s*(?:music\s+)?(?:video|song|track|one)?",
+        r"(?:now\s+)?(?:open|play|watch|start)\s+(?:any|a|the\s+first|first|next|the|that|it|this|one)?\s*(?:music\s+)?(?:video|trailer|song|track|one)?",
         low,
     ):
+        desc_match = re.search(r"\b(trailer|song|track|video)\b", low)
         return [
             ToolCallRequest(
                 id="ctx-yt-play",
@@ -395,10 +397,11 @@ def fallback_plan_from_text(
                 description="Play a video in the current YouTube tab",
                 args={
                     "action": "play_first_video",
+                    "action_intent": "search_and_play",
                     "site": "youtube",
                     "new_tab": explicit_new_tab,
                     "reuse_active_tab": not explicit_new_tab,
-                    "target_description": "first video",
+                    "target_description": desc_match.group(1) if desc_match else "first video",
                 },
             )
         ]
@@ -429,6 +432,7 @@ def fallback_plan_from_text(
     if replace_query:
         target_dom = replace_site_dom or (ctx_domain if ctx_domain else "youtube.com")
         site_label = "youtube" if target_dom == "youtube.com" else target_dom
+        wants_play = bool(re.match(r"^(?:play|watch)\b", cleaned.lower()))
         return [
             ToolCallRequest(
                 id="replace-in-tab",
@@ -437,12 +441,40 @@ def fallback_plan_from_text(
                 description=f"Open '{replace_query}' in the same {site_label} tab",
                 args={
                     "action": "search",
+                    "action_intent": "search_and_play" if (wants_play and target_dom == "youtube.com") else "search_only",
                     "site": site_label,
                     "query": replace_query,
-                    "auto_play": target_dom == "youtube.com",
+                    "auto_play": wants_play and target_dom == "youtube.com",
                     "new_tab": False,
                     "reuse_active_tab": True,
                     "target_description": replace_query,
+                },
+            )
+        ]
+
+    # Compound "open <query> and play it" (e.g. "open salaar trailer and play it")
+    m_open_query_play = re.match(
+        r"^(?:open|search(?:\s+for)?)\s+(.+?)\s*,?\s+and\s+(?:play|watch)(?:\s+it)?$",
+        cleaned_no_tab,
+        re.IGNORECASE,
+    )
+    if m_open_query_play and not re.match(r"^(?:youtube|yt|google|github|gmail)$", m_open_query_play.group(1).strip(), re.IGNORECASE):
+        yt_query = m_open_query_play.group(1).strip()
+        return [
+            ToolCallRequest(
+                id="yt-open-query-play",
+                name="browser_task",
+                app_name="YouTube",
+                description=f"Search YouTube for '{yt_query}' and play it",
+                args={
+                    "action": "search",
+                    "action_intent": "search_and_play",
+                    "site": "youtube",
+                    "query": yt_query,
+                    "auto_play": True,
+                    "new_tab": explicit_new_tab,
+                    "reuse_active_tab": not explicit_new_tab,
+                    "target_description": yt_query,
                 },
             )
         ]
@@ -795,10 +827,26 @@ def fallback_plan_from_text(
 
     m_open = re.match(r"^(?:open|launch|focus|switch to|start)\s+(.+)$", cleaned_no_tab, re.IGNORECASE)
     if m_open:
-        target = m_open.group(1).strip()
+        raw_target = m_open.group(1).strip()
+        force_native, force_web, _ = detect_target_overrides(cleaned)
+        target = re.sub(
+            r"\b(?:not\s+in\s+(?:a\s+|the\s+)?(?:web\s*)?(?:browser|webbrowser)|in\s+(?:a\s+|the\s+)?(?:web\s*)?(?:browser|webbrowser)|desktop\s+app|native\s+app|web\s+version|web\s+app|in\s+edge|in\s+chrome|in\s+firefox|in\s+brave)\b",
+            "",
+            raw_target,
+            flags=re.IGNORECASE,
+        ).strip(" ,.-")
         low_target = target.lower()
-        if low_target in {"youtube", "google", "gmail", "github", "reddit", "wikipedia"} or "." in low_target:
+        if not force_native and (
+            low_target in {"youtube", "google", "gmail", "github", "reddit", "wikipedia"}
+            or "." in low_target
+            or (force_web and low_target in {"whatsapp", "spotify", "discord", "telegram", "slack", "notion"})
+        ):
             use_new_tab = _resolve_new_tab(cleaned, low_target, recent_context, active_tab_context)
+            site_arg = (
+                "web.whatsapp.com" if low_target == "whatsapp"
+                else "open.spotify.com" if low_target == "spotify"
+                else target
+            )
             return [
                 ToolCallRequest(
                     id="local-1",
@@ -806,7 +854,8 @@ def fallback_plan_from_text(
                     app_name=target.capitalize(),
                     args={
                         "action": "navigate",
-                        "site": target,
+                        "action_intent": "open_only",
+                        "site": site_arg,
                         "new_tab": use_new_tab,
                         "reuse_active_tab": not use_new_tab,
                     },
@@ -816,8 +865,8 @@ def fallback_plan_from_text(
             ToolCallRequest(
                 id="local-1",
                 name="launch_or_focus_app",
-                app_name=target,
-                args={"app_name": target},
+                app_name=target or raw_target,
+                args={"app_name": target or raw_target},
             )
         ]
 

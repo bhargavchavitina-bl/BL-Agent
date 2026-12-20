@@ -473,7 +473,7 @@ def test_multi_user_paired_bridge_routing_and_isolation(
                         user_a,
                         lambda m: m.get("type") == "client_web_action",
                     )
-                    assert web_msgs[-1]["url"] == "https://www.youtube.com"
+                    assert web_msgs[-1]["url"] == "https://www.youtube.com/"
                     _recv_until(user_a, lambda m: m.get("type") == "WORKFLOW_COMPLETE")
 
                     # 2. Pair with offline code -> offline telemetry
@@ -2932,7 +2932,8 @@ async def test_registry_real_title_replace_query_named_close_and_honest_status()
     )
     assert r_play_fail.success is False
     assert r_play_fail.data["ok"] is False
-    assert r_play_fail.data["status"] == "not_found"
+    assert r_play_fail.data["status"] == "partial"
+    assert r_play_fail.data["verified_state"] == "search_results_only"
 
     # CloudToolDispatcher maps remote ok=False/status="blocked" to ToolResult.success=False
     class _StubRelay:
@@ -2967,6 +2968,289 @@ async def test_registry_real_title_replace_query_named_close_and_honest_status()
     assert c_res.success is False
     assert c_res.verified is False
     assert "Refused Ctrl+W" in c_res.message
+
+
+@pytest.mark.asyncio
+async def test_skydive_native_first_no_stray_query_video_play_and_shared_registry() -> None:
+    """Verify all 5 latest screenshot bugs: native-first WhatsApp, blocked hallucinated new_tab,
+    settled title (no 'title loading'), clean youtube homepage + verified /watch?v= click, and shared DOM/API registry.
+    """
+    from orchestrator.core.app_tab_registry import AppTabRegistry, _is_placeholder_tab_title
+    from orchestrator.core.target_resolver import (
+        classify_action_intent,
+        detect_target_overrides,
+        guard_explicit_new_tab,
+        resolve_target,
+    )
+    from orchestrator.core.workflow_memory import ActiveTabContext, is_protected_app_tab
+    from orchestrator.engine.four_layer_engine import choose_execution_layer
+
+    # 1. Native-app-first resolution & override parsing
+    assert detect_target_overrides("Open what's app not in webbrowser") == (True, False, False)
+    assert detect_target_overrides("open whatsapp in browser") == (False, True, False)
+    assert detect_target_overrides("open youtube in a new tab") == (False, False, True)
+    assert guard_explicit_new_tab(True, "open salaar trailer and play it") is False
+    assert guard_explicit_new_tab(True, "open youtube in a new tab") is True
+    assert _is_placeholder_tab_title("youtube (title loading)", "youtube.com") is True
+    assert _is_placeholder_tab_title("(137) salaar trailer - YouTube", "youtube.com") is False
+
+    indexer = AppIndexer(include_builtins=False)
+    indexer.register_custom_apps(
+        [
+            AppEntry(
+                name="WhatsApp",
+                normalized_name="whatsapp",
+                launch_target=r"shell:AppsFolder\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",
+                launch_type="uwp",
+                source="start_apps",
+                aliases=["whatsapp", "whats app"],
+            ),
+        ]
+    )
+    registry = AppTabRegistry()
+
+    r_wa_native = resolve_target("what's app", raw_utterance="open what's app", app_tab_registry=registry, app_indexer=indexer)
+    assert r_wa_native.resolved_mode == "native_app"
+    assert r_wa_native.app_entry is not None and r_wa_native.app_entry.launch_type == "uwp"
+
+    r_wa_web = resolve_target("whatsapp", raw_utterance="open whatsapp in browser", app_tab_registry=registry, app_indexer=indexer)
+    assert r_wa_web.resolved_mode == "new_tab"
+    assert r_wa_web.site_domain == "web.whatsapp.com"
+    assert r_wa_web.force_web is True
+
+    r_yt = resolve_target("youtube", raw_utterance="open youtube", app_tab_registry=registry, app_indexer=indexer)
+    assert r_yt.resolved_mode == "new_tab"
+    assert r_yt.site_domain == "youtube.com"
+    assert r_yt.new_tab_reason == "no_existing_tab"
+
+    # Layer routing keeps navigation/playback unified under API
+    assert choose_execution_layer(ToolCallRequest(name="browser_task", args={"action": "play_first_video"}))[0] == "API"
+    assert classify_action_intent("open youtube", action="navigate") == "open_only"
+    assert classify_action_intent("open salaar trailer and play it", action="search", query="salaar trailer", auto_play=True) == "search_and_play"
+    assert classify_action_intent("search salaar trailer on youtube", action="search", query="salaar trailer") == "search_only"
+
+    # 2. Mock Edge platform for end-to-end execution checks
+    class _SkydiveEdgePlatform(FakeOSPlatform):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fg_title = "Voice Computer Agent HUD"
+            self.tabs: list[dict[str, Any]] = [
+                {
+                    "hwnd": 99,
+                    "browser_process": "msedge.exe",
+                    "browser_name": "Microsoft Edge",
+                    "tab_index": 0,
+                    "tab_title": "Voice Computer Agent HUD",
+                    "url": "https://bl-agent.onrender.com/",
+                    "is_selected": True,
+                    "is_foreground": True,
+                    "is_audio_playing": False,
+                }
+            ]
+            self.active_tab_idx = 0
+            self.hotkeys: list[list[str]] = []
+            self.inplace_urls: list[str] = []
+            self.live_seq: list[tuple[str, str]] = []
+            self.click_should_succeed = True
+            self.click_calls: list[str] = []
+
+        def get_active_window_info(self) -> tuple[str, str]:
+            return self.fg_title, "msedge.exe"
+
+        def get_active_window_hwnd(self) -> int:
+            return 99
+
+        def focus_hwnd(self, hwnd: int) -> str | None:
+            return self.fg_title if hwnd == 99 else None
+
+        def focus_matching_window(self, candidates: list[str]) -> str | None:
+            if any(c.lower() in {"edge", "chrome", "brave", "firefox"} for c in candidates):
+                return "Microsoft Edge"
+            return super().focus_matching_window(candidates)
+
+        def find_all_browser_tabs(self) -> list[dict[str, Any]]:
+            return [t for t in self.tabs if not is_protected_app_tab(t["url"], t["tab_title"])]
+
+        def read_active_tab_live_info(self) -> tuple[str, str]:
+            if self.live_seq:
+                return self.live_seq.pop(0)
+            cur = self.tabs[self.active_tab_idx]
+            return cur["url"], cur["tab_title"]
+
+        def send_hotkey(self, keys: list[str]) -> None:
+            self.hotkeys.append(keys)
+
+        def navigate_active_tab_in_place(self, url: str) -> bool:
+            self.inplace_urls.append(url)
+            if len(self.tabs) == 1:
+                self.tabs.append(
+                    {
+                        "hwnd": 99,
+                        "browser_process": "msedge.exe",
+                        "browser_name": "Microsoft Edge",
+                        "tab_index": 1,
+                        "tab_title": "(137) YouTube",
+                        "url": url,
+                        "is_selected": True,
+                        "is_foreground": True,
+                        "is_audio_playing": False,
+                    }
+                )
+                self.active_tab_idx = 1
+            else:
+                self.tabs[self.active_tab_idx]["url"] = url
+                if "search_query=" in url:
+                    self.tabs[self.active_tab_idx]["tab_title"] = "(137) salaar trailer - YouTube"
+            return True
+
+        def select_tab_in_window(self, hwnd: int, tab_title: str) -> bool:
+            for idx, t in enumerate(self.tabs):
+                if t["tab_title"] == tab_title:
+                    self.active_tab_idx = idx
+                    return True
+            return False
+
+        def click_youtube_video_result(self, query: str = "") -> tuple[bool, str]:
+            self.click_calls.append(query)
+            if not self.click_should_succeed:
+                return False, ""
+            self.tabs[self.active_tab_idx]["url"] = "https://www.youtube.com/watch?v=salaar123"
+            self.tabs[self.active_tab_idx]["tab_title"] = "Salaar Theatrical Trailer - YouTube"
+            return True, "Salaar Theatrical Trailer"
+
+    bus = InterruptBus()
+    sm = AgentStateMachine(AgentMode.LISTENING)
+    gate = PermissionGate(bus, sm)
+    tab_ctx = ActiveTabContext()
+    edge = _SkydiveEdgePlatform()
+    executor = UniversalExecutor(
+        bus,
+        sm,
+        indexer,
+        gate,
+        platform=edge,
+        cdp_endpoint="http://127.0.0.1:59999",
+        active_tab_context=tab_ctx,
+        app_tab_registry=registry,
+    )
+    dispatcher = ToolDispatcher(bus, sm, executor)
+
+    # A. "open what's app" launches installed UWP WhatsApp Desktop (0 browser calls!)
+    dispatcher.set_last_user_utterance("open what's app")
+    r_wa = await dispatcher.execute_tool(
+        ToolCallRequest(id="wa1", name="launch_or_focus_app", args={"app_name": "what's app"})
+    )
+    assert r_wa.success is True
+    assert r_wa.data["resolved_mode"] == "native_app"
+    assert edge.launched_apps == ["WhatsApp"]
+    assert edge.inplace_urls == [] and edge.opened_urls == []
+
+    # B. "open youtube" produces CLEAN https://www.youtube.com/ (NO ?search_query=), waits past "youtube (title loading)"!
+    dispatcher.set_last_user_utterance("open youtube")
+    edge.live_seq = [
+        ("edge://newtab", "New tab"),
+        ("https://www.youtube.com/", "youtube (title loading)"),
+        ("https://www.youtube.com/", "(137) salaar trailer - YouTube"),
+    ]
+    r_yt_open = await dispatcher.execute_tool(
+        ToolCallRequest(
+            id="yt-clean",
+            name="browser_task",
+            args={"action": "navigate", "action_intent": "open_only", "site": "youtube", "query": "stray_should_strip"},
+        )
+    )
+    assert r_yt_open.success is True
+    assert edge.inplace_urls[-1] == "https://www.youtube.com/"
+    assert "search_query" not in edge.inplace_urls[-1]
+    assert "title loading" not in r_yt_open.data["tab_title"].lower()
+    assert "explicit_new_tab" not in r_yt_open.data["detail"]
+    assert r_yt_open.data["new_tab_reason"] == "no_existing_tab"
+    assert registry.get_browser_tab("youtube.com").tab_title == "(137) salaar trailer - YouTube"
+
+    # C. Hallucinated new_tab=True from LLM for "open salaar trailer and play it" is IGNORED -> reuses tab & plays!
+    dispatcher.set_last_user_utterance("open salaar trailer and play it")
+    edge.tabs[1]["tab_title"] = "(137) salaar trailer - YouTube"
+    r_play = await dispatcher.execute_tool(
+        ToolCallRequest(
+            id="yt-play",
+            name="browser_task",
+            args={
+                "action": "search",
+                "action_intent": "search_and_play",
+                "site": "youtube",
+                "query": "salaar trailer",
+                "auto_play": True,
+                "new_tab": True,  # hallucinated LLM flag!
+                "reuse_active_tab": False,
+            },
+        )
+    )
+    assert r_play.success is True
+    assert r_play.data["tab_decision"] == "reused"
+    assert r_play.data["verified_state"] == "playing"
+    assert "/watch?v=" in r_play.data["verified_url"]
+    assert edge.hotkeys.count(["ctrl", "t"]) == 1  # Still ONLY 1 tab opened!
+
+    # D. Follow-up "now play the trailer" on an already-loaded /results tab clicks in-place (0 reloads, 0 new tabs!)
+    edge.tabs[1]["url"] = "https://www.youtube.com/results?search_query=salaar+trailer"
+    edge.tabs[1]["tab_title"] = "(137) salaar trailer - YouTube"
+    urls_before = list(edge.inplace_urls)
+    dispatcher.set_last_user_utterance("now play the trailer")
+    r_now_play = await dispatcher.execute_tool(
+        ToolCallRequest(
+            id="yt-now",
+            name="browser_task",
+            args={"action": "play_first_video", "action_intent": "search_and_play", "site": "youtube", "target_description": "trailer"},
+        )
+    )
+    assert r_now_play.success is True
+    assert r_now_play.data["verified_state"] == "playing"
+    assert edge.inplace_urls == urls_before  # 0 reloads!
+    assert edge.hotkeys.count(["ctrl", "t"]) == 1  # 0 new tabs!
+
+    # E. Failed video click returns honest PARTIAL (NOT green SUCCESS!)
+    edge.tabs[1]["url"] = "https://www.youtube.com/results?search_query=salaar+trailer"
+    edge.tabs[1]["tab_title"] = "(137) salaar trailer - YouTube"
+    edge.click_should_succeed = False
+    dispatcher.set_last_user_utterance("open salaar trailer and play it")
+    r_partial = await dispatcher.execute_tool(
+        ToolCallRequest(
+            id="yt-partial",
+            name="browser_task",
+            args={"action": "search", "action_intent": "search_and_play", "site": "youtube", "query": "salaar trailer", "auto_play": True},
+        )
+    )
+    assert r_partial.success is False
+    assert r_partial.verified is False
+    assert r_partial.data["status"] == "partial"
+    assert r_partial.data["verified_state"] == "search_results_only"
+    assert "couldn't start the video" in r_partial.message
+
+    # F. Shared registry across Browser DOM (tab added via DOM) and API browser_task reuse
+    registry.record_browser_tab(
+        "github.com",
+        browser_name="Microsoft Edge",
+        hwnd=99,
+        tab_index=2,
+        tab_title="Octocat Repos",
+        last_url="https://github.com/octocat",
+    )
+    edge.tabs.append(
+        {
+            "hwnd": 99,
+            "browser_process": "msedge.exe",
+            "browser_name": "Microsoft Edge",
+            "tab_index": 2,
+            "tab_title": "Octocat Repos",
+            "url": "",
+            "is_selected": False,
+            "is_foreground": False,
+            "is_audio_playing": False,
+        }
+    )
+    found_gh = await executor.find_existing_site_tab("github.com")
+    assert found_gh is not None and found_gh["tab_title"] == "Octocat Repos"
+
 
 
 

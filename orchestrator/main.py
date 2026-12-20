@@ -171,6 +171,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             text = normalize_stt_text(raw_text_cmd)
             if not text:
                 return
+            runtime.pipeline.set_last_user_utterance(raw_text_cmd)
 
             # 1. Pending permission confirmation by voice
             handled, approved = runtime.permission_gate.try_resolve_by_voice(text)

@@ -34,6 +34,13 @@ from orchestrator.core.event_types import (
 )
 from orchestrator.core.interrupt_bus import InterruptBus, OperationAbortedError
 from orchestrator.core.state_machine import AgentStateMachine
+from orchestrator.core.target_resolver import (
+    ActionIntent,
+    classify_action_intent,
+    detect_target_overrides,
+    guard_explicit_new_tab,
+    resolve_target,
+)
 from orchestrator.core.workflow_memory import (
     ActiveTabContext,
     browser_display_name,
@@ -298,6 +305,18 @@ class WindowsPlatformAdapter:
     def launch_entry(self, entry: AppEntry) -> bool:
         target = entry.launch_target
         if sys.platform == "win32":
+            # Dynamic Store/UWP/MSIX launch via explorer.exe shell:AppsFolder\<AppID>
+            if entry.launch_type == "uwp" or target.lower().startswith("shell:appsfolder\\"):
+                try:
+                    subprocess.Popen(
+                        ["explorer.exe", target],
+                        shell=False,
+                        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+                    )
+                    return True
+                except OSError as exc:
+                    logger.warning("Failed to launch UWP app %s: %s", target, exc)
+                    return False
             try:
                 os.startfile(target)  # type: ignore[attr-defined]
                 return True
@@ -666,6 +685,114 @@ class WindowsPlatformAdapter:
             logger.debug("navigate_active_tab_in_place failed: %s", exc)
             return False
 
+    def click_youtube_video_result(self, query: str = "") -> tuple[bool, str]:
+        """UIA Path 2: find & invoke a YouTube search-result video link inside the active browser pane."""
+        if sys.platform != "win32":
+            return False, ""
+        skip_labels = {
+            "home",
+            "youtube home",
+            "shorts",
+            "subscriptions",
+            "sign in",
+            "skip navigation",
+            "search",
+            "history",
+            "you",
+            "explore",
+            "library",
+            "filters",
+            "settings",
+            "help",
+            "send feedback",
+            "about",
+            "press",
+            "copyright",
+            "contact",
+            "creators",
+            "advertise",
+            "developers",
+            "terms",
+            "privacy",
+            "policy & safety",
+            "how youtube works",
+            "test new features",
+            "show more",
+            "clear",
+            "dismiss",
+            "all",
+            "videos",
+            "unwatched",
+            "watched",
+            "recently uploaded",
+            "live",
+            "music",
+            "gaming",
+            "news",
+            "podcasts",
+            "mixes",
+            "new to you",
+        }
+        generic_words = {"first", "video", "trailer", "play", "the", "a", "an", "it", "now", "watch", "on", "youtube"}
+        q_tokens = [
+            tok
+            for tok in re.findall(r"[a-z0-9]+", str(query or "").lower())
+            if len(tok) >= 2 and tok not in generic_words
+        ]
+        try:
+            import uiautomation as auto
+
+            with auto.UIAutomationInitializerInThread():
+                root = auto.GetForegroundControl()
+                if root is None:
+                    return False, ""
+                proc_name = self._pid_to_name(root.ProcessId).lower()
+                if proc_name not in BROWSER_PROCESS_NAMES:
+                    return False, ""
+                candidates: list[tuple[int, Any, str]] = []
+                stack: list[tuple[Any, int]] = [(root, 0)]
+                while stack and len(candidates) < 40:
+                    ctrl, depth = stack.pop()
+                    ctype = getattr(ctrl, "ControlTypeName", "")
+                    cname = (getattr(ctrl, "Name", "") or "").strip()
+                    if ctype == "HyperlinkControl" and len(cname) >= 12:
+                        low_n = cname.lower()
+                        if low_n not in skip_labels and not low_n.startswith(("http://", "https://", "search with")):
+                            if "short" not in low_n or "short" in str(query or "").lower():
+                                score = sum(1 for tok in q_tokens if tok in low_n)
+                                if not q_tokens or score > 0 or len(cname) >= 24:
+                                    # Keep discovery order tiebreak by storing (score, order_bonus)
+                                    candidates.append((score, ctrl, cname))
+                    if depth < 10:
+                        try:
+                            for child in reversed(ctrl.GetChildren()):
+                                stack.append((child, depth + 1))
+                        except Exception:
+                            pass
+                if not candidates:
+                    return False, ""
+                # Pick highest keyword match; preserve DOM top-to-bottom order on ties
+                best_score = max(c[0] for c in candidates)
+                best_ctrl, best_name = next((ctrl, name) for sc, ctrl, name in candidates if sc == best_score)
+                try:
+                    inv = best_ctrl.GetInvokePattern()
+                    inv.Invoke()
+                    return True, best_name
+                except Exception:
+                    try:
+                        best_ctrl.Click(simulateMove=False)
+                        return True, best_name
+                    except Exception:
+                        rect = getattr(best_ctrl, "BoundingRectangle", None)
+                        if rect and rect.width() > 0 and rect.height() > 0:
+                            cx = (int(rect.left) + int(rect.right)) // 2
+                            cy = (int(rect.top) + int(rect.bottom)) // 2
+                            auto.Click(cx, cy)
+                            return True, best_name
+        except Exception as exc:
+            logger.debug("click_youtube_video_result UIA failed: %s", exc)
+        return False, ""
+
     def capture_ui_tree(self, max_nodes: int = 80, max_depth: int = 8) -> UITreeSnapshot:
         if sys.platform != "win32":
             return UITreeSnapshot()
@@ -884,20 +1011,26 @@ class UniversalExecutor(BaseExecutor):
         self.app_tab_registry: AppTabRegistry = app_tab_registry or AppTabRegistry()
         self.extra_protected_hosts: set[str] = set(extra_protected_hosts or set())
         self._committed_partial: str = ""
+        self._last_user_utterance: str = ""
 
-    async def _wait_for_real_tab_metadata(
+    def set_last_user_utterance(self, text: str) -> None:
+        self._last_user_utterance = str(text or "").strip()
+
+    async def wait_for_settled_tab_metadata(
         self,
         *,
-        expected_domain: str,
+        hwnd: int | None = None,
+        expected_domain: str = "",
         page: Any = None,
-        max_wait_s: float = 1.2,
+        timeout_s: float = 4.0,
+        poll_interval_s: float = 0.25,
         gen: int | None = None,
     ) -> tuple[str, str, int | None]:
-        """Poll post-load tab title, URL, and tab_index until settled (rejecting bare hostnames/New tab)."""
+        """Poll every ~250ms up to timeout_s until tab title/URL settles (never returning placeholder loading strings)."""
         real_title = ""
         real_url = ""
         tab_index: int | None = None
-        deadline = time.monotonic() + max(0.0, max_wait_s)
+        deadline = time.monotonic() + max(0.0, timeout_s)
 
         if page is not None:
             while True:
@@ -913,7 +1046,7 @@ class UniversalExecutor(BaseExecutor):
                     break
                 if time.monotonic() >= deadline:
                     break
-                await self.sleep_checked(0.16, expected_generation=gen)
+                await self.sleep_checked(poll_interval_s, expected_generation=gen)
             return real_title, real_url, None
 
         live_info_fn = getattr(self.platform, "read_active_tab_live_info", None)
@@ -940,13 +1073,17 @@ class UniversalExecutor(BaseExecutor):
                     break
                 if time.monotonic() >= deadline:
                     break
-                await self.sleep_checked(0.16, expected_generation=gen)
+                await self.sleep_checked(poll_interval_s, expected_generation=gen)
 
         find_all_fn = getattr(self.platform, "find_all_browser_tabs", None)
         if callable(find_all_fn):
             try:
                 tabs = list(await self.run_blocking_checked(find_all_fn, expected_generation=gen) or [])
                 selected = [t for t in tabs if t.get("is_selected") and t.get("is_foreground")]
+                if hwnd is not None:
+                    hwnd_sel = [t for t in tabs if t.get("hwnd") is not None and int(t["hwnd"]) == int(hwnd) and t.get("is_selected")]
+                    if hwnd_sel:
+                        selected = hwnd_sel
                 if not selected:
                     selected = [t for t in tabs if t.get("is_selected")]
                 if selected:
@@ -955,13 +1092,185 @@ class UniversalExecutor(BaseExecutor):
                         tab_index = int(sel["tab_index"])
                     sel_title = str(sel.get("tab_title") or "").strip()
                     sel_url = str(sel.get("url") or "").strip()
-                    if not real_title and sel_title and not is_protected_app_tab(sel_url, sel_title, self.extra_protected_hosts) and not _is_placeholder_tab_title(sel_title, expected_domain):
+                    if (
+                        not real_title
+                        and sel_title
+                        and not is_protected_app_tab(sel_url, sel_title, self.extra_protected_hosts)
+                        and not _is_placeholder_tab_title(sel_title, expected_domain)
+                    ):
                         real_title = sel_title
                     if not real_url and sel_url:
                         real_url = sel_url
             except Exception:
                 pass
         return real_title, real_url, tab_index
+
+    async def _wait_for_real_tab_metadata(
+        self,
+        *,
+        expected_domain: str,
+        page: Any = None,
+        max_wait_s: float = 4.0,
+        gen: int | None = None,
+    ) -> tuple[str, str, int | None]:
+        return await self.wait_for_settled_tab_metadata(
+            expected_domain=expected_domain,
+            page=page,
+            timeout_s=max_wait_s,
+            poll_interval_s=0.25,
+            gen=gen,
+        )
+
+    async def _click_youtube_video_result(
+        self,
+        query: str,
+        *,
+        page: Any = None,
+        initial_title: str = "",
+        initial_url: str = "",
+        gen: int | None = None,
+    ) -> tuple[bool, str, str, str]:
+        """Actually click a YouTube video result and verify /watch?v= (or title change from search results)."""
+        q_clean = str(query or "").strip()
+        want_shorts = "short" in q_clean.lower()
+
+        # Path 1 — Playwright / CDP DOM (preferred when active)
+        if page is not None:
+            selectors = (
+                "#contents ytd-video-renderer a#video-title",
+                'a#video-title[href*="/watch?v="]',
+                'a[href*="/watch?v="]',
+            )
+            clicked = False
+            picked_label = ""
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel)
+                    cnt = await loc.count()
+                    if cnt <= 0:
+                        continue
+                    generic_words = {"first", "video", "trailer", "play", "the", "a", "an", "it", "now", "watch"}
+                    q_tokens = [t for t in re.findall(r"[a-z0-9]+", q_clean.lower()) if len(t) >= 2 and t not in generic_words]
+                    chosen = None
+                    best_score = -1
+                    for idx in range(min(cnt, 10)):
+                        cand = loc.nth(idx)
+                        try:
+                            href = str(await cand.get_attribute("href") or "")
+                            if not want_shorts and "/shorts/" in href:
+                                continue
+                            text = str(await cand.inner_text() or "").strip()
+                        except Exception:
+                            href = ""
+                            text = ""
+                        score = sum(1 for tok in q_tokens if tok in text.lower()) if q_tokens else 0
+                        if chosen is None or score > best_score:
+                            chosen = cand
+                            best_score = score
+                            picked_label = text
+                        if q_tokens and score == len(q_tokens):
+                            break
+                    if chosen is None:
+                        chosen = loc.first
+                    await chosen.click()
+                    clicked = True
+                    break
+                except Exception:
+                    continue
+
+            if not clicked:
+                return (
+                    False,
+                    initial_title,
+                    initial_url,
+                    f"I opened YouTube search for {q_clean or 'your request'}, but couldn't start the video automatically.",
+                )
+
+            deadline = time.monotonic() + 6.0
+            final_url = str(getattr(page, "url", "") or initial_url)
+            final_title = initial_title
+            while time.monotonic() <= deadline:
+                if gen is not None:
+                    self.check_abort(gen)
+                final_url = str(getattr(page, "url", "") or "")
+                try:
+                    final_title = str(await page.title() or "").strip()
+                except Exception:
+                    final_title = ""
+                if "/watch?v=" in final_url:
+                    shown = final_title if (final_title and not _is_placeholder_tab_title(final_title, "youtube.com")) else (picked_label or final_url)
+                    return (True, shown, final_url, f"Clicked video result: {shown} -> verified {final_url}")
+                await self.sleep_checked(0.25, expected_generation=gen)
+
+            return (
+                False,
+                final_title,
+                final_url,
+                f"I opened YouTube search for {q_clean or 'your request'}, but couldn't verify playback started.",
+            )
+
+        # Path 2 — Windows UIA fallback when CDP is unavailable
+        clicked_uia = False
+        picked_label = ""
+        click_yt_fn = getattr(self.platform, "click_youtube_video_result", None)
+        if callable(click_yt_fn):
+            res_click = await self.run_blocking_checked(click_yt_fn, q_clean, expected_generation=gen)
+            if isinstance(res_click, tuple) and len(res_click) == 2:
+                clicked_uia = bool(res_click[0])
+                picked_label = str(res_click[1] or "")
+        else:
+            try:
+                await self.desktop_interact(
+                    action="click",
+                    target_description=q_clean or "video",
+                    skip_permission=True,
+                )
+                clicked_uia = True
+                picked_label = q_clean
+            except Exception:
+                clicked_uia = False
+
+        if not clicked_uia:
+            return (
+                False,
+                initial_title,
+                initial_url,
+                f"I opened YouTube search for {q_clean or 'your request'}, but couldn't start the video automatically.",
+            )
+
+        live_info_fn = getattr(self.platform, "read_active_tab_live_info", None)
+        deadline = time.monotonic() + 4.0
+        final_url = initial_url
+        final_title = initial_title
+        while time.monotonic() <= deadline:
+            if gen is not None:
+                self.check_abort(gen)
+            if callable(live_info_fn):
+                cand_u, cand_t = await self.run_blocking_checked(live_info_fn, expected_generation=gen)
+                if cand_u:
+                    final_url = str(cand_u).strip()
+                if cand_t:
+                    final_title = str(cand_t).strip()
+            title_changed = bool(
+                final_title
+                and initial_title
+                and final_title.lower() != initial_title.lower()
+                and not _is_placeholder_tab_title(final_title, "youtube.com")
+                and "/results?" not in final_url
+            )
+            if "/watch?v=" in final_url or title_changed:
+                shown = final_title if (final_title and not _is_placeholder_tab_title(final_title, "youtube.com")) else (picked_label or final_url)
+                return (True, shown, final_url, f"Clicked video result: {shown} -> verified {final_url or shown}")
+            if not callable(live_info_fn):
+                break
+            await self.sleep_checked(0.25, expected_generation=gen)
+
+        return (
+            False,
+            final_title,
+            final_url,
+            f"I opened YouTube search for {q_clean or 'your request'}, but couldn't start the video automatically.",
+        )
 
     def add_protected_host(self, host_or_origin: str) -> None:
         cleaned = str(host_or_origin or "").strip()
@@ -1200,13 +1509,16 @@ class UniversalExecutor(BaseExecutor):
                 if callable(get_hwnd_fn)
                 else None
             )
-            real_title, real_url, tab_idx = await self._wait_for_real_tab_metadata(
+            real_title, real_url, tab_idx = await self.wait_for_settled_tab_metadata(
+                hwnd=hwnd_val,
                 expected_domain=target_domain,
-                max_wait_s=1.2,
+                timeout_s=4.0,
+                poll_interval_s=0.25,
                 gen=gen,
             )
             resolved_url = real_url or target_url
-            display_title = real_title or f"{display_label} (title loading)"
+            # NEVER cache placeholder "youtube (title loading)" in active_tab_context or app_tab_registry!
+            display_title = real_title or resolved_url
             self.active_tab_context.update(
                 hwnd=hwnd_val,
                 browser_process=fg_proc or "",
@@ -1244,12 +1556,13 @@ class UniversalExecutor(BaseExecutor):
                 mode="uia_verified_new_tab",
                 url=resolved_url,
                 title=display_title,
-                tab_title=real_title or display_title,
+                tab_title=real_title,
                 tab_index=tab_idx,
                 browser_name=b_name,
                 hwnd=hwnd_val,
                 browser_process=fg_proc or "",
                 reused_tab=False,
+                new_tab_reason=reason,
                 tab_action=tab_action,
                 active_tab_context=self.active_tab_context.to_dict(),
             )
@@ -1469,24 +1782,42 @@ class UniversalExecutor(BaseExecutor):
                 emit=emit,
             )
 
-        # If target resolves to a known website (e.g. "YouTube", "Gmail", "GitHub"),
-        # discover and focus any already-open tab across all browser windows first.
-        target_site_dom, explicit_new = resolve_target_site(normalized_app, None)
-        if target_site_dom and target_site_dom != "google.com":
-            nav_res = await self.navigate_single_tab(
+        # Unified native-app-first Skydive resolution:
+        # recent registry -> running native app -> installed native app -> existing tab -> 1 new tab
+        raw_utt = self._last_user_utterance or normalized_app
+        force_native, force_web, explicit_new = detect_target_overrides(raw_utt)
+        resolution = resolve_target(
+            normalized_app,
+            raw_utterance=raw_utt,
+            app_tab_registry=self.app_tab_registry,
+            app_indexer=self.app_indexer,
+            extra_protected_hosts=self.extra_protected_hosts,
+        )
+        # If target is web-only (like YouTube) OR user explicitly asked for browser ("in browser"):
+        if force_web or (
+            not force_native
+            and resolution.resolved_mode in {"existing_tab", "new_tab"}
+            and resolution.site_domain
+            and resolution.site_domain != "google.com"
+        ):
+            target_site_dom = resolution.site_domain
+            nav_res = await self.safe_navigate_tab(
                 build_navigation_url(site=target_site_dom),
                 site=target_site_dom,
                 reuse_active_tab=not explicit_new,
                 focus_only_if_found=True,
+                raw_utterance=raw_utt,
                 gen=gen,
             )
             return {
                 "app": target_site_dom,
+                "resolved_mode": "existing_tab" if nav_res.get("reused_tab") else "new_tab",
+                "trace": resolution.trace,
                 "launch_status": "focused_existing_tab" if nav_res.get("reused_tab") else "launched",
                 **nav_res,
             }
 
-        entry = self.app_indexer.resolve(normalized_app)
+        entry = resolution.app_entry or self.app_indexer.resolve(normalized_app)
         app_label = entry.name if entry else app_name
         app_exe = (entry.process_hint or "") if entry else ""
         candidates = [normalized_app, app_name]
@@ -1495,7 +1826,7 @@ class UniversalExecutor(BaseExecutor):
             if entry.process_hint:
                 candidates.append(entry.process_hint.replace(".exe", ""))
 
-        # 1. Restore/focus previously tracked native app hwnd first
+        # Step A: Restore/focus previously tracked native app hwnd first
         tracked_app = self.app_tab_registry.get_native_app(app_label)
         focus_hwnd_fn = getattr(self.platform, "focus_hwnd", None)
         if tracked_app is not None and tracked_app.hwnd is not None and callable(focus_hwnd_fn):
@@ -1517,7 +1848,8 @@ class UniversalExecutor(BaseExecutor):
                     browser_or_app=app_label,
                     tab_decision="focused",
                     verified_title=str(restored_title),
-                    detail=f"Focused {app_label}: {restored_title}",
+                    detail=f"Checked registry & local apps -> {app_label} (native_app, focused)",
+                    resolved_mode="native_app",
                     app=app_label,
                     exe=app_exe or tracked_app.exe,
                     hwnd=int(tracked_app.hwnd),
@@ -1525,7 +1857,7 @@ class UniversalExecutor(BaseExecutor):
                     launch_status="focused",
                 )
 
-        # 2. Scan open windows before launching a new instance
+        # Step B: Scan running native desktop windows before launching a new instance
         focused = await self.run_blocking_checked(
             self.platform.focus_matching_window,
             candidates,
@@ -1550,7 +1882,8 @@ class UniversalExecutor(BaseExecutor):
                 browser_or_app=app_label,
                 tab_decision="focused",
                 verified_title=str(focused),
-                detail=f"Focused {app_label}: {focused}",
+                detail=f"Checked running apps -> {app_label} (native_app, focused)",
+                resolved_mode="native_app",
                 app=app_label,
                 exe=app_exe,
                 hwnd=hwnd_val,
@@ -1602,7 +1935,8 @@ class UniversalExecutor(BaseExecutor):
                 browser_or_app=entry.name,
                 tab_decision="launched",
                 verified_title=ready.window_title,
-                detail=f"Launched and focused {entry.name}: {ready.window_title}",
+                detail=f"Checked registry & local apps -> {entry.name} (native_app, launched)",
+                resolved_mode="native_app",
                 app=entry.name,
                 exe=entry.process_hint or "",
                 hwnd=hwnd_val,
@@ -1623,7 +1957,8 @@ class UniversalExecutor(BaseExecutor):
             browser_or_app=entry.name,
             tab_decision="launched",
             verified_title="",
-            detail=f"Launched {entry.name}",
+            detail=f"Checked registry & local apps -> {entry.name} (native_app, launched)",
+            resolved_mode="native_app",
             app=entry.name,
             exe=entry.process_hint or "",
             hwnd=hwnd_val,
@@ -1911,26 +2246,36 @@ class UniversalExecutor(BaseExecutor):
         query: str | None = None,
         reuse_active_tab: bool = True,
         focus_only_if_found: bool = False,
+        raw_utterance: str | None = None,
         gen: int | None = None,
     ) -> dict[str, Any]:
         """Single fail-closed navigation gateway.
 
-        1. Discovers existing non-protected site tab across all browser windows (CDP + UIA).
-        2. Re-verifies the LIVE focused URL & title RIGHT BEFORE any in-place Ctrl+L / '/' / page.goto.
-        3. Refuses in-place action if protected or unreadable -> falls back to open_verified_new_tab_and_navigate.
+        1. Blocks hallucinated new_tab=True unless raw user utterance requested a new tab/window.
+        2. Discovers existing non-protected site tab across all browser windows (CDP + UIA + AppTabRegistry).
+        3. Re-verifies the LIVE focused URL & title RIGHT BEFORE any in-place Ctrl+L / page.goto.
+        4. Refuses in-place action if protected or unreadable -> opens 1 verified blank tab (reason='protected_tab_guard').
         """
         target_domain = extract_domain(target_url) or extract_domain(site)
         display_label = (site or target_domain or target_url).strip()
         site_disp = "YouTube" if target_domain == "youtube.com" else display_label
 
+        utt = raw_utterance if raw_utterance is not None else self._last_user_utterance
         if not reuse_active_tab:
-            return await self.open_verified_new_tab_and_navigate(
-                target_url,
-                site=site,
-                query=query,
-                reason="explicit new tab requested",
-                gen=gen,
-            )
+            if utt and not guard_explicit_new_tab(True, utt):
+                logger.info(
+                    "Ignored LLM new_tab=True because raw utterance %r did not request a new tab",
+                    utt,
+                )
+                reuse_active_tab = True
+            else:
+                return await self.open_verified_new_tab_and_navigate(
+                    target_url,
+                    site=site,
+                    query=query,
+                    reason="explicit_new_tab",
+                    gen=gen,
+                )
 
         # 1. Live cross-window discovery matching target_site (never includes protected app/dashboard tabs)
         if target_domain:
@@ -1950,7 +2295,7 @@ class UniversalExecutor(BaseExecutor):
                         target_url,
                         site=site,
                         query=query,
-                        reason=f"fail-closed refused in-place action on {live_title or live_url or 'unverified tab'}",
+                        reason="protected_tab_guard",
                         gen=gen,
                     )
 
@@ -2210,7 +2555,7 @@ class UniversalExecutor(BaseExecutor):
             target_url,
             site=site,
             query=query,
-            reason="no existing safe tab found",
+            reason="no_existing_tab",
             gen=gen,
         )
 
@@ -2222,6 +2567,7 @@ class UniversalExecutor(BaseExecutor):
         query: str | None = None,
         reuse_active_tab: bool = True,
         focus_only_if_found: bool = False,
+        raw_utterance: str | None = None,
         gen: int | None = None,
     ) -> dict[str, Any]:
         """Alias delegating directly to the fail-closed safe_navigate_tab gateway."""
@@ -2231,6 +2577,7 @@ class UniversalExecutor(BaseExecutor):
             query=query,
             reuse_active_tab=reuse_active_tab,
             focus_only_if_found=focus_only_if_found,
+            raw_utterance=raw_utterance,
             gen=gen,
         )
 
@@ -2246,6 +2593,8 @@ class UniversalExecutor(BaseExecutor):
         reuse_active_tab: bool | None = None,
         auto_play: bool = False,
         enter_after: bool = False,
+        action_intent: str | None = None,
+        raw_utterance: str | None = None,
         *,
         emit: EmitCallback | None = None,
         skip_permission: bool = False,
@@ -2269,12 +2618,29 @@ class UniversalExecutor(BaseExecutor):
                 emit=emit,
             )
 
-        effective_reuse = (not new_tab) if reuse_active_tab is None else bool(reuse_active_tab)
+        effective_utt = str(raw_utterance if raw_utterance is not None else self._last_user_utterance).strip()
+        requested_new_tab = bool(new_tab) if reuse_active_tab is None else (not bool(reuse_active_tab))
+        # Guard against hallucinated new_tab=True from LLM when raw user utterance never requested one
+        if requested_new_tab and effective_utt and not guard_explicit_new_tab(True, effective_utt):
+            logger.info("browser_task ignored hallucinated new_tab=True for utterance %r", effective_utt)
+            requested_new_tab = False
+        effective_reuse = not requested_new_tab
 
-        # Named or generic close_tab MUST run BEFORE navigation routing so
+        intent: ActionIntent = (
+            action_intent  # type: ignore[assignment]
+            if action_intent in {"open_only", "search_only", "search_and_play", "control_existing", "close_target"}
+            else classify_action_intent(
+                effective_utt,
+                action=action,
+                query=query,
+                auto_play=auto_play,
+            )
+        )
+
+        # Named or generic close_tab / close_target MUST run BEFORE navigation routing so
         # browser_task(action="close_tab", site="youtube") locates & closes YouTube
         # instead of navigating to it or firing blind Ctrl+W on the HUD tab!
-        if action == "close_tab":
+        if action == "close_tab" or intent == "close_target":
             target_dom = extract_domain(site or url or "")
             if target_dom:
                 site_disp = "YouTube" if target_dom == "youtube.com" else (site or target_dom)
@@ -2524,84 +2890,141 @@ class UniversalExecutor(BaseExecutor):
             if action == "play_first_video":
                 pass
             else:
+                # Strict open_only hygiene: NEVER attach a stray ?search_query= on plain "open youtube"!
+                if intent == "open_only" and action in {"navigate", "open_url", "focus_site"}:
+                    query = None
+                    if normalized_site and extract_domain(normalized_site) == "youtube.com":
+                        url = "https://www.youtube.com/"
                 target_url = build_navigation_url(url=url, query=query, site=normalized_site)
+                want_play = bool(
+                    (auto_play or intent == "search_and_play")
+                    and extract_domain(target_url) == "youtube.com"
+                )
+
+                # If user says "now play the trailer" / "play the first video" while ALREADY on a YouTube
+                # search results tab matching the active session, skip reloading and click directly in-place!
+                if want_play and not query:
+                    existing_yt = await self.find_existing_site_tab("youtube.com")
+                    if existing_yt is not None:
+                        focused_label = await self._focus_discovered_tab(existing_yt, target_domain="youtube.com", gen=gen)
+                        disc_page = existing_yt.get("page") if existing_yt.get("source") == "cdp" else None
+                        safe_ok, live_u, live_t = await self.verify_active_tab_safe(
+                            expected_domain="youtube.com",
+                            page=disc_page,
+                            gen=gen,
+                        )
+                        if safe_ok:
+                            b_disp = str(existing_yt.get("browser_name") or self.active_tab_context.browser_name or "Browser")
+                            played, v_title, v_url, v_detail = await self._click_youtube_video_result(
+                                target_description or self.active_tab_context.last_query or "trailer",
+                                page=disc_page,
+                                initial_title=live_t or focused_label,
+                                initial_url=live_u or self.active_tab_context.last_url,
+                                gen=gen,
+                            )
+                            if played:
+                                self.active_tab_context.update(url=v_url, tab_title=v_title)
+                                self.app_tab_registry.record_browser_tab(
+                                    "youtube.com",
+                                    browser_name=b_disp,
+                                    hwnd=self.active_tab_context.hwnd,
+                                    tab_index=existing_yt.get("tab_index"),
+                                    tab_title=v_title,
+                                    last_url=v_url,
+                                    extra_protected_hosts=self.extra_protected_hosts,
+                                )
+                            return _standard_action_result(
+                                ok=played,
+                                status="success" if played else "partial",
+                                browser_or_app=b_disp,
+                                tab_decision="reused",
+                                verified_title=v_title,
+                                verified_url=v_url,
+                                verified_state="playing" if played else "search_results_only",
+                                detail=v_detail,
+                                mode="cdp" if disc_page is not None else "uia_in_place",
+                                url=v_url,
+                                tab_title=v_title,
+                                browser_name=b_disp,
+                                reused_tab=True,
+                                played_video=played,
+                                verified=played,
+                                tab_action=v_detail,
+                                active_tab_context=self.active_tab_context.to_dict(),
+                            )
+
                 nav_res = await self.safe_navigate_tab(
                     target_url,
                     site=normalized_site,
                     query=query,
                     reuse_active_tab=effective_reuse,
-                    focus_only_if_found=bare_focus,
+                    focus_only_if_found=bare_focus or (intent == "open_only" and not query),
+                    raw_utterance=effective_utt,
                     gen=gen,
                 )
-                if auto_play and query and nav_res.get("ok", True) is not False and nav_res.get("verified", True) is not False and extract_domain(target_url) == "youtube.com":
-                    if nav_res.get("mode") in {"cdp", "cdp_new_tab"} and self._active_page is not None:
-                        try:
-                            video_link = self._active_page.locator("a#video-title, ytd-video-renderer a#thumbnail").first
-                            if await video_link.count() > 0:
-                                await video_link.click()
-                                real_t, real_u, _ = await self._wait_for_real_tab_metadata(
-                                    expected_domain="youtube.com",
-                                    page=self._active_page,
-                                    max_wait_s=1.2,
-                                    gen=gen,
-                                )
-                                p_url = real_u or str(getattr(self._active_page, "url", "") or nav_res.get("url") or "")
-                                p_title = real_t or nav_res.get("verified_title") or ""
-                                self.active_tab_context.update(url=p_url, tab_title=real_t or None, query=query)
-                                self.app_tab_registry.record_browser_tab(
-                                    "youtube.com",
-                                    browser_name="Browser",
-                                    tab_title=real_t,
-                                    last_url=p_url,
-                                    last_query=query,
-                                    extra_protected_hosts=self.extra_protected_hosts,
-                                )
-                                nav_res["url"] = p_url
-                                nav_res["verified_url"] = p_url
-                                nav_res["verified_title"] = p_title
-                                nav_res["tab_title"] = p_title or nav_res.get("tab_title", "YouTube")
-                                nav_res["played_video"] = True
-                                nav_res["active_tab_context"] = self.active_tab_context.to_dict()
-                            else:
-                                nav_res["played_video"] = False
-                                nav_res["detail"] = f"Opened YouTube search results for '{query}', but couldn't confirm a video started playing."
-                        except Exception:
-                            nav_res["played_video"] = False
-                            nav_res["detail"] = f"Opened YouTube search results for '{query}', but couldn't click a video automatically."
+                if intent == "search_only" and query and nav_res.get("ok", True) is not False:
+                    nav_res["verified_state"] = "search_results_only"
+                    nav_res["played_video"] = False
+                    if extract_domain(target_url) == "youtube.com":
+                        nav_res["detail"] = f"Opened YouTube search results for '{query}'."
+                elif want_play and query and nav_res.get("ok", True) is not False and nav_res.get("verified", True) is not False:
+                    disc_page = (
+                        self._active_page
+                        if nav_res.get("mode") in {"cdp", "cdp_new_tab"} and self._active_page is not None
+                        else None
+                    )
+                    # Reuse settled metadata from safe_navigate_tab when available; only poll again if still unsettled
+                    if nav_res.get("verified_title") and not _is_placeholder_tab_title(str(nav_res.get("verified_title")), "youtube.com"):
+                        settled_t = str(nav_res["verified_title"])
+                        settled_u = str(nav_res.get("verified_url") or nav_res.get("url") or target_url)
+                        settled_idx = nav_res.get("tab_index")
                     else:
-                        await self.sleep_checked(0.45, expected_generation=gen)
-                        try:
-                            await self.desktop_interact(
-                                action="click",
-                                target_description=target_description or query,
-                                skip_permission=True,
-                            )
-                            real_t, real_u, real_idx = await self._wait_for_real_tab_metadata(
-                                expected_domain="youtube.com",
-                                max_wait_s=1.0,
-                                gen=gen,
-                            )
-                            if real_t:
-                                nav_res["verified_title"] = real_t
-                                nav_res["tab_title"] = real_t
-                                self.active_tab_context.update(url=real_u or nav_res.get("url"), tab_title=real_t, tab_index=real_idx, query=query)
-                                self.app_tab_registry.record_browser_tab(
-                                    "youtube.com",
-                                    browser_name=str(nav_res.get("browser_name") or ""),
-                                    hwnd=nav_res.get("hwnd"),
-                                    tab_index=real_idx,
-                                    tab_title=real_t,
-                                    last_url=real_u or str(nav_res.get("url") or ""),
-                                    last_query=query,
-                                    extra_protected_hosts=self.extra_protected_hosts,
-                                )
-                            nav_res["played_video"] = True
-                            nav_res["active_tab_context"] = self.active_tab_context.to_dict()
-                        except Exception:
-                            nav_res["played_video"] = False
-                            nav_res["detail"] = (
-                                f"{nav_res.get('detail', '')} (Search results loaded for '{query}'; click a video to start playback.)"
-                            ).strip()
+                        settled_t, settled_u, settled_idx = await self.wait_for_settled_tab_metadata(
+                            hwnd=nav_res.get("hwnd"),
+                            expected_domain="youtube.com",
+                            page=disc_page,
+                            timeout_s=4.0,
+                            poll_interval_s=0.25,
+                            gen=gen,
+                        )
+                    played, v_title, v_url, v_detail = await self._click_youtube_video_result(
+                        target_description or query,
+                        page=disc_page,
+                        initial_title=settled_t or str(nav_res.get("verified_title") or ""),
+                        initial_url=settled_u or str(nav_res.get("verified_url") or target_url),
+                        gen=gen,
+                    )
+                    final_title = v_title or settled_t
+                    final_url = v_url or settled_u or str(nav_res.get("url") or target_url)
+                    b_disp = str(nav_res.get("browser_name") or nav_res.get("browser_or_app") or "Browser")
+                    self.active_tab_context.update(
+                        url=final_url,
+                        tab_title=final_title or None,
+                        tab_index=settled_idx if settled_idx is not None else nav_res.get("tab_index"),
+                        query=query,
+                    )
+                    self.app_tab_registry.record_browser_tab(
+                        "youtube.com",
+                        browser_name=b_disp,
+                        hwnd=nav_res.get("hwnd"),
+                        tab_index=settled_idx if settled_idx is not None else nav_res.get("tab_index"),
+                        tab_title=final_title,
+                        last_url=final_url,
+                        last_query=query,
+                        extra_protected_hosts=self.extra_protected_hosts,
+                    )
+                    nav_res["url"] = final_url
+                    nav_res["verified_url"] = final_url
+                    nav_res["verified_title"] = final_title
+                    nav_res["tab_title"] = final_title
+                    nav_res["played_video"] = played
+                    nav_res["verified"] = played
+                    nav_res["verified_state"] = "playing" if played else "search_results_only"
+                    nav_res["ok"] = played
+                    nav_res["status"] = "success" if played else "partial"
+                    nav_res["detail"] = v_detail
+                    nav_res["tab_action"] = f"[{b_disp}] {v_detail}" if b_disp and b_disp not in v_detail else v_detail
+                    nav_res["active_tab_context"] = self.active_tab_context.to_dict()
                 return nav_res
 
         # Tab & Scroll controls via CDP or universal keyboard shortcuts
@@ -2673,99 +3096,52 @@ class UniversalExecutor(BaseExecutor):
             discovered = await self.find_existing_site_tab(target_dom)
             if discovered is not None:
                 focused_label = await self._focus_discovered_tab(discovered, target_domain=target_dom, gen=gen)
-                if discovered.get("source") == "cdp" and discovered.get("page") is not None:
-                    page = discovered["page"]
-                    video_link = page.locator("a#video-title, ytd-video-renderer a#thumbnail").first
-                    if await video_link.count() > 0:
-                        await video_link.click()
-                        p_url = str(getattr(page, "url", "") or self.active_tab_context.last_url)
-                        p_title = str(await page.title()) if hasattr(page, "title") else focused_label
-                        self.active_tab_context.update(url=p_url, tab_title=p_title)
-                        return _standard_action_result(
-                            ok=True,
-                            status="success",
-                            browser_or_app="Browser",
-                            tab_decision="reused",
-                            verified_title=p_title,
-                            verified_url=p_url,
-                            detail=f"Reused existing tab: {p_title}",
-                            mode="cdp",
-                            action="play_first_video",
-                            url=p_url,
-                            tab_title=p_title,
-                            reused_tab=True,
-                            tab_action=f"Reused existing tab: {p_title}",
-                            active_tab_context=self.active_tab_context.to_dict(),
-                        )
-                await self.sleep_checked(0.25, expected_generation=gen)
+                disc_page = discovered.get("page") if discovered.get("source") == "cdp" else None
                 b_disp = str(discovered.get("browser_name") or self.active_tab_context.browser_name or "Browser")
-                try:
-                    res_click = await self.desktop_interact(
-                        action="click",
-                        target_description=target_description or "video",
-                        skip_permission=True,
-                    )
-                    real_t, real_u, real_idx = await self._wait_for_real_tab_metadata(
-                        expected_domain=target_dom,
-                        max_wait_s=0.8,
-                        gen=gen,
-                    )
-                    if real_t:
-                        self.active_tab_context.update(url=real_u or None, tab_title=real_t, tab_index=real_idx)
-                        self.app_tab_registry.record_browser_tab(
-                            target_dom,
-                            browser_name=b_disp,
-                            hwnd=self.active_tab_context.hwnd,
-                            tab_index=real_idx,
-                            tab_title=real_t,
-                            last_url=real_u or self.active_tab_context.last_url,
-                            extra_protected_hosts=self.extra_protected_hosts,
-                        )
-                    shown = real_t or focused_label
-                    res_click_extra = {
-                        k: v
-                        for k, v in res_click.items()
-                        if k not in {"ok", "status", "browser_or_app", "tab_decision", "verified_title", "verified_url", "detail"}
-                    }
-                    click_ok = bool(res_click.get("ok", True))
-                    return _standard_action_result(
-                        ok=click_ok,
-                        status="success" if click_ok else "failed",
-                        browser_or_app=b_disp,
-                        tab_decision="reused",
-                        verified_title=real_t,
-                        verified_url=real_u or self.active_tab_context.last_url,
-                        detail=f"Focused existing {b_disp} YouTube tab: {shown}",
-                        **res_click_extra,
+                played, v_title, v_url, v_detail = await self._click_youtube_video_result(
+                    target_description or self.active_tab_context.last_query or "video",
+                    page=disc_page,
+                    initial_title=focused_label,
+                    initial_url=str(discovered.get("url") or self.active_tab_context.last_url),
+                    gen=gen,
+                )
+                if played:
+                    self.active_tab_context.update(url=v_url, tab_title=v_title)
+                    self.app_tab_registry.record_browser_tab(
+                        target_dom,
                         browser_name=b_disp,
-                        reused_tab=True,
-                        tab_title=shown,
-                        tab_action=f"Focused existing {b_disp} YouTube tab: {shown}",
-                        active_tab_context=self.active_tab_context.to_dict(),
+                        hwnd=self.active_tab_context.hwnd,
+                        tab_index=discovered.get("tab_index"),
+                        tab_title=v_title,
+                        last_url=v_url,
+                        extra_protected_hosts=self.extra_protected_hosts,
                     )
-                except Exception:
-                    return _standard_action_result(
-                        ok=False,
-                        status="not_found",
-                        browser_or_app=b_disp,
-                        tab_decision="reused",
-                        verified_title=focused_label,
-                        verified_url=self.active_tab_context.last_url,
-                        detail=f"Focused {b_disp} YouTube tab '{focused_label}', but couldn't verify a video to play automatically.",
-                        mode="uia_unverified_play",
-                        action="play_first_video",
-                        browser_name=b_disp,
-                        reused_tab=True,
-                        verified=False,
-                        tab_title=focused_label,
-                        tab_action=f"Focused {b_disp} YouTube tab '{focused_label}', but couldn't verify a video to play automatically.",
-                        active_tab_context=self.active_tab_context.to_dict(),
-                    )
-            # No existing YouTube tab found -> open initial tab once
-            return await self.navigate_single_tab(
-                "https://www.youtube.com",
+                return _standard_action_result(
+                    ok=played,
+                    status="success" if played else "partial",
+                    browser_or_app=b_disp,
+                    tab_decision="reused",
+                    verified_title=v_title,
+                    verified_url=v_url,
+                    verified_state="playing" if played else "search_results_only",
+                    detail=v_detail,
+                    mode="cdp" if disc_page is not None else "uia_play_first",
+                    action="play_first_video",
+                    url=v_url,
+                    browser_name=b_disp,
+                    reused_tab=True,
+                    played_video=played,
+                    verified=played,
+                    tab_title=v_title,
+                    tab_action=v_detail,
+                    active_tab_context=self.active_tab_context.to_dict(),
+                )
+            # No existing YouTube tab found -> open clean homepage once
+            return await self.safe_navigate_tab(
+                "https://www.youtube.com/",
                 site="youtube",
                 reuse_active_tab=False,
+                raw_utterance=effective_utt,
                 gen=gen,
             )
 

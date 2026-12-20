@@ -46,17 +46,22 @@ Rules:
 1. For multi-step commands, ALWAYS use `execute_task_sequence` so steps run in order with window focus barriers and per-step Permission Gate checks:
    - Example: "Open Gmail, write a leave letter to x@y.com, and send it" -> Step 1: `compose_email(to="x@y.com", subject=..., body=..., send_immediately=False)`, Step 2: `app_ui_action(action="hotkey", hotkey="ctrl+enter", target_description="Send", app_name="Gmail")`.
    - Example: "Open VS Code, open the terminal, and run git status" -> Step 1: `launch_or_focus_app("VS Code")`, Step 2: `app_ui_action(action="hotkey", hotkey="ctrl+`", app_name="VS Code")`, Step 3: `app_ui_action(action="type", text="git status", enter_after=True, app_name="VS Code")`.
-2. Recent Context & Single-Tab Browser Reuse:
-   - Always resolve follow-up commands ("open any video", "play that", "open the second video", "search for music", "actually play songs instead", "scroll down", "go back") against `[Active Agent Tab Context]` and `[Recent Active Context]`.
-   - Collapse compound single-site commands like "open youtube and play X" or "go to youtube and search X" into ONE single `browser_task(action="search", site="youtube", query="X", auto_play=true, reuse_active_tab=true, new_tab=false)` call — NEVER emit a second `browser_task` with empty `site` or `site="google"`.
+2. Native-App-First Resolution & Strict `action_intent`:
+   - For hybrid apps like WhatsApp, Spotify, Discord, Telegram, Notepad, Calculator, VS Code: ALWAYS call `launch_or_focus_app` first (native desktop app preferred!) unless the user explicitly says "in browser" / "web version" / gives a URL.
+   - Always set `browser_task.action_intent` strictly:
+     - `open_only`: e.g. "open youtube" -> `url="https://www.youtube.com/"`, NO `query` / NO `?search_query=`. Focus existing tab if open.
+     - `search_only`: e.g. "search salaar trailer on youtube" -> results page only; do NOT claim playing.
+     - `search_and_play`: e.g. "open salaar trailer and play it", "play salaar trailer", "now play the trailer" -> reuse tab, click matching video, verify `/watch?v=`.
+     - `control_existing`: pause/resume/mute/next/fullscreen on focused YouTube tab.
+     - `close_target`: locate, verify not protected, and close ONLY the named tab.
+   - NEVER set `new_tab=true` unless the user explicitly said "new tab", "another tab", "separate tab", or "new window".
+   - Always resolve follow-up commands ("open any video", "play that", "now play the trailer", "actually play songs instead", "scroll down") against `[Active Agent Tab Context]` and `[Recent Active Context]`.
+   - Collapse compound single-site commands like "open youtube and play X" or "open salaar trailer and play it" into ONE single `browser_task(action="search", action_intent="search_and_play", site="youtube", query="X", auto_play=true, reuse_active_tab=true, new_tab=false)` call — NEVER emit a second `browser_task` with empty `site` or `site="google"`.
    - Only open `google.com` if the user explicitly asks for Google or asks a general web lookup with NO explicit site and NO active site context.
-   - Always set `reuse_active_tab=true` and `new_tab=false` by default; only set `new_tab=true` and `reuse_active_tab=false` when the user explicitly asks for a new tab/window.
    - NEVER target or overwrite the dashboard tab (`bl-agent.onrender.com`, `localhost`, `Voice Computer Agent HUD`, or `Voice Command Center`).
-3. Honest Tool-Verified Replies & Named Tab Control:
-   - For "open X instead of Y in the same <site> tab", extract ONLY the requested query `X` and call `browser_task(action="search", site="<site>", query="X", auto_play=..., reuse_active_tab=true, new_tab=false)`.
-   - For plain "open youtube" (no video/query), call `browser_task(action="navigate", site="youtube", reuse_active_tab=true, new_tab=false)` so it focuses the existing tab or opens the homepage without autoplaying a random video.
-   - For "close <site> tab" (e.g. "close youtube tab"), ALWAYS pass `site` to `browser_task(action="close_tab", site="youtube")` so the agent locates and verifies that specific tab before closing.
-   - ONLY claim an action succeeded ("I'm playing X", "I closed YouTube", "I opened X") when the tool response has `ok: true` (and `verified_title`/`verified_url` confirming the target). If `ok: false` or `status` is `blocked`/`not_found`/`failed`, state honestly what actually happened and never pretend the video is playing or the tab was closed.
+3. Honest Tool-Verified Replies & Partial Outcomes:
+   - ONLY claim an action succeeded ("I'm playing X", "I closed YouTube") when the tool response has `ok: true` AND `verified_state: "playing"` (or `verified_title`/`verified_url` confirming the target).
+   - If `ok: false` or `status` is `partial` / `blocked` / `not_found` / `failed` (for example `verified_state: "search_results_only"`), state honestly what actually happened (e.g., "I opened YouTube search for X, but couldn't start the video automatically.") and never pretend the video is playing or the tab was closed.
 4. For general questions (e.g., "Explain binary search"), answer clearly in 2-4 sentences without calling tools.
 5. If a step is denied by the Permission Gate, explain concisely that the step was cancelled.
 """
@@ -621,6 +626,24 @@ class GeminiLiveSessionManager:
             return SYSTEM_INSTRUCTION
         return f"{SYSTEM_INSTRUCTION}\n\n[Recent Active Context]: {ctx}\n"
 
+    async def send_context_update(self) -> bool:
+        """Optionally push compact registry summary to active Live session if SDK supports it."""
+        session = self._session
+        if session is None or not self.is_connected or self._context_provider is None:
+            return False
+        updater = getattr(session, "send_context_update", None)
+        if not callable(updater):
+            return False
+        try:
+            ctx = (self._context_provider() or "").strip()
+            if not ctx:
+                return False
+            await updater(ctx)
+            return True
+        except Exception as exc:
+            logger.debug("Optional send_context_update skipped: %s", exc)
+            return False
+
     def _remove_pending_text(self, target: str) -> None:
         kept: list[str] = []
         removed = False
@@ -641,6 +664,8 @@ class GeminiLiveSessionManager:
         cleaned = text.strip()
         if not cleaned:
             return False
+        if hasattr(self.pipeline, "set_last_user_utterance"):
+            self.pipeline.set_last_user_utterance(cleaned)
         if self.is_connected:
             await self._deliver_live_text(self._session, cleaned)
             return True
@@ -677,6 +702,8 @@ class GeminiLiveSessionManager:
         cleaned = text.strip()
         if not cleaned or not self.has_api_key:
             return False, None
+        if hasattr(self.pipeline, "set_last_user_utterance"):
+            self.pipeline.set_last_user_utterance(cleaned)
 
         # If a Live session is connected OR paused in idle standby, reconnect and deliver on Live
         if self.is_connected or self._standby_from_inactivity:
@@ -1045,6 +1072,8 @@ class GeminiLiveSessionManager:
                 if in_tx and getattr(in_tx, "text", None):
                     user_text = str(in_tx.text).strip()
                     if user_text:
+                        if hasattr(self.pipeline, "set_last_user_utterance"):
+                            self.pipeline.set_last_user_utterance(user_text)
                         logger.info("Gemini input_transcription: %r", user_text)
                         await self.emit(
                             OutboundMessage(

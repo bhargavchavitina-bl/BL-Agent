@@ -59,6 +59,13 @@ class ToolDispatcher:
         self.workflow_memory = workflow_memory or WorkflowMemory()
         self.execution_log: list[dict[str, Any]] = []
         self.vision_runner: Any = None
+        self._last_user_utterance: str = ""
+
+    def set_last_user_utterance(self, text: str) -> None:
+        cleaned = str(text or "").strip()
+        self._last_user_utterance = cleaned
+        if hasattr(self.executor, "set_last_user_utterance"):
+            self.executor.set_last_user_utterance(cleaned)
 
     async def execute_sequence(
         self,
@@ -274,7 +281,7 @@ class ToolDispatcher:
                 explicit_status = str(data_dict.get("status") or "").strip().lower()
                 is_honest_failure = (
                     data_dict.get("ok") is False
-                    or explicit_status in {"blocked", "not_found", "failed"}
+                    or explicit_status in {"blocked", "not_found", "failed", "partial"}
                 )
                 step_msg = (
                     str(data_dict.get("detail") or data_dict.get("tab_action") or call.description or f"{call.name} completed")
@@ -493,6 +500,8 @@ class ToolDispatcher:
                 reuse_active_tab=reuse_flag,
                 auto_play=bool(args.get("auto_play", False)),
                 enter_after=bool(args.get("enter_after", False)),
+                action_intent=args.get("action_intent"),
+                raw_utterance=args.get("raw_utterance") or self._last_user_utterance,
                 emit=emit,
                 skip_permission=True,
             )
