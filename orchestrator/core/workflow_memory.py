@@ -31,19 +31,273 @@ _SENSITIVE_ARG_KEYS = frozenset(
 _GOAL_CLEAN_RE = re.compile(r"[^a-z0-9\s]+")
 
 _SITE_DOMAINS: dict[str, str] = {
+    "youtube music": "music.youtube.com",
+    "yt music": "music.youtube.com",
+    "music.youtube.com": "music.youtube.com",
     "youtube": "youtube.com",
     "yt": "youtube.com",
+    "youtu.be": "youtube.com",
+    "m.youtube.com": "youtube.com",
+    "www.youtube.com": "youtube.com",
     "gmail": "mail.google.com",
     "mail": "mail.google.com",
+    "mail.google.com": "mail.google.com",
     "google": "google.com",
     "github": "github.com",
+    "whatsapp": "web.whatsapp.com",
+    "web.whatsapp.com": "web.whatsapp.com",
     "reddit": "reddit.com",
     "wikipedia": "wikipedia.org",
     "gpay": "pay.google.com",
     "google pay": "pay.google.com",
 }
 
+_SITE_DISPLAY_NAMES: dict[str, str] = {
+    "youtube.com": "YouTube",
+    "music.youtube.com": "YouTube Music",
+    "mail.google.com": "Gmail",
+    "google.com": "Google",
+    "github.com": "GitHub",
+    "web.whatsapp.com": "WhatsApp",
+    "reddit.com": "Reddit",
+    "wikipedia.org": "Wikipedia",
+    "pay.google.com": "Google Pay",
+}
+
 _BROWSER_APP_HINTS = ("chrome", "edge", "msedge", "firefox", "brave", "opera", "safari", "browser")
+
+_LEADING_COUNTER_RE = re.compile(r"^\s*[\(\[]\d+[\)\]]\s*")
+_TRAILING_STATUS_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\s*[-–—]\s*(?:microsoft\s+edge|google\s+chrome|brave|mozilla\s+firefox|opera|arc)\s*$", re.IGNORECASE),
+    re.compile(r"\s*[-–—]\s*(?:audio\s+playing|playing\s+audio|tab\s+playing\s+audio|muted|high\s+memory\s+usage|memory\s+usage.*|sleeping(?:\s+tab)?|inactive(?:\s+tab)?)\s*$", re.IGNORECASE),
+)
+_AUDIO_PLAYING_RE = re.compile(r"[-–—]\s*(?:audio\s+playing|playing\s+audio|tab\s+playing\s+audio)\b", re.IGNORECASE)
+_SEARCH_RESULTS_SUFFIX_RE = re.compile(r"[-–—]\s*(?:google\s+search|bing\s+search|duckduckgo|search)\s*$", re.IGNORECASE)
+_EXPLICIT_NEW_TAB_RE = re.compile(
+    r"\b(?:in\s+)?(?:a\s+|an\s+)?(?:new|another|separate)\s+(?:tab|window)\b",
+    re.IGNORECASE,
+)
+_VIDEO_CENTRIC_RE = re.compile(
+    r"\b(?:any|a|the|first|next|previous|this|that)?\s*(?:music\s+)?video\b|\b(?:pause|resume|skip\s+(?:ahead|forward|back)|fullscreen|full\s+screen)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_tab_title(raw_title: str | None) -> tuple[str, bool]:
+    """Strip leading unread counters and trailing browser/status suffixes.
+
+    Returns (normalized_title, is_audio_playing).
+    """
+    text = str(raw_title or "").strip()
+    if not text:
+        return "", False
+    is_audio_playing = bool(_AUDIO_PLAYING_RE.search(text))
+    text = _LEADING_COUNTER_RE.sub("", text)
+    # Iteratively strip browser name + status suffixes (e.g. "- Audio playing - Microsoft Edge")
+    for _ in range(4):
+        prev = text
+        for pat in _TRAILING_STATUS_RES:
+            text = pat.sub("", text).strip()
+        if text == prev:
+            break
+    return text.strip(), is_audio_playing
+
+
+def _canonical_hostname(url_or_site: str | None) -> str:
+    dom = extract_domain(url_or_site)
+    if dom in {"youtu.be", "m.youtube.com"}:
+        return "youtube.com"
+    return dom
+
+
+def match_tab_to_site(title: str | None, url: str | None, target_site: str | None) -> tuple[bool, bool]:
+    """Match a browser tab (by URL hostname or normalized title) against target_site.
+
+    Returns (matched, is_audio_playing). Never matches dashboard tabs or search-engine result pages.
+    """
+    raw_title = str(title or "")
+    raw_url = str(url or "")
+    if is_protected_dashboard_tab(raw_title, raw_url):
+        return False, False
+
+    target_domain = _canonical_hostname(target_site)
+    if not target_domain:
+        return False, False
+
+    norm_title, audio_playing = normalize_tab_title(raw_title)
+
+    # 1. Authoritative URL hostname matching (e.g. CDP / Playwright pages)
+    if raw_url:
+        host = _canonical_hostname(raw_url)
+        if host:
+            if target_domain == "youtube.com":
+                # Keep music.youtube.com strictly distinct from youtube.com
+                return (host == "youtube.com" or host.endswith(".youtube.com") and host != "music.youtube.com"), audio_playing
+            if target_domain == "music.youtube.com":
+                return host == "music.youtube.com", audio_playing
+            if target_domain == "google.com":
+                return host == "google.com", audio_playing
+            return (host == target_domain or host.endswith(f".{target_domain}")), audio_playing
+
+    if not norm_title:
+        return False, False
+
+    # 2. Exclude search-engine result pages (e.g. "youtube login - Google Search")
+    if target_domain != "google.com" and _SEARCH_RESULTS_SUFFIX_RE.search(norm_title):
+        return False, False
+
+    low_norm = norm_title.lower()
+
+    if target_domain == "youtube.com":
+        # Strictly exclude YouTube Music unless specifically requested
+        if low_norm == "youtube music" or "youtube music" in low_norm or "music.youtube.com" in low_norm:
+            return False, False
+        if (
+            low_norm == "youtube"
+            or re.search(r"[-–—]\s*youtube\s*$", low_norm) is not None
+            or "youtube.com" in low_norm
+            or "youtu.be" in low_norm
+        ):
+            return True, audio_playing
+        return False, False
+
+    if target_domain == "music.youtube.com":
+        if (
+            low_norm == "youtube music"
+            or re.search(r"[-–—]\s*youtube\s+music\s*$", low_norm) is not None
+            or "music.youtube.com" in low_norm
+        ):
+            return True, audio_playing
+        return False, False
+
+    display = _SITE_DISPLAY_NAMES.get(target_domain, target_domain.split(".")[0]).lower()
+    if (
+        low_norm == display
+        or re.search(rf"[-–—]\s*{re.escape(display)}\s*$", low_norm) is not None
+        or target_domain in low_norm
+    ):
+        return True, audio_playing
+    return False, False
+
+
+def resolve_target_site(
+    command: str,
+    active_tab_context: Any | None = None,
+) -> tuple[str | None, bool]:
+    """Resolve (canonical_domain, explicit_new_tab) from a natural-language command."""
+    text = str(command or "").strip()
+    if not text:
+        return None, False
+    explicit_new_tab = bool(_EXPLICIT_NEW_TAB_RE.search(text))
+    low = text.lower()
+
+    # Check explicit URLs / multi-word sites first ("youtube music" before "youtube"!)
+    for phrase, domain in (
+        ("music.youtube.com", "music.youtube.com"),
+        ("youtube music", "music.youtube.com"),
+        ("yt music", "music.youtube.com"),
+        ("mail.google.com", "mail.google.com"),
+        ("web.whatsapp.com", "web.whatsapp.com"),
+        ("youtube.com", "youtube.com"),
+        ("youtu.be", "youtube.com"),
+        ("youtube", "youtube.com"),
+        ("gmail", "mail.google.com"),
+        ("github.com", "github.com"),
+        ("github", "github.com"),
+        ("whatsapp", "web.whatsapp.com"),
+        ("wikipedia.org", "wikipedia.org"),
+        ("wikipedia", "wikipedia.org"),
+        ("reddit.com", "reddit.com"),
+        ("reddit", "reddit.com"),
+        ("google.com", "google.com"),
+        ("google", "google.com"),
+    ):
+        if re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", low):
+            return domain, explicit_new_tab
+
+    # Extract explicit active_tab_context.last_domain if present
+    ctx_dom = ""
+    if active_tab_context is not None:
+        if isinstance(active_tab_context, dict):
+            ctx_dom = str(active_tab_context.get("last_domain") or "").strip().lower()
+        else:
+            ctx_dom = str(getattr(active_tab_context, "last_domain", "") or "").strip().lower()
+
+    # Implicit follow-ups resolve to active_tab_context domain when present
+    if ctx_dom and re.search(
+        r"\b(?:video|play|pause|resume|mute|unmute|skip|fullscreen|full\s+screen|search|next|previous)\b",
+        low,
+    ):
+        return _canonical_hostname(ctx_dom), explicit_new_tab
+
+    # Even on a fresh session (empty active_tab_context), video-centric commands target YouTube
+    if _VIDEO_CENTRIC_RE.search(low):
+        return "youtube.com", explicit_new_tab
+
+    return None, explicit_new_tab
+
+
+def rank_tab_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    active_tab_context: Any | None = None,
+    prefer_audio: bool = False,
+) -> dict[str, Any] | None:
+    """Rank matched browser tabs using the required tie-breaker order.
+
+    1. Exact match with active_tab_context (if still open).
+    2. Matching tab showing 'Audio playing' (when prefer_audio=True for playback controls).
+    3. Currently selected/active matching tab inside the foreground browser window.
+    4. Most recently focused / first matching tab found across all open browser windows.
+    """
+    if not candidates:
+        return None
+
+    ctx_target_id = ""
+    ctx_hwnd: int | None = None
+    ctx_norm_title = ""
+    if active_tab_context is not None:
+        if isinstance(active_tab_context, dict):
+            ctx_target_id = str(active_tab_context.get("cdp_target_id") or active_tab_context.get("page_id") or "")
+            ctx_hwnd = active_tab_context.get("hwnd")
+            ctx_norm_title, _ = normalize_tab_title(str(active_tab_context.get("last_tab_title") or ""))
+        else:
+            ctx_target_id = str(
+                getattr(active_tab_context, "cdp_target_id", "") or getattr(active_tab_context, "page_id", "")
+            )
+            ctx_hwnd = getattr(active_tab_context, "hwnd", None)
+            ctx_norm_title, _ = normalize_tab_title(str(getattr(active_tab_context, "last_tab_title", "") or ""))
+
+    def _score(idx_item: tuple[int, dict[str, Any]]) -> tuple[int, int, int, int, int]:
+        idx, item = idx_item
+        item_tid = str(item.get("cdp_target_id") or item.get("page_id") or "")
+        item_hwnd = item.get("hwnd")
+        item_norm, item_audio_flag = normalize_tab_title(str(item.get("tab_title") or item.get("name") or item.get("title") or ""))
+        is_audio = bool(item.get("is_audio_playing") or item_audio_flag)
+
+        exact_ctx = 0
+        if ctx_target_id and item_tid and item_tid == ctx_target_id:
+            exact_ctx = 1
+        elif (
+            ctx_hwnd is not None
+            and item_hwnd is not None
+            and int(item_hwnd) == int(ctx_hwnd)
+            and ctx_norm_title
+            and item_norm.lower() == ctx_norm_title.lower()
+        ):
+            exact_ctx = 1
+        elif ctx_norm_title and item_norm and item_norm.lower() == ctx_norm_title.lower():
+            exact_ctx = 1
+
+        audio_rank = 1 if (prefer_audio and is_audio) else 0
+        fg_selected_rank = 1 if (item.get("is_foreground") and item.get("is_selected")) else 0
+        any_audio_tie = 1 if is_audio else 0
+        # Higher tuple wins; negative idx preserves first-found order on full ties
+        return (exact_ctx, audio_rank, fg_selected_rank, any_audio_tie, -idx)
+
+    best_idx, best_item = max(enumerate(candidates), key=_score)
+    _ = best_idx
+    return best_item
 
 _DASHBOARD_TAB_MARKERS = (
     "bl-agent.onrender.com",

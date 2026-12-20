@@ -37,6 +37,10 @@ from orchestrator.core.workflow_memory import (
     ActiveTabContext,
     extract_domain,
     is_protected_dashboard_tab,
+    match_tab_to_site,
+    normalize_tab_title,
+    rank_tab_candidates,
+    resolve_target_site,
 )
 from orchestrator.executors.base_executor import BaseExecutor
 from orchestrator.executors.platform_adapters import (
@@ -432,6 +436,102 @@ class WindowsPlatformAdapter:
                     return None
             return matched_name
 
+    def enumerate_browser_windows(self) -> list[tuple[int, str, str]]:
+        """Return [(hwnd, process_name, window_title)] for all visible browser windows (including minimized/background)."""
+        if sys.platform != "win32":
+            return []
+        results: list[tuple[int, str, str]] = []
+        try:
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            user32 = ctypes.windll.user32
+
+            def _cb(hwnd_val: int, _lparam: int) -> bool:
+                if not hwnd_val or not user32.IsWindowVisible(hwnd_val):
+                    return True
+                pid = ctypes.c_ulong()
+                user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid))
+                proc_name = self._pid_to_name(pid.value).lower()
+                if proc_name not in BROWSER_PROCESS_NAMES:
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd_val)
+                title = ""
+                if length > 0:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd_val, buf, length + 1)
+                    title = buf.value.strip()
+                results.append((int(hwnd_val), proc_name, title))
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        except Exception as exc:
+            logger.debug("enumerate_browser_windows failed: %s", exc)
+        return results
+
+    def find_all_browser_tabs(self) -> list[dict[str, Any]]:
+        """Scan all open browser windows (Edge, Chrome, Brave, Firefox) for non-dashboard UIA TabItems."""
+        if sys.platform != "win32":
+            return []
+        import uiautomation as auto
+
+        fg_hwnd = self.get_active_window_hwnd()
+        found: list[dict[str, Any]] = []
+        with auto.UIAutomationInitializerInThread():
+            for hwnd, proc_name, win_title in self.enumerate_browser_windows():
+                try:
+                    root = auto.ControlFromHandle(hwnd)
+                except Exception:
+                    continue
+                if root is None:
+                    continue
+                is_fg = fg_hwnd is not None and hwnd == fg_hwnd
+                stack: list[tuple[Any, int]] = [(root, 0)]
+                seen_in_win: set[str] = set()
+                while stack and len(found) < 120:
+                    ctrl, depth = stack.pop()
+                    if getattr(ctrl, "ControlTypeName", "") == "TabItemControl":
+                        name = (getattr(ctrl, "Name", "") or "").strip()
+                        if name and name not in seen_in_win and not is_protected_dashboard_tab(name, ""):
+                            seen_in_win.add(name)
+                            is_selected = False
+                            try:
+                                sel_pat = ctrl.GetSelectionItemPattern()
+                                is_selected = bool(getattr(sel_pat, "IsSelected", False))
+                            except Exception:
+                                pass
+                            _norm, is_audio = normalize_tab_title(name)
+                            found.append(
+                                {
+                                    "hwnd": hwnd,
+                                    "browser_process": proc_name,
+                                    "window_title": win_title,
+                                    "tab_title": name,
+                                    "url": "",
+                                    "is_selected": is_selected,
+                                    "is_foreground": is_fg,
+                                    "is_audio_playing": is_audio,
+                                    "source": "uia",
+                                }
+                            )
+                    if depth < 7:
+                        try:
+                            for child in reversed(ctrl.GetChildren()):
+                                stack.append((child, depth + 1))
+                        except Exception:
+                            pass
+        return found
+
+    def select_tab_in_window(self, hwnd: int, tab_title: str) -> bool:
+        """Restore owning browser window if minimized, focus it, and select the matched TabItem."""
+        if sys.platform != "win32":
+            return False
+        self.focus_hwnd(hwnd)
+        time.sleep(0.08)
+        selected = self.select_browser_tab([tab_title], hwnd=hwnd)
+        if selected:
+            time.sleep(0.18)
+            return True
+        return False
+
     def navigate_active_tab_in_place(self, url: str) -> bool:
         """Navigate the currently focused non-dashboard tab in-place via Ctrl+L -> URL -> Enter."""
         if sys.platform != "win32":
@@ -784,6 +884,23 @@ class UniversalExecutor(BaseExecutor):
                 emit=emit,
             )
 
+        # If target resolves to a known website (e.g. "YouTube", "Gmail", "GitHub"),
+        # discover and focus any already-open tab across all browser windows first.
+        target_site_dom, explicit_new = resolve_target_site(normalized_app, None)
+        if target_site_dom and target_site_dom != "google.com":
+            nav_res = await self.navigate_single_tab(
+                build_navigation_url(site=target_site_dom),
+                site=target_site_dom,
+                reuse_active_tab=not explicit_new,
+                focus_only_if_found=True,
+                gen=gen,
+            )
+            return {
+                "app": target_site_dom,
+                "status": "focused_existing_tab" if nav_res.get("reused_tab") else "launched",
+                **nav_res,
+            }
+
         entry = self.app_indexer.resolve(normalized_app)
         candidates = [normalized_app, app_name]
         if entry is not None:
@@ -910,6 +1027,157 @@ class UniversalExecutor(BaseExecutor):
             return candidates[-1][0]
         return None
 
+    async def find_existing_site_tab(
+        self,
+        target_site: str,
+        *,
+        prefer_audio: bool = False,
+    ) -> dict[str, Any] | None:
+        """Scan ALL open browser windows & tabs across CDP and desktop UIA for target_site.
+
+        Never matches the app's dashboard tab, search-engine results pages, or YouTube Music
+        when searching for YouTube.
+        """
+        target_domain = extract_domain(target_site)
+        if not target_domain:
+            return None
+
+        # Path A — CDP / Playwright scan across all browser contexts and pages
+        browser = await self._try_connect_cdp()
+        if browser is not None:
+            cdp_matches: list[dict[str, Any]] = []
+            for ctx in list(getattr(browser, "contexts", None) or []):
+                for p in list(getattr(ctx, "pages", None) or []):
+                    try:
+                        p_url = str(getattr(p, "url", "") or "")
+                        p_title = str(await p.title()) if hasattr(p, "title") else ""
+                    except Exception:
+                        continue
+                    matched, is_audio = match_tab_to_site(p_title, p_url, target_domain)
+                    if matched:
+                        cdp_matches.append(
+                            {
+                                "source": "cdp",
+                                "page": p,
+                                "cdp_target_id": str(getattr(p, "target_id", "") or id(p)),
+                                "url": p_url,
+                                "tab_title": p_title,
+                                "is_audio_playing": is_audio,
+                                "is_foreground": p is self._active_page,
+                                "is_selected": p is self._active_page,
+                            }
+                        )
+            best_cdp = rank_tab_candidates(
+                cdp_matches,
+                active_tab_context=self.active_tab_context,
+                prefer_audio=prefer_audio,
+            )
+            if best_cdp is not None:
+                return best_cdp
+
+        # Path B — Cross-window Windows UIA scan across Edge, Chrome, Brave, Firefox
+        find_all_fn = getattr(self.platform, "find_all_browser_tabs", None)
+        raw_tabs: list[dict[str, Any]] = []
+        if callable(find_all_fn):
+            raw_tabs = list(await self.run_blocking_checked(find_all_fn) or [])
+        else:
+            list_fn = getattr(self.platform, "list_browser_tabs", None)
+            if callable(list_fn):
+                fallback_list = list(await self.run_blocking_checked(list_fn, self.active_tab_context.hwnd) or [])
+                for item in fallback_list:
+                    raw_tabs.append(
+                        {
+                            "source": "uia",
+                            "hwnd": item.get("hwnd"),
+                            "browser_process": self.active_tab_context.browser_process,
+                            "tab_title": item.get("name") or item.get("tab_title") or "",
+                            "url": item.get("url") or "",
+                            "is_selected": bool(item.get("selected")),
+                            "is_foreground": False,
+                        }
+                    )
+
+        uia_matches: list[dict[str, Any]] = []
+        for item in raw_tabs:
+            title = str(item.get("tab_title") or item.get("name") or "")
+            url = str(item.get("url") or "")
+            matched, is_audio = match_tab_to_site(title, url, target_domain)
+            if matched:
+                uia_matches.append(
+                    {
+                        **item,
+                        "source": "uia",
+                        "tab_title": title,
+                        "is_audio_playing": bool(item.get("is_audio_playing") or is_audio),
+                    }
+                )
+        return rank_tab_candidates(
+            uia_matches,
+            active_tab_context=self.active_tab_context,
+            prefer_audio=prefer_audio,
+        )
+
+    async def _focus_discovered_tab(
+        self,
+        match: dict[str, Any],
+        *,
+        target_domain: str,
+        gen: int | None = None,
+    ) -> str:
+        """Restore/focus the discovered tab and update active_tab_context (preserving opened_by_agent=False for user tabs)."""
+        was_same_agent_tab = bool(
+            self.active_tab_context.opened_by_agent
+            and (
+                (match.get("cdp_target_id") and match.get("cdp_target_id") == self.active_tab_context.cdp_target_id)
+                or (
+                    match.get("hwnd") is not None
+                    and self.active_tab_context.hwnd is not None
+                    and int(match["hwnd"]) == int(self.active_tab_context.hwnd)
+                )
+            )
+        )
+        tab_title = str(match.get("tab_title") or target_domain)
+
+        if match.get("source") == "cdp" and match.get("page") is not None:
+            page = match["page"]
+            self._active_page = page
+            await page.bring_to_front()
+            await self.sleep_checked(0.18, expected_generation=gen)
+            p_url = str(getattr(page, "url", "") or match.get("url") or "")
+            p_title = str(await page.title()) if hasattr(page, "title") else tab_title
+            tid = str(match.get("cdp_target_id") or id(page))
+            self.active_tab_context.update(
+                cdp_target_id=tid,
+                page_id=tid,
+                url=p_url or None,
+                site=target_domain,
+                tab_title=p_title,
+                opened_by_agent=was_same_agent_tab,
+            )
+            return p_title
+
+        hwnd = match.get("hwnd")
+        select_in_win = getattr(self.platform, "select_tab_in_window", None)
+        if callable(select_in_win) and hwnd is not None:
+            await self.run_blocking_checked(select_in_win, int(hwnd), tab_title, expected_generation=gen)
+        else:
+            focus_hwnd_fn = getattr(self.platform, "focus_hwnd", None)
+            if callable(focus_hwnd_fn) and hwnd is not None:
+                await self.run_blocking_checked(focus_hwnd_fn, int(hwnd), expected_generation=gen)
+            select_fn = getattr(self.platform, "select_browser_tab", None)
+            if callable(select_fn):
+                await self.run_blocking_checked(select_fn, [tab_title], hwnd, expected_generation=gen)
+        await self.sleep_checked(0.18, expected_generation=gen)
+        self.active_tab_context.update(
+            hwnd=int(hwnd) if hwnd is not None else self.active_tab_context.hwnd,
+            browser_process=str(match.get("browser_process") or "") or None,
+            url=str(match.get("url") or "") or None,
+            site=target_domain,
+            tab_title=tab_title,
+            opened_by_agent=was_same_agent_tab,
+        )
+        return tab_title
+
     async def navigate_single_tab(
         self,
         target_url: str,
@@ -917,14 +1185,95 @@ class UniversalExecutor(BaseExecutor):
         site: str | None = None,
         query: str | None = None,
         reuse_active_tab: bool = True,
+        focus_only_if_found: bool = False,
         gen: int | None = None,
     ) -> dict[str, Any]:
-        """Shared single-tab navigation helper routed through CDP -> UIA TabItem + Ctrl+L -> initial open.
+        """Shared single-tab navigation helper: cross-window discovery -> CDP/UIA in-place -> initial open.
 
         Never overwrites the app's own dashboard tab (bl-agent.onrender.com / localhost / Voice Command Center).
         """
         target_domain = extract_domain(target_url) or extract_domain(site)
         display_label = (site or target_domain or target_url).strip()
+
+        # 0. Live cross-window site-tab discovery (catches manually opened user tabs even with empty active_tab_context!)
+        if reuse_active_tab and target_domain:
+            discovered = await self.find_existing_site_tab(target_domain)
+            if discovered is not None:
+                focused_label = await self._focus_discovered_tab(discovered, target_domain=target_domain, gen=gen)
+                if focus_only_if_found and not query:
+                    site_disp = "YouTube" if target_domain == "youtube.com" else display_label
+                    tab_action = f"Focused existing {site_disp} tab: {focused_label}"
+                    logger.info(tab_action)
+                    return {
+                        "mode": f"{discovered['source']}_focused_existing",
+                        "url": self.active_tab_context.last_url or target_url,
+                        "title": focused_label,
+                        "tab_title": focused_label,
+                        "hwnd": self.active_tab_context.hwnd,
+                        "browser_process": self.active_tab_context.browser_process,
+                        "reused_tab": True,
+                        "tab_action": tab_action,
+                        "active_tab_context": self.active_tab_context.to_dict(),
+                    }
+
+                # In-place search/navigation inside the discovered tab (NO webbrowser.open / new_page / Ctrl+T!)
+                if discovered.get("source") == "cdp" and discovered.get("page") is not None:
+                    page = discovered["page"]
+                    await page.goto(target_url, wait_until="domcontentloaded")
+                    if gen is not None:
+                        self.check_abort(gen)
+                    p_url = str(getattr(page, "url", "") or target_url)
+                    p_title = str(await page.title()) if hasattr(page, "title") else focused_label
+                    self.active_tab_context.update(url=p_url, tab_title=p_title, query=query)
+                    tab_action = f"Reused existing tab: {p_title}"
+                    logger.info(tab_action)
+                    return {
+                        "mode": "cdp",
+                        "url": p_url,
+                        "title": p_title,
+                        "tab_title": p_title,
+                        "cdp_target_id": self.active_tab_context.cdp_target_id,
+                        "reused_tab": True,
+                        "tab_action": tab_action,
+                        "active_tab_context": self.active_tab_context.to_dict(),
+                    }
+
+                # UIA / desktop in-place search on YouTube via '/' -> Ctrl+A -> query -> Enter, else Ctrl+L -> URL -> Enter
+                used_yt_search = False
+                if target_domain == "youtube.com" and query:
+                    try:
+                        await self.run_blocking_checked(self.platform.send_hotkey, ["/"], expected_generation=gen)
+                        await self.sleep_checked(0.1, expected_generation=gen)
+                        await self.run_blocking_checked(self.platform.send_hotkey, ["ctrl", "a"], expected_generation=gen)
+                        await self.run_blocking_checked(self.platform.type_chunk, query, expected_generation=gen)
+                        await self.run_blocking_checked(self.platform.press_enter, expected_generation=gen)
+                        used_yt_search = True
+                    except Exception:
+                        used_yt_search = False
+
+                if not used_yt_search:
+                    nav_inplace_fn = getattr(self.platform, "navigate_active_tab_in_place", None)
+                    if callable(nav_inplace_fn):
+                        await self.run_blocking_checked(nav_inplace_fn, target_url, expected_generation=gen)
+                    else:
+                        await self.run_blocking_checked(self.platform.send_hotkey, ["ctrl", "l"], expected_generation=gen)
+                        await self.run_blocking_checked(self.platform.type_chunk, target_url, expected_generation=gen)
+                        await self.run_blocking_checked(self.platform.press_enter, expected_generation=gen)
+
+                self.active_tab_context.update(url=target_url, tab_title=focused_label, query=query)
+                tab_action = f"Reused existing tab: {focused_label}"
+                logger.info(tab_action)
+                return {
+                    "mode": "uia_in_place",
+                    "url": target_url,
+                    "title": focused_label,
+                    "tab_title": focused_label,
+                    "hwnd": self.active_tab_context.hwnd,
+                    "browser_process": self.active_tab_context.browser_process,
+                    "reused_tab": True,
+                    "tab_action": tab_action,
+                    "active_tab_context": self.active_tab_context.to_dict(),
+                }
 
         # 1. Playwright / CDP path
         browser = await self._try_connect_cdp()
@@ -1195,16 +1544,56 @@ class UniversalExecutor(BaseExecutor):
         effective_reuse = (not new_tab) if reuse_active_tab is None else bool(reuse_active_tab)
 
         # Route all navigation & search tasks through the shared single-tab helper
-        if action in {"navigate", "search", "open_url"} or (url or query or site):
+        if action in {"navigate", "search", "open_url", "focus_site"} or (url or query or site):
             normalized_site = normalize_stt_text(site) if site else None
-            target_url = build_navigation_url(url=url, query=query, site=normalized_site)
-            return await self.navigate_single_tab(
-                target_url,
-                site=normalized_site,
-                query=query,
-                reuse_active_tab=effective_reuse,
-                gen=gen,
+            # Bare "open YouTube" / "focus_site" should simply focus an existing tab without reloading
+            bare_focus = (
+                action in {"navigate", "focus_site"}
+                and not query
+                and (not url or url.rstrip("/") in {"https://www.youtube.com", "https://youtube.com", "https://mail.google.com", "https://github.com"})
             )
+            if action in {"pause_video", "resume_video", "mute_video", "unmute_video", "next_video", "skip_forward", "skip_back", "fullscreen"}:
+                resolved_dom, _ = resolve_target_site(site or "youtube", self.active_tab_context)
+                target_dom = resolved_dom or "youtube.com"
+                match = await self.find_existing_site_tab(target_dom, prefer_audio=True)
+                if match is not None:
+                    focused = await self._focus_discovered_tab(match, target_domain=target_dom, gen=gen)
+                    shortcut_for_video: dict[str, list[str]] = {
+                        "pause_video": ["k"],
+                        "resume_video": ["k"],
+                        "mute_video": ["m"],
+                        "unmute_video": ["m"],
+                        "next_video": ["shift", "n"],
+                        "skip_forward": ["l"],
+                        "skip_back": ["j"],
+                        "fullscreen": ["f"],
+                    }
+                    keys = shortcut_for_video[action]
+                    await self.run_blocking_checked(self.platform.send_hotkey, keys, expected_generation=gen)
+                    tab_action = f"Focused existing YouTube tab: {focused}"
+                    return {
+                        "mode": f"{match['source']}_video_control",
+                        "action": action,
+                        "keys": keys,
+                        "reused_tab": True,
+                        "tab_title": focused,
+                        "tab_action": tab_action,
+                        "active_tab_context": self.active_tab_context.to_dict(),
+                    }
+                return {"mode": "no_matching_tab", "action": action, "reused_tab": False, "tab_action": f"No existing {target_dom} tab found"}
+
+            if action == "play_first_video":
+                pass
+            else:
+                target_url = build_navigation_url(url=url, query=query, site=normalized_site)
+                return await self.navigate_single_tab(
+                    target_url,
+                    site=normalized_site,
+                    query=query,
+                    reuse_active_tab=effective_reuse,
+                    focus_only_if_found=bare_focus,
+                    gen=gen,
+                )
 
         # Tab & Scroll controls via CDP or universal keyboard shortcuts
         browser = await self._try_connect_cdp()
@@ -1256,21 +1645,18 @@ class UniversalExecutor(BaseExecutor):
             return {"mode": "keyboard_fallback", "action": action}
 
         if action == "play_first_video":
-            browser = await self._try_connect_cdp()
-            if browser is not None and browser.contexts and browser.contexts[0].pages:
-                page = await self._find_reusable_cdp_page(
-                    browser.contexts[0],
-                    self.active_tab_context.last_url or "https://www.youtube.com",
-                )
-                if page is not None:
-                    self._active_page = page
-                    await page.bring_to_front()
+            target_dom = extract_domain(site) or self.active_tab_context.last_domain or "youtube.com"
+            discovered = await self.find_existing_site_tab(target_dom)
+            if discovered is not None:
+                focused_label = await self._focus_discovered_tab(discovered, target_domain=target_dom, gen=gen)
+                if discovered.get("source") == "cdp" and discovered.get("page") is not None:
+                    page = discovered["page"]
                     video_link = page.locator("a#video-title, ytd-video-renderer a#thumbnail").first
                     if await video_link.count() > 0:
                         await video_link.click()
                         p_url = str(getattr(page, "url", "") or self.active_tab_context.last_url)
-                        p_title = str(await page.title()) if hasattr(page, "title") else "YouTube"
-                        self.active_tab_context.update(url=p_url, tab_title=p_title, opened_by_agent=True)
+                        p_title = str(await page.title()) if hasattr(page, "title") else focused_label
+                        self.active_tab_context.update(url=p_url, tab_title=p_title)
                         return {
                             "mode": "cdp",
                             "action": "play_first_video",
@@ -1280,50 +1666,41 @@ class UniversalExecutor(BaseExecutor):
                             "tab_action": f"Reused existing tab: {p_title}",
                             "active_tab_context": self.active_tab_context.to_dict(),
                         }
-            # Fallback: focus existing non-dashboard browser tab and click matching UIA video link
-            select_tab_fn = getattr(self.platform, "select_browser_tab", None)
-            if callable(select_tab_fn):
-                await self.run_blocking_checked(
-                    select_tab_fn,
-                    [self.active_tab_context.last_tab_title, "youtube"],
-                    self.active_tab_context.hwnd,
-                    expected_generation=gen,
-                )
-            await self.sleep_checked(0.4, expected_generation=gen)
-            try:
-                res_click = await self.desktop_interact(
-                    action="click",
-                    target_description=target_description or "video",
-                    skip_permission=True,
-                )
-                fg_title, _ = await self.run_blocking_checked(
-                    self.platform.get_active_window_info,
-                    expected_generation=gen,
-                )
-                title_label = fg_title if fg_title and not is_protected_dashboard_tab(fg_title, "") else (self.active_tab_context.last_tab_title or "YouTube")
-                self.active_tab_context.update(tab_title=title_label, opened_by_agent=True)
-                return {
-                    **res_click,
-                    "reused_tab": True,
-                    "tab_title": title_label,
-                    "tab_action": f"Reused existing tab: {title_label}",
-                    "active_tab_context": self.active_tab_context.to_dict(),
-                }
-            except Exception:
-                await self.run_blocking_checked(
-                    self.platform.send_hotkey,
-                    ["enter"],
-                    expected_generation=gen,
-                )
-                title_label = self.active_tab_context.last_tab_title or "YouTube"
-                return {
-                    "mode": "keyboard_fallback",
-                    "action": "play_first_video",
-                    "reused_tab": True,
-                    "tab_title": title_label,
-                    "tab_action": f"Reused existing tab: {title_label}",
-                    "active_tab_context": self.active_tab_context.to_dict(),
-                }
+                await self.sleep_checked(0.25, expected_generation=gen)
+                try:
+                    res_click = await self.desktop_interact(
+                        action="click",
+                        target_description=target_description or "video",
+                        skip_permission=True,
+                    )
+                    return {
+                        **res_click,
+                        "reused_tab": True,
+                        "tab_title": focused_label,
+                        "tab_action": f"Focused existing YouTube tab: {focused_label}",
+                        "active_tab_context": self.active_tab_context.to_dict(),
+                    }
+                except Exception:
+                    await self.run_blocking_checked(
+                        self.platform.send_hotkey,
+                        ["enter"],
+                        expected_generation=gen,
+                    )
+                    return {
+                        "mode": "keyboard_fallback",
+                        "action": "play_first_video",
+                        "reused_tab": True,
+                        "tab_title": focused_label,
+                        "tab_action": f"Focused existing YouTube tab: {focused_label}",
+                        "active_tab_context": self.active_tab_context.to_dict(),
+                    }
+            # No existing YouTube tab found -> open initial tab once
+            return await self.navigate_single_tab(
+                "https://www.youtube.com",
+                site="youtube",
+                reuse_active_tab=False,
+                gen=gen,
+            )
 
         if action in {"click", "type", "focus"} and target_description:
             return await self.desktop_interact(

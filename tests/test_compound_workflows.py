@@ -2332,6 +2332,110 @@ async def test_single_tab_reuse_dashboard_protection_and_reconnect_persistence()
     assert "domain=youtube.com" in seen_instructions[1]
 
 
+@pytest.mark.asyncio
+async def test_cross_window_tab_discovery_normalization_tiebreak_and_exclusions() -> None:
+    """Verify manually opened tab discovery, false-positive exclusions, tie-breaking, and missing-tab fallback."""
+    from orchestrator.core.workflow_memory import (
+        ActiveTabContext,
+        match_tab_to_site,
+        normalize_tab_title,
+        rank_tab_candidates,
+        resolve_target_site,
+    )
+
+    # 1. Normalization strips unread counters & browser/status suffixes cleanly
+    norm1, audio1 = normalize_tab_title("(136) YouTube - Audio playing - Microsoft Edge")
+    assert norm1 == "YouTube" and audio1 is True
+    norm2, audio2 = normalize_tab_title("DSA Arrays - YouTube - Google Chrome")
+    assert norm2 == "DSA Arrays - YouTube" and audio2 is False
+
+    # 2. Matching rules & strict false-positive exclusions
+    assert match_tab_to_site("(136) YouTube - Audio playing - Microsoft Edge", "", "youtube.com") == (True, True)
+    assert match_tab_to_site("DSA Arrays - YouTube - Google Chrome", "", "youtube.com") == (True, False)
+    assert match_tab_to_site("youtube login - Google Search - Google Chrome", "", "youtube.com") == (False, False)
+    assert match_tab_to_site("YouTube Music - Microsoft Edge", "", "youtube.com") == (False, False)
+    assert match_tab_to_site("YouTube Music - Microsoft Edge", "", "music.youtube.com") == (True, False)
+    assert match_tab_to_site("Voice Command Center - Google Chrome", "https://bl-agent.onrender.com/", "youtube.com") == (False, False)
+    assert match_tab_to_site("Channel", "https://youtu.be/abc123", "youtube.com") == (True, False)
+    assert match_tab_to_site("Track", "https://music.youtube.com/watch?v=1", "youtube.com") == (False, False)
+
+    # 3. resolve_target_site handles explicit, distinct, implicit, fresh-session video, and new-tab override
+    assert resolve_target_site("open YouTube Music") == ("music.youtube.com", False)
+    assert resolve_target_site("open YouTube in a new tab") == ("youtube.com", True)
+    assert resolve_target_site("play a video", None) == ("youtube.com", False)
+    assert resolve_target_site("pause the video", None) == ("youtube.com", False)
+    assert resolve_target_site("search for tutorials", ActiveTabContext(last_domain="youtube.com")) == ("youtube.com", False)
+
+    # 4. Tie-breaker: active_tab_context -> Audio playing (prefer_audio) -> foreground selected -> first found
+    tab_idle = {"hwnd": 1, "tab_title": "Home - YouTube - Google Chrome", "is_audio_playing": False, "is_foreground": False, "is_selected": False}
+    tab_audio = {"hwnd": 2, "tab_title": "(136) YouTube - Audio playing - Microsoft Edge", "is_audio_playing": True, "is_foreground": False, "is_selected": False}
+    tab_fg = {"hwnd": 3, "tab_title": "DSA Arrays - YouTube - Google Chrome", "is_audio_playing": False, "is_foreground": True, "is_selected": True}
+
+    assert rank_tab_candidates([tab_idle, tab_audio, tab_fg], prefer_audio=True) is tab_audio
+    assert rank_tab_candidates([tab_idle, tab_fg], prefer_audio=False) is tab_fg
+    assert rank_tab_candidates(
+        [tab_idle, tab_audio, tab_fg],
+        active_tab_context=ActiveTabContext(hwnd=1, last_tab_title="Home - YouTube - Google Chrome"),
+        prefer_audio=True,
+    ) is tab_idle
+
+    # 5. Cross-window discovery finds user-opened YouTube tab in background Edge while dashboard is focused!
+    class _CrossWindowMockPlatform(FakeOSPlatform):
+        def __init__(self, tabs: list[dict[str, Any]]) -> None:
+            super().__init__()
+            self.fg_title = "Voice Command Center - Google Chrome"
+            self.all_tabs = tabs
+            self.selected_in_win: list[tuple[int, str]] = []
+            self.hotkeys_sent: list[list[str]] = []
+
+        def find_all_browser_tabs(self) -> list[dict[str, Any]]:
+            return list(self.all_tabs)
+
+        def select_tab_in_window(self, hwnd: int, tab_title: str) -> bool:
+            self.selected_in_win.append((hwnd, tab_title))
+            self.fg_title = tab_title
+            return True
+
+        def send_hotkey(self, keys: list[str]) -> None:
+            self.hotkeys_sent.append(keys)
+
+    tabs = [
+        {"hwnd": 10, "browser_process": "chrome.exe", "tab_title": "youtube login - Google Search - Google Chrome", "url": "", "is_selected": True, "is_foreground": True, "is_audio_playing": False},
+        {"hwnd": 10, "browser_process": "chrome.exe", "tab_title": "YouTube Music - Google Chrome", "url": "", "is_selected": False, "is_foreground": False, "is_audio_playing": True},
+        {"hwnd": 20, "browser_process": "msedge.exe", "tab_title": "DSA Arrays - YouTube - Google Chrome", "url": "", "is_selected": False, "is_foreground": False, "is_audio_playing": False},
+        {"hwnd": 30, "browser_process": "msedge.exe", "tab_title": "(136) YouTube - Audio playing - Microsoft Edge", "url": "", "is_selected": False, "is_foreground": False, "is_audio_playing": True},
+    ]
+    bus = InterruptBus()
+    sm = AgentStateMachine(AgentMode.LISTENING)
+    gate = PermissionGate(bus, sm)
+    indexer = AppIndexer()
+    fresh_ctx = ActiveTabContext()  # Completely empty, opened_by_agent=False!
+    plat = _CrossWindowMockPlatform(tabs)
+    executor = UniversalExecutor(bus, sm, indexer, gate, platform=plat, cdp_endpoint="http://127.0.0.1:59999", active_tab_context=fresh_ctx)
+
+    # Bare "open YouTube" focuses existing YouTube tab without reloading or opening a new tab
+    r_focus = await executor.browser_task(action="navigate", site="youtube", skip_permission=True)
+    assert r_focus["reused_tab"] is True
+    assert "Focused existing YouTube tab:" in r_focus["tab_action"]
+    assert plat.opened_urls == []  # 0 external opens!
+    assert fresh_ctx.opened_by_agent is False  # Preserves user-opened ownership
+    assert fresh_ctx.last_domain == "youtube.com"
+    assert fresh_ctx.hwnd == 30
+
+    # Playback command ("pause the video") picks the Audio playing YouTube tab and sends 'k' in-tab
+    r_pause = await executor.browser_task(action="pause_video", site="youtube", skip_permission=True)
+    assert r_pause["reused_tab"] is True
+    assert r_pause["keys"] == ["k"]
+    assert plat.opened_urls == []
+    assert plat.selected_in_win[-1] == (30, "(136) YouTube - Audio playing - Microsoft Edge")
+
+    # Missing tab fallback: searching for GitHub opens exactly 1 new tab
+    r_gh = await executor.browser_task(action="navigate", site="github", skip_permission=True)
+    assert r_gh["reused_tab"] is False
+    assert len(plat.opened_urls) == 1
+    assert "github.com" in plat.opened_urls[0]
+
+
 
 
 

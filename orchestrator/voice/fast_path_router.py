@@ -241,6 +241,7 @@ from orchestrator.core.workflow_memory import (
     ActiveTabContext,
     RecentContext,
     extract_domain,
+    resolve_target_site,
 )
 
 _NEW_TAB_RE = re.compile(
@@ -343,13 +344,44 @@ def fallback_plan_from_text(
         recent_context,
         active_tab_context,
     )
+    resolved_site, explicit_new_tab = resolve_target_site(cleaned, active_tab_context)
     on_youtube = (
-        ctx_domain == "youtube.com"
+        resolved_site == "youtube.com"
+        or ctx_domain == "youtube.com"
         or "youtube" in ctx_title
         or ctx_app == "youtube"
     )
 
-    # Context-dependent video playback follow-ups (e.g. "open any video", "play that", "play a music video")
+    # YouTube in-tab playback controls (check open YouTube tab even with empty active_tab_context!)
+    if on_youtube and not explicit_new_tab:
+        yt_control_map: list[tuple[str, str, str]] = [
+            (r"^(?:pause)(?:\s+(?:the\s+)?video)?$", "pause_video", "Pause video"),
+            (r"^(?:resume)(?:\s+(?:the\s+)?video)?$", "resume_video", "Resume video"),
+            (r"^mute(?:\s+(?:the\s+)?video)$", "mute_video", "Mute video"),
+            (r"^unmute(?:\s+(?:the\s+)?video)$", "unmute_video", "Unmute video"),
+            (r"^(?:next\s+video|play\s+next\s+video)$", "next_video", "Next video"),
+            (r"^(?:skip\s+(?:ahead|forward))$", "skip_forward", "Skip forward"),
+            (r"^(?:skip\s+back(?:ward)?|rewind)$", "skip_back", "Skip back"),
+            (r"^(?:fullscreen|full\s+screen)$", "fullscreen", "Toggle fullscreen"),
+        ]
+        for pat, action_name, desc in yt_control_map:
+            if re.fullmatch(pat, low):
+                return [
+                    ToolCallRequest(
+                        id=f"yt-{action_name}",
+                        name="browser_task",
+                        app_name="YouTube",
+                        description=desc,
+                        args={
+                            "action": action_name,
+                            "site": "youtube",
+                            "new_tab": False,
+                            "reuse_active_tab": True,
+                        },
+                    )
+                ]
+
+    # Context-dependent & video-centric playback follow-ups (works even on a fresh session!)
     if on_youtube and re.fullmatch(
         r"(?:open|play|watch|start)\s+(?:any|a|the\s+first|first|next|that|it|this|one)?\s*(?:music\s+)?(?:video|song|track|one)?",
         low,
@@ -363,8 +395,8 @@ def fallback_plan_from_text(
                 args={
                     "action": "play_first_video",
                     "site": "youtube",
-                    "new_tab": False,
-                    "reuse_active_tab": True,
+                    "new_tab": explicit_new_tab,
+                    "reuse_active_tab": not explicit_new_tab,
                     "target_description": "first video",
                 },
             )
