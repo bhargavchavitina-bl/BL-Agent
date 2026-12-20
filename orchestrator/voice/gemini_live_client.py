@@ -40,6 +40,8 @@ Available tools:
 - app_ui_action: inspect native Windows UI Automation controls by Name/AutomationId, click controls, trigger hotkeys (ctrl+`, ctrl+enter, ctrl+c), or type chunked text.
 - file_task: open Downloads/Documents/Desktop/paths in File Explorer, create folders/files, move, list, or delete.
 - compose_email: draft an email in Gmail with recipient `to`, `subject`, and complete formatted `body`.
+- social_message: send/stage text messages, files, images, or captions on WhatsApp (WebView2/Web), Instagram, Facebook, or X/Twitter (Tier 2 confirmation active — keep `confirmed=false` unless explicitly approved).
+- write_document_text: write clean, punctuated, self-correction-resolved text into Windows 11 Notepad (`RichEditD2DPT` atomic clipboard paste + read-back verification) or Microsoft Word (COM / `.docx`). NEVER dump raw noisy `input_audio_transcription` into Notepad/Word.
 - dictate_text: inject chunked text into the active cursor or enter live DICTATING mode.
 
 Rules:

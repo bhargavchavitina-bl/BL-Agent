@@ -53,6 +53,10 @@ _EXPLICIT_URL_RE = re.compile(r"(?:https?://|www\.|\b[a-z0-9-]+\.(?:com|org|net|
 
 _HYBRID_NATIVE_APPS = {
     "whatsapp",
+    "instagram",
+    "facebook",
+    "twitter",
+    "x",
     "spotify",
     "discord",
     "telegram",
@@ -70,6 +74,12 @@ _SITE_ALIAS_TO_DOMAIN: dict[str, str] = {
     "youtube music": "music.youtube.com",
     "yt music": "music.youtube.com",
     "whatsapp": "web.whatsapp.com",
+    "instagram": "instagram.com",
+    "insta": "instagram.com",
+    "facebook": "facebook.com",
+    "fb": "facebook.com",
+    "twitter": "x.com",
+    "x": "x.com",
     "spotify": "open.spotify.com",
     "gmail": "mail.google.com",
     "github": "github.com",

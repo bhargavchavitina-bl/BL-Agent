@@ -3252,6 +3252,290 @@ async def test_skydive_native_first_no_stray_query_video_play_and_shared_registr
     assert found_gh is not None and found_gh["tab_title"] == "Octocat Repos"
 
 
+@pytest.mark.asyncio
+async def test_social_messaging_document_writer_youtube_guard_and_installed_apps(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Verify all 4 live-testing fixes: social messaging & CF_HDROP, Notepad/Word accuracy,
+    YouTube poisoned-cache guard + 'open any video' routing, and installed-app-first launching.
+    """
+    import sys
+    import types as pytypes
+    import orchestrator.adapters.social_messaging as sm_mod
+    import orchestrator.adapters.document_writer as dw_mod
+    from orchestrator.adapters.clipboard_utils import build_set_clipboard_filedrop_command
+    from orchestrator.adapters.social_messaging import (
+        SocialMessagingAdapter,
+        build_whatsapp_send_uri,
+        is_composer_like_label,
+        is_search_like_label,
+        normalize_contact_name,
+        resolve_local_media_path,
+    )
+    from orchestrator.config import Settings
+    from orchestrator.core.target_resolver import resolve_target
+    from orchestrator.core.workflow_memory import WorkflowMemory
+
+    # 0. ENABLE_SMART_TRANSCRIBE defaults to False (preserves free-tier quota)
+    assert Settings(gemini_api_key="").enable_smart_transcribe is False
+
+    # 1. Social messaging: WebView2 generic selectors, Unicode paste, Tier 2 staging, CF_HDROP safety
+    assert is_search_like_label("Search", "Search input textbox") is True
+    assert is_composer_like_label("Type a message", role="textbox") is True
+    assert normalize_contact_name("message Rahul on whatsapp") == "Rahul"
+    wa_uri = build_whatsapp_send_uri("+91 98765 43210", "Hello Rahul!")
+    assert wa_uri == "whatsapp://send?phone=919876543210&text=Hello%20Rahul%21"
+    # Long text (>2000 chars) falls back safely without oversized URI
+    assert build_whatsapp_send_uri("+919876543210", "x" * 2500) == "whatsapp://send?phone=919876543210"
+
+    # Safe PowerShell Set-Clipboard -LiteralPath handles spaces & brackets!
+    tricky_file = tmp_path / "Vacation Photo [Final] (1).png"
+    tricky_file.write_bytes(b"\x89PNG")
+    ps_cmd = build_set_clipboard_filedrop_command([str(tricky_file)])
+    assert "-LiteralPath" in ps_cmd[-1]
+    assert "[Final]" in ps_cmd[-1]
+
+    # Nonexistent file rejected honestly
+    missing_path, missing_err = resolve_local_media_path(str(tmp_path / "does_not_exist.png"))
+    assert missing_path is None and "does not exist" in missing_err
+
+    # Mock WhatsApp WebView2 CDP page: stages with Tier 2 awaiting_confirmation (never fake "Sent!")
+    class _FakeLoc:
+        def __init__(self, count_val: int, text_val: str = "") -> None:
+            self._count = count_val
+            self._text = text_val
+            self.filled: list[str] = []
+            self.files: list[str] = []
+
+        @property
+        def first(self) -> "_FakeLoc":
+            return self
+
+        @property
+        def last(self) -> "_FakeLoc":
+            return self
+
+        async def count(self) -> int:
+            return self._count
+
+        async def click(self) -> None:
+            pass
+
+        async def fill(self, val: str) -> None:
+            self.filled.append(val)
+
+        async def inner_text(self) -> str:
+            return self._text
+
+        async def set_input_files(self, path: str) -> None:
+            self.files.append(path)
+
+    class _FakeSocialPage:
+        def __init__(self, header_text: str) -> None:
+            self.search = _FakeLoc(1)
+            self.header = _FakeLoc(1, header_text)
+            self.file_in = _FakeLoc(1)
+            self.composer = _FakeLoc(1)
+            self.keys: list[str] = []
+            self.keyboard = pytypes.SimpleNamespace(press=self._press)
+
+        async def _press(self, k: str) -> None:
+            self.keys.append(k)
+
+        def locator(self, sel: str) -> _FakeLoc:
+            if "type=\"search\"" in sel:
+                return self.search
+            if "header" in sel:
+                return self.header
+            if "type=\"file\"" in sel:
+                return self.file_in
+            return self.composer
+
+    wa_page = _FakeSocialPage("Rahul Sharma")
+    soc = SocialMessagingAdapter()
+    staged = await soc.execute(
+        platform="whatsapp",
+        action="send_media_with_caption",
+        recipient="Rahul",
+        file_path=str(tricky_file),
+        caption="Check this photo! 🎉",
+        confirmed=False,
+        page=wa_page,
+    )
+    assert staged["ok"] is False
+    assert staged["status"] == "awaiting_confirmation"
+    assert wa_page.file_in.files == [str(tricky_file)]
+    assert wa_page.composer.filled == ["Check this photo! 🎉"]
+    assert len(wa_page.keys) == 1  # 1 Enter to select chat row; did NOT hit Send before approval!
+
+    # Recipient mismatch returns honest not_found (no fake "Sent!")
+    wrong_page = _FakeSocialPage("Random Group")
+    nf = await soc.execute(
+        platform="whatsapp",
+        action="send_text",
+        recipient="Rahul",
+        text="Hi",
+        confirmed=True,
+        page=wrong_page,
+    )
+    assert nf["ok"] is False and nf["status"] == "not_found"
+
+    # Desktop missing file rejected honestly
+    bad_file_res = await soc.execute(
+        platform="instagram",
+        action="send_image",
+        recipient="Priya",
+        file_path=str(tmp_path / "missing_img.png"),
+        confirmed=False,
+    )
+    assert bad_file_res["ok"] is False and bad_file_res["status"] == "not_found"
+
+    # Social fast-path routes text/media commands to social_message
+    sp = fallback_plan_from_text("send hello there to Rahul on whatsapp")
+    assert len(sp) == 1 and sp[0].name == "social_message"
+    assert sp[0].args["platform"] == "whatsapp" and sp[0].args["recipient"] == "Rahul"
+
+    # 2. Notepad RichEditD2DPT atomic paste + read-back verification (and truncation detection!)
+    pasted_buf: list[str] = []
+    sent_hotkeys: list[list[str]] = []
+
+    def _fake_paste(txt: str, send_fn: Any, **_kw: Any) -> bool:
+        pasted_buf.append(txt)
+        send_fn(["ctrl", "v"])
+        return True
+
+    monkeypatch.setattr(dw_mod, "paste_text_atomic_via_clipboard", _fake_paste)
+
+    multiline = "Title: Meeting Notes\n- Item 1: Café ☕\n- Item 2: Verify accuracy."
+    np_ok = dw_mod.write_to_notepad(
+        multiline,
+        mode="replace",
+        send_hotkey_fn=lambda k: sent_hotkeys.append(k),
+        read_text_fn=lambda: multiline.replace("\n", "\r\n"),
+        focus_editor_fn=lambda: object(),
+    )
+    assert np_ok["ok"] is True
+    assert np_ok["status"] == "success"
+    assert ["ctrl", "v"] in sent_hotkeys
+    assert pasted_buf[-1] == multiline
+
+    # Simulated truncated paste returns honest PARTIAL (not green SUCCESS!)
+    np_trunc = dw_mod.write_to_notepad(
+        multiline,
+        mode="replace",
+        send_hotkey_fn=lambda k: sent_hotkeys.append(k),
+        read_text_fn=lambda: "Title: Meeting",
+        focus_editor_fn=lambda: object(),
+    )
+    assert np_trunc["ok"] is False
+    assert np_trunc["status"] == "partial"
+    assert "truncated" in np_trunc["detail"]
+
+    # Word COM path mocked
+    typed_word: list[str] = []
+
+    class _FakeSel:
+        def EndKey(self, _unit: int) -> None:
+            pass
+
+        def TypeText(self, s: str) -> None:
+            typed_word.append(s)
+
+    class _FakeWord:
+        Visible = False
+        Documents = pytypes.SimpleNamespace(Count=1)
+        ActiveDocument = pytypes.SimpleNamespace(Name="Report.docx", Content=pytypes.SimpleNamespace(Text=""))
+        Selection = _FakeSel()
+
+    fake_win32com_client = pytypes.SimpleNamespace(GetActiveObject=lambda _n: _FakeWord(), Dispatch=lambda _n: _FakeWord())
+    fake_win32com = pytypes.SimpleNamespace(client=fake_win32com_client)
+    monkeypatch.setitem(sys.modules, "win32com", fake_win32com)
+    monkeypatch.setitem(sys.modules, "win32com.client", fake_win32com_client)
+    w_com = dw_mod.write_to_word("Clean paragraph.", mode="append", format_hints={"heading": "Summary"})
+    assert w_com["ok"] is True and w_com["method"] == "word_com"
+    assert any("Summary" in s for s in typed_word) and any("Clean paragraph." in s for s in typed_word)
+
+    # Word python-docx path mocked
+    saved_docx: list[str] = []
+
+    class _FakeDocxDoc:
+        def __init__(self, *_a: Any) -> None:
+            self.items: list[str] = []
+
+        def add_heading(self, t: str, level: int = 1) -> None:
+            self.items.append(f"H{level}:{t}")
+
+        def add_paragraph(self, t: str, style: str | None = None) -> None:
+            self.items.append(t)
+
+        def save(self, p: str) -> None:
+            saved_docx.append(p)
+
+    monkeypatch.setitem(sys.modules, "docx", pytypes.SimpleNamespace(Document=_FakeDocxDoc))
+    out_docx = tmp_path / "assignment.docx"
+    w_docx = dw_mod.write_to_word(
+        "Intro line\n- Bullet one",
+        target_file=str(out_docx),
+        mode="replace",
+        format_hints={"heading": "Assignment"},
+        open_file_fn=lambda _p: True,
+    )
+    assert w_docx["ok"] is True and w_docx["method"] == "python_docx"
+    assert saved_docx == [str(out_docx)]
+
+    # 3. YouTube poisoned-cache guard + strict "open any video" routing
+    wm = WorkflowMemory(storage_path=tmp_path / "workflows.json")
+    saved_poison = wm.save_workflow(
+        "open youtube",
+        [{"tool": "browser_task", "args": {"url": "https://www.youtube.com/watch?v=avengers_doomsday"}}],
+    )
+    assert saved_poison is None
+    assert wm.find_matching("open youtube") is None
+
+    # Pre-seed poisoned entry directly on disk -> find_matching still rejects it!
+    wm.storage_path.write_text(
+        '[{"id":"bad","goal":"open youtube","normalized_goal":"open youtube","steps":[{"tool":"browser_task","args":{"url":"https://www.youtube.com/watch?v=avengers_doomsday"}}]}]',
+        encoding="utf-8",
+    )
+    assert wm.find_matching("open youtube") is None
+
+    # "open any video" / "play a video" ALWAYS routes strictly to youtube.com (never google.com!)
+    for phrase in ("open any video", "play any video", "play a video", "open a video"):
+        pl = fallback_plan_from_text(phrase)
+        assert len(pl) == 1 and pl[0].name == "browser_task"
+        assert pl[0].args["site"] == "youtube"
+        assert pl[0].args["action"] == "play_first_video"
+
+    # 4. Installed-app-first resolution across WhatsApp, Instagram, Spotify, Notepad
+    idx = AppIndexer(include_builtins=False)
+    idx.register_custom_apps(
+        [
+            AppEntry(name="WhatsApp", normalized_name="whatsapp", launch_target=r"shell:AppsFolder\5319275A.WhatsAppDesktop_x!App", launch_type="uwp", source="start_apps", aliases=["what's app", "whats app"]),
+            AppEntry(name="Instagram", normalized_name="instagram", launch_target=r"shell:AppsFolder\InstagramPWA_x!App", launch_type="uwp", source="start_apps", aliases=["insta"]),
+            AppEntry(name="Spotify", normalized_name="spotify", launch_target=r"shell:AppsFolder\SpotifyAB_x!Spotify", launch_type="uwp", source="start_apps"),
+            AppEntry(name="Notepad", normalized_name="notepad", launch_target="notepad.exe", launch_type="exe", source="registry", aliases=["note pad"]),
+        ]
+    )
+    for cmd, expected_name in (
+        ("open what's app", "WhatsApp"),
+        ("open instagram", "Instagram"),
+        ("open insta", "Instagram"),
+        ("open spotify", "Spotify"),
+        ("open note pad", "Notepad"),
+    ):
+        plan = fallback_plan_from_text(cmd)
+        assert plan[0].name == "launch_or_focus_app", f"Expected native launch for {cmd}, got {plan[0]}"
+        res = resolve_target(plan[0].args["app_name"], raw_utterance=cmd, app_indexer=idx)
+        assert res.resolved_mode == "native_app"
+        assert res.app_entry is not None and res.app_entry.name == expected_name
+
+    # Explicit "in browser" override routes to web tab instead of native app
+    ig_web = fallback_plan_from_text("open instagram in browser")
+    assert ig_web[0].name == "browser_task" and ig_web[0].args["site"] == "instagram.com"
+
+
+
 
 
 

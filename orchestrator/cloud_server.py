@@ -1284,7 +1284,7 @@ class CloudToolDispatcher:
                     explicit_status = str(data_dict.get("status") or "").strip().lower()
                     is_honest_failure = (
                         data_dict.get("ok") is False
-                        or explicit_status in {"blocked", "not_found", "failed", "partial"}
+                        or explicit_status in {"blocked", "not_found", "failed", "partial", "awaiting_confirmation", "unverified"}
                     )
                     step_msg = (
                         str(data_dict.get("detail") or data_dict.get("tab_action") or call.description or f"{call.name} completed")
@@ -1317,7 +1317,7 @@ class CloudToolDispatcher:
                     explicit_status = str(data_dict.get("status") or "").strip().lower()
                     is_honest_failure = (
                         data_dict.get("ok") is False
-                        or explicit_status in {"blocked", "not_found", "failed", "partial"}
+                        or explicit_status in {"blocked", "not_found", "failed", "partial", "awaiting_confirmation", "unverified"}
                     )
                     step_msg = (
                         str(data_dict.get("detail") or data_dict.get("tab_action") or call.description or f"{call.name} completed")

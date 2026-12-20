@@ -21,6 +21,14 @@ try:
 except ImportError:
     fuzz = None  # type: ignore[assignment]
 
+from orchestrator.adapters.clipboard_utils import paste_text_atomic_via_clipboard
+from orchestrator.adapters.document_writer import write_to_notepad, write_to_word
+from orchestrator.adapters.social_messaging import (
+    PLATFORM_DOMAINS,
+    PLATFORM_URLS,
+    SocialMessagingAdapter,
+    normalize_social_platform,
+)
 from orchestrator.core.app_indexer import AppIndexer, normalize_app_name
 from orchestrator.core.app_tab_registry import AppTabRegistry, _is_placeholder_tab_title
 from orchestrator.core.event_types import (
@@ -655,7 +663,10 @@ class WindowsPlatformAdapter:
             return "", ""
 
     def navigate_active_tab_in_place(self, url: str) -> bool:
-        """Navigate the currently focused non-dashboard tab in-place via Ctrl+L -> URL -> Enter."""
+        """Navigate the currently focused non-dashboard tab in-place by ATOMICALLY pasting the full URL.
+
+        Never types URLs character-by-character so Edge omnibox autocomplete cannot inject stale videos.
+        """
         if sys.platform != "win32":
             self.send_hotkey(["ctrl", "l"])
             time.sleep(0.08)
@@ -665,19 +676,8 @@ class WindowsPlatformAdapter:
         try:
             self.send_hotkey(["ctrl", "l"])
             time.sleep(0.08)
-            used_clipboard = False
-            try:
-                import pyperclip  # type: ignore[import-not-found]
-
-                prev_clip = pyperclip.paste()
-                pyperclip.copy(url)
-                self.send_hotkey(["ctrl", "v"])
-                used_clipboard = True
-                time.sleep(0.04)
-                pyperclip.copy(prev_clip)
-            except Exception:
-                pass
-            if not used_clipboard:
+            pasted = paste_text_atomic_via_clipboard(url, self.send_hotkey, restore_delay_s=0.06)
+            if not pasted:
                 self.type_chunk(url)
             self.press_enter()
             return True
@@ -1767,7 +1767,7 @@ class UniversalExecutor(BaseExecutor):
         app_name: str,
         *,
         emit: EmitCallback | None = None,
-        focus_timeout_s: float = 1.8,
+        focus_timeout_s: float = 4.5,
         skip_permission: bool = False,
     ) -> dict[str, Any]:
         gen = self.interrupt_bus.generation
@@ -1781,6 +1781,14 @@ class UniversalExecutor(BaseExecutor):
                 app_name=normalized_app,
                 emit=emit,
             )
+
+        # Auto-refresh stale local app cache (only if previously built from OS scan) on miss
+        if (
+            self.app_indexer.resolve(normalized_app) is None
+            and getattr(self.app_indexer, "_last_built_at", 0.0) > 0.0
+            and self.app_indexer.is_stale()
+        ):
+            await self.run_blocking_checked(self.app_indexer.ensure_fresh_sync, expected_generation=gen)
 
         # Unified native-app-first Skydive resolution:
         # recent registry -> running native app -> installed native app -> existing tab -> 1 new tab
@@ -3136,13 +3144,58 @@ class UniversalExecutor(BaseExecutor):
                     tab_action=v_detail,
                     active_tab_context=self.active_tab_context.to_dict(),
                 )
-            # No existing YouTube tab found -> open clean homepage once
-            return await self.safe_navigate_tab(
+            # No existing YouTube tab found -> open clean homepage once, settle, then click a real /watch?v= link!
+            nav_res = await self.open_verified_new_tab_and_navigate(
                 "https://www.youtube.com/",
                 site="youtube",
-                reuse_active_tab=False,
-                raw_utterance=effective_utt,
+                reason="no_existing_tab",
                 gen=gen,
+            )
+            if nav_res.get("ok", True) is False or nav_res.get("verified", True) is False:
+                return nav_res
+            disc_page = (
+                self._active_page
+                if nav_res.get("mode") in {"cdp", "cdp_new_tab"} and self._active_page is not None
+                else None
+            )
+            b_disp = str(nav_res.get("browser_name") or nav_res.get("browser_or_app") or "Browser")
+            played, v_title, v_url, v_detail = await self._click_youtube_video_result(
+                target_description or "video",
+                page=disc_page,
+                initial_title=str(nav_res.get("verified_title") or ""),
+                initial_url=str(nav_res.get("verified_url") or "https://www.youtube.com/"),
+                gen=gen,
+            )
+            if played:
+                self.active_tab_context.update(url=v_url, tab_title=v_title)
+                self.app_tab_registry.record_browser_tab(
+                    "youtube.com",
+                    browser_name=b_disp,
+                    hwnd=nav_res.get("hwnd"),
+                    tab_index=nav_res.get("tab_index"),
+                    tab_title=v_title,
+                    last_url=v_url,
+                    extra_protected_hosts=self.extra_protected_hosts,
+                )
+            return _standard_action_result(
+                ok=played,
+                status="success" if played else "partial",
+                browser_or_app=b_disp,
+                tab_decision="opened_new",
+                verified_title=v_title,
+                verified_url=v_url,
+                verified_state="playing" if played else "search_results_only",
+                detail=v_detail,
+                mode=str(nav_res.get("mode") or "uia_verified_new_tab"),
+                action="play_first_video",
+                url=v_url,
+                browser_name=b_disp,
+                reused_tab=False,
+                played_video=played,
+                verified=played,
+                tab_title=v_title,
+                tab_action=f"[{b_disp}] {v_detail}",
+                active_tab_context=self.active_tab_context.to_dict(),
             )
 
         if action in {"click", "type", "focus"} and target_description:
@@ -3553,6 +3606,131 @@ class UniversalExecutor(BaseExecutor):
         except OperationAbortedError:
             self.reset_dictation_buffer()
             return 0
+
+    async def social_message(
+        self,
+        platform: str,
+        action: str = "send_text",
+        recipient: str = "",
+        text: str = "",
+        file_path: str | None = None,
+        caption: str = "",
+        confirmed: bool = False,
+        *,
+        emit: EmitCallback | None = None,
+        skip_permission: bool = False,
+    ) -> dict[str, Any]:
+        """Stage or send messages/files/images across WhatsApp (WebView2/Web), Instagram, Facebook, and X."""
+        plat = normalize_social_platform(platform)
+        if plat is None:
+            return _standard_action_result(
+                ok=False,
+                status="failed",
+                browser_or_app=str(platform),
+                tab_decision="none",
+                detail=f"Unsupported messaging platform: {platform}",
+            )
+        gen = self.interrupt_bus.generation
+        if not skip_permission and confirmed:
+            fg_title = await self._get_foreground_title()
+            await self.check_permission(
+                "social_message",
+                {"platform": plat, "action": action, "recipient": recipient, "text": text, "file_path": file_path},
+                active_window_title=fg_title,
+                app_name=plat.capitalize(),
+                emit=emit,
+            )
+
+        # Native-app-first resolution (e.g., WhatsApp Desktop WebView2 or installed IG/FB/X PWA)
+        cdp_page = None
+        dom = PLATFORM_DOMAINS[plat]
+        if plat == "whatsapp":
+            try:
+                await self.launch_or_focus_app("whatsapp", skip_permission=True)
+            except Exception:
+                await self.safe_navigate_tab(PLATFORM_URLS[plat], site=dom, focus_only_if_found=True, gen=gen)
+        else:
+            existing = await self.find_existing_site_tab(dom)
+            if existing is not None:
+                await self._focus_discovered_tab(existing, target_domain=dom, gen=gen)
+                if existing.get("source") == "cdp":
+                    cdp_page = existing.get("page")
+            else:
+                try:
+                    await self.launch_or_focus_app(plat, skip_permission=True)
+                except Exception:
+                    nav = await self.safe_navigate_tab(PLATFORM_URLS[plat], site=dom, focus_only_if_found=True, gen=gen)
+                    if nav.get("mode") in {"cdp", "cdp_new_tab"}:
+                        cdp_page = self._active_page
+
+        adapter = SocialMessagingAdapter(platform_adapter=self.platform)
+        return await adapter.execute(
+            platform=plat,
+            action=action,  # type: ignore[arg-type]
+            recipient=recipient,
+            text=text,
+            file_path=file_path,
+            caption=caption,
+            confirmed=confirmed,
+            page=cdp_page,
+        )
+
+    async def write_document_text(
+        self,
+        app: str,
+        content: str,
+        mode: str = "append",
+        target_file: str | None = None,
+        format_hints: dict[str, Any] | None = None,
+        *,
+        emit: EmitCallback | None = None,
+        skip_permission: bool = False,
+    ) -> dict[str, Any]:
+        """Write clean, verified text into Windows 11 Notepad (RichEditD2DPT) or Microsoft Word (COM / .docx)."""
+        app_low = str(app or "notepad").strip().lower()
+        target_name = "Microsoft Word" if "word" in app_low else "Notepad"
+        gen = self.interrupt_bus.generation
+        if not skip_permission:
+            fg_title = await self._get_foreground_title()
+            await self.check_permission(
+                "write_document_text",
+                {"app": app_low, "mode": mode, "chars": len(content)},
+                active_window_title=fg_title,
+                app_name=target_name,
+                emit=emit,
+            )
+
+        if target_name == "Notepad":
+            try:
+                await self.launch_or_focus_app("notepad", skip_permission=True)
+            except Exception:
+                pass
+            await self.sleep_checked(0.25, expected_generation=gen)
+            return await self.run_blocking_checked(
+                lambda: write_to_notepad(
+                    content,
+                    mode=mode if mode in {"append", "replace", "at_cursor"} else "append",  # type: ignore[arg-type]
+                    send_hotkey_fn=self.platform.send_hotkey,
+                ),
+                expected_generation=gen,
+            )
+
+        if not target_file:
+            try:
+                await self.launch_or_focus_app("microsoft word", skip_permission=True)
+            except Exception:
+                pass
+        return await self.run_blocking_checked(
+            lambda: write_to_word(
+                content,
+                target_file=target_file,
+                mode=mode if mode in {"append", "replace", "at_cursor"} else "append",  # type: ignore[arg-type]
+                format_hints=format_hints,
+                send_hotkey_fn=self.platform.send_hotkey,
+                open_file_fn=self.platform.open_path,
+            ),
+            expected_generation=gen,
+        )
 
     async def close(self) -> None:
         if self._browser is not None:

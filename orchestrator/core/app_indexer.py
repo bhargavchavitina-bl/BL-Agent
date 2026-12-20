@@ -61,7 +61,13 @@ DYNAMIC_ALIASES: dict[str, list[str]] = {
     "notion": ["notion"],
     "vlc media player": ["vlc"],
     "spotify": ["spotify"],
-    "whatsapp": ["whatsapp"],
+    "whatsapp": ["whatsapp", "whats app", "what's app"],
+    "instagram": ["insta", "ig", "instagram"],
+    "facebook": ["fb", "messenger", "facebook"],
+    "twitter": ["x", "twitter"],
+    "x": ["twitter", "x"],
+    "notepad": ["note pad"],
+    "microsoft word": ["word", "ms word", "winword"],
 }
 
 
@@ -79,13 +85,24 @@ class AppIndexer:
         extra_dirs: Iterable[Path] | None = None,
         match_threshold: float = 62.0,
         include_builtins: bool = True,
+        cache_ttl_s: float = 600.0,
     ) -> None:
         self._extra_dirs = list(extra_dirs or [])
         self._match_threshold = match_threshold
         self._include_builtins = include_builtins
+        self._cache_ttl_s = max(10.0, float(cache_ttl_s))
         self._entries: dict[str, AppEntry] = {}
         self._search_corpus: list[tuple[str, str]] = []
         self._last_build_ms: float = 0.0
+        self._last_built_at: float = 0.0
+
+    def is_stale(self) -> bool:
+        return self._last_built_at <= 0.0 or (time.time() - self._last_built_at) >= self._cache_ttl_s
+
+    def ensure_fresh_sync(self, *, force: bool = False) -> int:
+        if force or self.is_stale():
+            return self.build_index_sync(include_system_scan=(sys.platform == "win32"))
+        return len(self._entries)
 
     @property
     def count(self) -> int:
@@ -296,6 +313,7 @@ class AppIndexer:
 
         self._rebuild_corpus()
         self._last_build_ms = (time.perf_counter() - t0) * 1000.0
+        self._last_built_at = time.time()
         logger.info("Indexed %d apps in %.1f ms", len(self._entries), self._last_build_ms)
         return len(self._entries)
 

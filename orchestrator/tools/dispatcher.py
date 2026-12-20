@@ -281,7 +281,7 @@ class ToolDispatcher:
                 explicit_status = str(data_dict.get("status") or "").strip().lower()
                 is_honest_failure = (
                     data_dict.get("ok") is False
-                    or explicit_status in {"blocked", "not_found", "failed", "partial"}
+                    or explicit_status in {"blocked", "not_found", "failed", "partial", "awaiting_confirmation", "unverified"}
                 )
                 step_msg = (
                     str(data_dict.get("detail") or data_dict.get("tab_action") or call.description or f"{call.name} completed")
@@ -523,6 +523,30 @@ class ToolDispatcher:
                 action=str(args["action"]),
                 path=str(args["path"]),
                 destination=args.get("destination"),
+                emit=emit,
+                skip_permission=True,
+            )
+
+        if name == "social_message":
+            return await self.executor.social_message(
+                platform=str(args.get("platform") or ""),
+                action=str(args.get("action") or "send_text"),
+                recipient=str(args.get("recipient") or ""),
+                text=str(args.get("text") or ""),
+                file_path=args.get("file_path"),
+                caption=str(args.get("caption") or ""),
+                confirmed=bool(args.get("confirmed", False)),
+                emit=emit,
+                skip_permission=True,
+            )
+
+        if name == "write_document_text":
+            return await self.executor.write_document_text(
+                app=str(args.get("app") or "notepad"),
+                content=str(args.get("content") or ""),
+                mode=str(args.get("mode") or "append"),
+                target_file=args.get("target_file"),
+                format_hints=args.get("format_hints") if isinstance(args.get("format_hints"), dict) else None,
                 emit=emit,
                 skip_permission=True,
             )

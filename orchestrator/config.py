@@ -78,6 +78,10 @@ class Settings(BaseSettings):
         default=False,
         description="Optional <=1 FPS JPEG screen frame attachment for non-Tier-1 windows (off by default for privacy/quota).",
     )
+    enable_smart_transcribe: bool = Field(
+        default=False,
+        description="Optional flag to route dictation-only sessions to gemini-transcribe-live-1 (mode='SMART'). Off by default to preserve free-tier quota.",
+    )
     log_level: str = Field(default="INFO")
 
     @model_validator(mode="after")

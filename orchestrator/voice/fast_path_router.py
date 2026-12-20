@@ -383,10 +383,74 @@ def fallback_plan_from_text(
                     )
                 ]
 
-    # Context-dependent & video-centric playback follow-ups ("now play the trailer", "play it", "open any video")
-    if on_youtube and re.fullmatch(
-        r"(?:now\s+)?(?:open|play|watch|start)\s+(?:any|a|the\s+first|first|next|the|that|it|this|one)?\s*(?:music\s+)?(?:video|trailer|song|track|one)?",
-        low,
+    # Social messaging & file/image sharing ("send hi to Rahul on whatsapp", "send latest screenshot to Priya on instagram")
+    m_social = re.match(
+        r"^(?:send|message|dm|text)\s+(?:(latest\s+screenshot|last\s+screenshot|.+?)\s+)?to\s+(.+?)\s+on\s+(whatsapp|instagram|facebook|twitter|x)(?:\s+with\s+caption\s+(.+))?$",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_social:
+        payload_text = (m_social.group(1) or "").strip()
+        recipient = m_social.group(2).strip()
+        soc_plat = m_social.group(3).strip().lower()
+        caption = (m_social.group(4) or "").strip()
+        is_media = bool(
+            re.search(r"\b(?:screenshot|image|photo|pic|picture|file|pdf|doc|docx)\b|\.[a-z0-9]{2,5}$", payload_text, re.IGNORECASE)
+        )
+        action_name = (
+            "send_media_with_caption" if (is_media and caption)
+            else "send_image" if (is_media and re.search(r"\b(?:screenshot|image|photo|pic|picture)\b", payload_text, re.IGNORECASE))
+            else "send_file" if is_media
+            else "send_text"
+        )
+        return [
+            ToolCallRequest(
+                id=f"social-{soc_plat}",
+                name="social_message",
+                app_name=soc_plat.capitalize(),
+                description=f"{action_name} to {recipient} on {soc_plat.capitalize()}",
+                args={
+                    "platform": soc_plat,
+                    "action": action_name,
+                    "recipient": recipient,
+                    "text": "" if is_media else payload_text,
+                    "file_path": payload_text if is_media else None,
+                    "caption": caption,
+                    "confirmed": False,
+                },
+            )
+        ]
+
+    # Document writer: "open notepad and write ...", "write ... in notepad", "write ... in word"
+    m_doc_open_write = re.match(
+        r"^(?:open|launch)\s+(notepad|microsoft\s+word|word)\s*,?\s+(?:and\s+)?write\s+(.+)$",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_doc_open_write:
+        doc_app = "word" if "word" in m_doc_open_write.group(1).lower() else "notepad"
+        doc_text = m_doc_open_write.group(2).strip()
+        return [
+            ToolCallRequest(
+                id=f"write-{doc_app}",
+                name="write_document_text",
+                app_name="Microsoft Word" if doc_app == "word" else "Notepad",
+                description=f"Write text in {'Word' if doc_app == 'word' else 'Notepad'}",
+                args={"app": doc_app, "content": doc_text, "mode": "append"},
+            )
+        ]
+
+    # Strict video-intent routing: "open any video", "play any video", "play a video", "open a video"
+    # ALWAYS routes strictly to youtube.com (NEVER google.com/search)!
+    if (
+        (
+            re.fullmatch(
+                r"(?:now\s+)?(?:open|play|watch|start)\s+(?:any|a|some|the\s+first|first|next|the|that|it|this|one)?\s*(?:music\s+)?(?:video|trailer|song|track|one)",
+                low,
+            )
+            and "google" not in low
+        )
+        or (on_youtube and low in {"play it", "open it", "watch it", "start it"})
     ):
         desc_match = re.search(r"\b(trailer|song|track|video)\b", low)
         return [
@@ -394,7 +458,7 @@ def fallback_plan_from_text(
                 id="ctx-yt-play",
                 name="browser_task",
                 app_name="YouTube",
-                description="Play a video in the current YouTube tab",
+                description="Play a video on YouTube",
                 args={
                     "action": "play_first_video",
                     "action_intent": "search_and_play",
@@ -839,11 +903,14 @@ def fallback_plan_from_text(
         if not force_native and (
             low_target in {"youtube", "google", "gmail", "github", "reddit", "wikipedia"}
             or "." in low_target
-            or (force_web and low_target in {"whatsapp", "spotify", "discord", "telegram", "slack", "notion"})
+            or (force_web and low_target in {"whatsapp", "instagram", "facebook", "twitter", "x", "spotify", "discord", "telegram", "slack", "notion"})
         ):
             use_new_tab = _resolve_new_tab(cleaned, low_target, recent_context, active_tab_context)
             site_arg = (
                 "web.whatsapp.com" if low_target == "whatsapp"
+                else "instagram.com" if low_target == "instagram"
+                else "facebook.com" if low_target == "facebook"
+                else "x.com" if low_target in {"twitter", "x"}
                 else "open.spotify.com" if low_target == "spotify"
                 else target
             )

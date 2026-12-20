@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sys
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from adapters.base import get_app_paths
+
+logger = logging.getLogger(__name__)
 
 _SENSITIVE_ARG_KEYS = frozenset(
     {
@@ -871,6 +874,21 @@ class ActiveTabContext:
         return ", ".join(parts)
 
 
+_GENERIC_YT_GOALS = frozenset({"open youtube", "youtube", "go to youtube", "launch youtube", "open yt"})
+
+
+def _is_poisoned_youtube_watch_workflow(norm_goal: str, steps: list[dict[str, Any]]) -> bool:
+    """Block generic 'open youtube' commands from caching or returning specific /watch?v=... URLs."""
+    if norm_goal not in _GENERIC_YT_GOALS:
+        return False
+    for st in steps:
+        args = st.get("args") if isinstance(st.get("args"), dict) else {}
+        url_val = str(args.get("url") or "").lower()
+        if "/watch?v=" in url_val or "youtu.be/" in url_val or "search_query=" in url_val:
+            return True
+    return False
+
+
 class WorkflowMemory:
     """Stores abstract successful multi-step workflows locally without sensitive payloads."""
 
@@ -953,8 +971,11 @@ class WorkflowMemory:
         goal: str,
         steps: list[dict[str, Any]],
         layers_used: list[str] | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         norm = _normalize_goal(goal)
+        if _is_poisoned_youtube_watch_workflow(norm, steps):
+            logger.warning("Refused to cache poisoned YouTube video URL under generic goal %r", goal)
+            return None
         sanitized_steps = [
             {
                 "tool": str(s.get("tool") or ""),
@@ -991,5 +1012,9 @@ class WorkflowMemory:
             return None
         for entry in self._load_raw():
             if entry.get("normalized_goal") == norm:
+                steps = entry.get("steps") if isinstance(entry.get("steps"), list) else []
+                if _is_poisoned_youtube_watch_workflow(norm, steps):
+                    logger.warning("Ignoring poisoned cached YouTube workflow for %r", goal)
+                    return None
                 return entry
         return None

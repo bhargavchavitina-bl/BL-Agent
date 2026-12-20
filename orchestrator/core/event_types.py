@@ -16,6 +16,10 @@ _STT_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bv\.?\s*s\.?\s+code\b", re.IGNORECASE), "vscode"),
     (re.compile(r"\bg[\s-]+pay\b", re.IGNORECASE), "gpay"),
     (re.compile(r"\bwhat'?s[\s-]+app\b", re.IGNORECASE), "whatsapp"),
+    (re.compile(r"\bnote[\s-]+pad\b", re.IGNORECASE), "notepad"),
+    (re.compile(r"\binsta\b", re.IGNORECASE), "instagram"),
+    (re.compile(r"\bfb\b", re.IGNORECASE), "facebook"),
+    (re.compile(r"\bms\s+word\b", re.IGNORECASE), "microsoft word"),
 ]
 
 

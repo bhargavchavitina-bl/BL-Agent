@@ -34,6 +34,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                                     "system_control",
                                     "file_task",
                                     "compose_email",
+                                    "social_message",
+                                    "write_document_text",
                                     "dictate_text",
                                     "get_ui_tree",
                                     "clipboard_task",
@@ -225,6 +227,51 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "send_immediately": {"type": "boolean"},
             },
             "required": ["to", "subject", "body"],
+        },
+    },
+    {
+        "name": "social_message",
+        "description": (
+            "Send or stage a text message, file, image, or media+caption on WhatsApp (Desktop WebView2 or Web), "
+            "Instagram DM, Facebook Messenger, or X/Twitter DM. Keeps Tier 2 confirmation active: set confirmed=false "
+            "unless the user explicitly approved sending in the current turn."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "platform": {
+                    "type": "string",
+                    "enum": ["whatsapp", "instagram", "facebook", "twitter", "x"],
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["send_text", "send_file", "send_image", "send_media_with_caption", "open_chat"],
+                },
+                "recipient": {"type": "string", "description": "Contact name, handle, or phone number."},
+                "text": {"type": "string", "nullable": True, "description": "Clean message text."},
+                "file_path": {"type": "string", "nullable": True, "description": "Absolute path or phrase like 'latest screenshot'."},
+                "caption": {"type": "string", "nullable": True, "description": "Optional caption for image/file."},
+                "confirmed": {"type": "boolean", "description": "True ONLY if the user explicitly approved sending."},
+            },
+            "required": ["platform", "action", "recipient"],
+        },
+    },
+    {
+        "name": "write_document_text",
+        "description": (
+            "Write clean, punctuated, self-correction-resolved text into Windows 11 Notepad (RichEditD2DPT via atomic "
+            "clipboard paste + read-back verification) or Microsoft Word (COM / .docx). NEVER pass raw noisy transcripts."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "enum": ["notepad", "word"]},
+                "content": {"type": "string", "description": "Clean, punctuated final text (preserve exact quotes if requested)."},
+                "mode": {"type": "string", "enum": ["append", "replace", "at_cursor"]},
+                "target_file": {"type": "string", "nullable": True, "description": "Optional .docx file path for Word."},
+                "format_hints": {"type": "object", "nullable": True, "description": "Optional {heading: str} formatting."},
+            },
+            "required": ["app", "content"],
         },
     },
     {
