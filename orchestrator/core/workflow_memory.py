@@ -372,7 +372,13 @@ def is_protected_app_tab(
                 return True
 
     app_name_low = os.environ.get("APP_NAME", "").strip().lower() or "desktop agent"
-    protected_titles = ("voice command center", "bl-agent", app_name_low)
+    protected_titles = (
+        "voice command center",
+        "voice computer agent hud",
+        "voice computer agent",
+        "bl-agent",
+        app_name_low,
+    )
     return any(marker and marker in raw_title for marker in protected_titles)
 
 
@@ -385,11 +391,57 @@ def is_protected_dashboard_tab(
     return is_protected_app_tab(url=url, title=title, extra_hosts=extra_hosts)
 
 
+_BROWSER_PROCESS_DISPLAY: dict[str, str] = {
+    "msedge.exe": "Microsoft Edge",
+    "msedge": "Microsoft Edge",
+    "chrome.exe": "Google Chrome",
+    "chrome": "Google Chrome",
+    "brave.exe": "Brave",
+    "brave": "Brave",
+    "firefox.exe": "Mozilla Firefox",
+    "firefox": "Mozilla Firefox",
+    "opera.exe": "Opera",
+    "opera": "Opera",
+    "arc.exe": "Arc",
+    "arc": "Arc",
+}
+
+
+def browser_display_name(process_or_title: str | None) -> str:
+    """Resolve human-readable browser name from process name or window title (never hardcode Chrome)."""
+    raw = str(process_or_title or "").strip().lower()
+    if not raw:
+        return "Browser"
+    if raw in _BROWSER_PROCESS_DISPLAY:
+        return _BROWSER_PROCESS_DISPLAY[raw]
+    if "msedge" in raw or "microsoft edge" in raw or raw == "edge":
+        return "Microsoft Edge"
+    if "brave" in raw:
+        return "Brave"
+    if "firefox" in raw:
+        return "Mozilla Firefox"
+    if "opera" in raw:
+        return "Opera"
+    if "arc" in raw:
+        return "Arc"
+    if "chrome" in raw:
+        return "Google Chrome"
+    return "Browser"
+
+
+_EDGE_MULTI_TAB_TITLE_RE = re.compile(
+    r"\s+and\s+\d+\s+more\s+pages?\s*[-–—].*$",
+    re.IGNORECASE,
+)
+
+
 def is_blank_new_tab(url: str | None = "", title: str | None = "") -> bool:
-    """Return True only when the live tab is verified to be a safe blank/new tab."""
+    """Return True only when the live Address Bar URL / selected TabItem is a safe blank/new tab."""
     raw_url = str(url or "").strip().lower()
     raw_title = str(title or "").strip().lower()
-    if is_protected_app_tab(url=raw_url, title=raw_title):
+    # Strip Edge multi-tab suffix if a window title was accidentally passed
+    clean_title = _EDGE_MULTI_TAB_TITLE_RE.sub("", raw_title).strip()
+    if is_protected_app_tab(url=raw_url, title=clean_title):
         return False
     blank_urls = (
         "about:blank",
@@ -401,9 +453,9 @@ def is_blank_new_tab(url: str | None = "", title: str | None = "") -> bool:
     )
     if any(raw_url.startswith(prefix) for prefix in blank_urls):
         return True
-    if not raw_url and raw_title in {"new tab", "untitled", ""}:
+    if not raw_url and clean_title in {"new tab", "untitled", ""}:
         return True
-    if raw_title == "new tab":
+    if clean_title == "new tab":
         return True
     return False
 
@@ -643,6 +695,8 @@ class ActiveTabContext:
 
     hwnd: int | None = None
     browser_process: str = ""
+    browser_name: str = ""
+    tab_index: int | None = None
     cdp_target_id: str = ""
     page_id: str = ""
     last_url: str = ""
@@ -657,6 +711,8 @@ class ActiveTabContext:
         return {
             "hwnd": self.hwnd,
             "browser_process": self.browser_process,
+            "browser_name": self.browser_name or browser_display_name(self.browser_process),
+            "tab_index": self.tab_index,
             "cdp_target_id": self.cdp_target_id,
             "page_id": self.page_id,
             "last_url": self.last_url,
@@ -671,6 +727,8 @@ class ActiveTabContext:
     def clear(self) -> None:
         self.hwnd = None
         self.browser_process = ""
+        self.browser_name = ""
+        self.tab_index = None
         self.cdp_target_id = ""
         self.page_id = ""
         self.last_url = ""
@@ -686,6 +744,8 @@ class ActiveTabContext:
         *,
         hwnd: int | None = None,
         browser_process: str | None = None,
+        browser_name: str | None = None,
+        tab_index: int | None = None,
         cdp_target_id: str | None = None,
         page_id: str | None = None,
         url: str | None = None,
@@ -702,6 +762,12 @@ class ActiveTabContext:
             self.hwnd = int(hwnd)
         if browser_process:
             self.browser_process = str(browser_process).strip().lower()
+            if not browser_name:
+                self.browser_name = browser_display_name(self.browser_process)
+        if browser_name:
+            self.browser_name = str(browser_name).strip()
+        if tab_index is not None:
+            self.tab_index = int(tab_index)
         if cdp_target_id is not None and cdp_target_id:
             self.cdp_target_id = str(cdp_target_id).strip()
         if page_id is not None and page_id:
@@ -784,10 +850,12 @@ class ActiveTabContext:
         parts: list[str] = []
         if self.opened_by_agent:
             parts.append("opened_by_agent=true")
-        if self.browser_process:
-            parts.append(f"browser={self.browser_process}")
+        if self.browser_name or self.browser_process:
+            parts.append(f"browser={self.browser_name or browser_display_name(self.browser_process)}")
         if self.hwnd is not None:
             parts.append(f"hwnd={self.hwnd}")
+        if self.tab_index is not None:
+            parts.append(f"tab_index={self.tab_index}")
         if self.last_domain:
             parts.append(f"domain={self.last_domain}")
         if self.last_url:

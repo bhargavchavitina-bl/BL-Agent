@@ -147,6 +147,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Reuse the single agent-managed browser tab (default true). Never overwrite the dashboard tab.",
                 },
+                "auto_play": {
+                    "type": "boolean",
+                    "description": "When searching YouTube, click the first matching video in-place in the same tab (default false).",
+                },
                 "enter_after": {"type": "boolean"},
             },
         },

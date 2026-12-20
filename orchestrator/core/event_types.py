@@ -72,12 +72,16 @@ def build_navigation_url(
         )
     if site_key in {"google pay", "gpay"}:
         return "https://pay.google.com"
-    if site_key in {"google", ""}:
+    if site_key == "google":
         return (
             f"https://www.google.com/search?q={encoded_q}"
             if encoded_q
             else "https://www.google.com"
         )
+    if not site_key:
+        if encoded_q:
+            return f"https://www.google.com/search?q={encoded_q}"
+        raise ValueError("Cannot build navigation URL without an explicit url, site, or query.")
 
     domain = site_key if "." in site_key else f"{site_key}.com"
     if encoded_q:

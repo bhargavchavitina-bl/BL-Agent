@@ -402,6 +402,33 @@ def fallback_plan_from_text(
             )
         ]
 
+    # Collapsed single-step "open youtube and play/watch <query>" -> ONE browser_task targeting ONE tab!
+    # MUST run BEFORE generic m_videos_topic regex so "open youtube and play X video" parses cleanly!
+    m_open_play = re.match(
+        r"^(?:open|go to)\s+(youtube|yt)\s*,?\s*(?:and\s+)?(?:play|watch)\s+(.+)$",
+        cleaned_no_tab,
+        re.IGNORECASE,
+    )
+    if m_open_play:
+        yt_query = m_open_play.group(2).strip()
+        return [
+            ToolCallRequest(
+                id="yt-open-and-play",
+                name="browser_task",
+                app_name="YouTube",
+                description=f"Open YouTube and play '{yt_query}'",
+                args={
+                    "action": "search",
+                    "site": "youtube",
+                    "query": yt_query,
+                    "auto_play": True,
+                    "new_tab": explicit_new_tab,
+                    "reuse_active_tab": not explicit_new_tab,
+                    "target_description": yt_query,
+                },
+            )
+        ]
+
     # Route video queries ("play lo-fi music", "watch python tutorial", "funny cat videos") strictly to YouTube
     m_play_watch = re.match(r"^(?:play|watch)\s+(.+)$", cleaned_no_tab, re.IGNORECASE)
     if m_play_watch and not re.search(r"\b(?:spotify|vlc|netflix|prime|music\s+app)\b", low):
@@ -498,6 +525,26 @@ def fallback_plan_from_text(
         clauses = [c.strip() for c in re.split(r",?\s+and\s+", rest, flags=re.IGNORECASE) if c.strip()]
         query = clauses[0]
         use_new_tab = _resolve_new_tab(cleaned, site, recent_context, active_tab_context)
+        wants_play = site == "youtube" and any("play" in c.lower() for c in clauses[1:])
+        wants_mute = any("mute" in c.lower() for c in clauses[1:])
+        # Collapse single-site search (+ optional auto_play) into ONE browser_task!
+        if not wants_mute:
+            return [
+                ToolCallRequest(
+                    id="yt-single-search",
+                    name="browser_task",
+                    app_name=site.capitalize(),
+                    description=f"Search {site} for '{query}'",
+                    args={
+                        "action": "search",
+                        "site": site,
+                        "query": query,
+                        "auto_play": wants_play,
+                        "new_tab": use_new_tab,
+                        "reuse_active_tab": not use_new_tab,
+                    },
+                )
+            ]
         steps: list[dict[str, Any]] = [
             TaskStep(
                 tool="browser_task",
@@ -507,23 +554,14 @@ def fallback_plan_from_text(
                     "action": "search",
                     "site": site,
                     "query": query,
+                    "auto_play": wants_play,
                     "new_tab": use_new_tab,
                     "reuse_active_tab": not use_new_tab,
                 },
             ).model_dump()
         ]
         for extra in clauses[1:]:
-            ex_low = extra.lower()
-            if "play" in ex_low and "first" in ex_low:
-                steps.append(
-                    TaskStep(
-                        tool="browser_task",
-                        app_name=site.capitalize(),
-                        description="Play first video",
-                        args={"action": "play_first_video", "site": site},
-                    ).model_dump()
-                )
-            elif "mute" in ex_low:
+            if "mute" in extra.lower():
                 steps.append(
                     TaskStep(
                         tool="system_control",
@@ -623,6 +661,7 @@ def fallback_plan_from_text(
     )
     if m_search:
         explicit_site = (m_search.group(1) or "").strip().lower()
+        query = m_search.group(2).strip()
         inferred_site = explicit_site
         if not inferred_site:
             if on_youtube or re.search(r"\bvideos?\b", query.lower()):
@@ -631,9 +670,10 @@ def fallback_plan_from_text(
                 inferred_site = "github"
             elif ctx_domain == "mail.google.com":
                 inferred_site = "gmail"
+            elif ctx_domain and ctx_domain != "google.com":
+                inferred_site = ctx_domain
             else:
                 inferred_site = "google"
-        query = m_search.group(2).strip()
         use_new_tab = _resolve_new_tab(cleaned, inferred_site, recent_context, active_tab_context)
         return [
             ToolCallRequest(

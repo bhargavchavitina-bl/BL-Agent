@@ -210,7 +210,11 @@ class ToolDispatcher:
                     goal=goal,
                     step_index=step_index,
                     total_steps=total_steps,
-                    app_name=app_hint or None,
+                    app_name=(
+                        str(call.args["browser_name"])
+                        if call.args.get("browser_name")
+                        else (app_hint or None)
+                    ),
                     tool_name=call.name,
                     tool_args=call.args,
                     args=call.args,
@@ -349,7 +353,11 @@ class ToolDispatcher:
                     goal=goal,
                     step_index=step_index,
                     total_steps=total_steps,
-                    app_name=app_hint or None,
+                    app_name=(
+                        str(res.data["browser_name"])
+                        if isinstance(res.data, dict) and res.data.get("browser_name")
+                        else (app_hint or None)
+                    ),
                     tool_name=res.name,
                     result=res.model_dump(),
                     latency_ms=res.duration_ms,
@@ -476,6 +484,7 @@ class ToolDispatcher:
                 text=args.get("text"),
                 new_tab=not reuse_flag,
                 reuse_active_tab=reuse_flag,
+                auto_play=bool(args.get("auto_play", False)),
                 enter_after=bool(args.get("enter_after", False)),
                 emit=emit,
                 skip_permission=True,

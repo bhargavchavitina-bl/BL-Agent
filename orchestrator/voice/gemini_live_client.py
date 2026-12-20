@@ -47,10 +47,11 @@ Rules:
    - Example: "Open Gmail, write a leave letter to x@y.com, and send it" -> Step 1: `compose_email(to="x@y.com", subject=..., body=..., send_immediately=False)`, Step 2: `app_ui_action(action="hotkey", hotkey="ctrl+enter", target_description="Send", app_name="Gmail")`.
    - Example: "Open VS Code, open the terminal, and run git status" -> Step 1: `launch_or_focus_app("VS Code")`, Step 2: `app_ui_action(action="hotkey", hotkey="ctrl+`", app_name="VS Code")`, Step 3: `app_ui_action(action="type", text="git status", enter_after=True, app_name="VS Code")`.
 2. Recent Context & Single-Tab Browser Reuse:
-   - Always resolve follow-up commands ("open any video", "play that", "search for music", "now open Google", "scroll down") against the `[Active Agent Tab Context]` and `[Recent Active Context]` summary if provided.
-   - Always set `reuse_active_tab=true` and `new_tab=false` by default so sequential browser commands reuse the single agent-managed tab (via CDP `page.goto`, or UIA `TabItem` select + `Ctrl+L` -> URL -> `Enter`, or `/` search on YouTube).
-   - Only set `new_tab=true` and `reuse_active_tab=false` when the user explicitly asks for a new tab/window.
-   - NEVER target or overwrite the dashboard tab (`bl-agent.onrender.com`, `localhost`, or `Voice Command Center`).
+   - Always resolve follow-up commands ("open any video", "play that", "open the second video", "search for music", "actually play songs instead", "scroll down", "go back") against `[Active Agent Tab Context]` and `[Recent Active Context]`.
+   - Collapse compound single-site commands like "open youtube and play X" or "go to youtube and search X" into ONE single `browser_task(action="search", site="youtube", query="X", auto_play=true, reuse_active_tab=true, new_tab=false)` call — NEVER emit a second `browser_task` with empty `site` or `site="google"`.
+   - Only open `google.com` if the user explicitly asks for Google or asks a general web lookup with NO explicit site and NO active site context.
+   - Always set `reuse_active_tab=true` and `new_tab=false` by default; only set `new_tab=true` and `reuse_active_tab=false` when the user explicitly asks for a new tab/window.
+   - NEVER target or overwrite the dashboard tab (`bl-agent.onrender.com`, `localhost`, `Voice Computer Agent HUD`, or `Voice Command Center`).
 3. For general questions (e.g., "Explain binary search"), answer clearly in 2-4 sentences without calling tools.
 4. If a step is denied by the Permission Gate, explain concisely that the step was cancelled.
 """

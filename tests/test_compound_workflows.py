@@ -2220,7 +2220,7 @@ async def test_single_tab_reuse_dashboard_protection_and_reconnect_persistence()
     # First navigation opens the initial single agent tab (1 external open)
     r1 = await executor.browser_task(action="navigate", site="youtube", skip_permission=True)
     assert r1["reused_tab"] is False
-    assert "Opened new youtube tab:" in r1["tab_action"]
+    assert "Opened 1 new " in r1["tab_action"] and "youtube tab:" in r1["tab_action"]
     assert len(plat.opened_urls) == 1
     assert tab_ctx.opened_by_agent is True
     assert tab_ctx.last_domain == "youtube.com"
@@ -2243,7 +2243,7 @@ async def test_single_tab_reuse_dashboard_protection_and_reconnect_persistence()
     assert plan_new[0].args["reuse_active_tab"] is False
     r3 = await executor.browser_task(**plan_new[0].args, skip_permission=True)
     assert r3["reused_tab"] is False
-    assert "Opened new " in r3["tab_action"]
+    assert "Opened 1 new " in r3["tab_action"]
     assert len(plat.opened_urls) == 2
 
     # 3. CDP path skips dashboard tab and reuses YouTube tab via page.goto (0 new_page calls!)
@@ -2423,7 +2423,7 @@ async def test_cross_window_tab_discovery_normalization_tiebreak_and_exclusions(
     # Bare "open YouTube" focuses existing YouTube tab without reloading or opening a new tab
     r_focus = await executor.browser_task(action="navigate", site="youtube", skip_permission=True)
     assert r_focus["reused_tab"] is True
-    assert "Reused existing YouTube tab:" in r_focus["tab_action"]
+    assert "Reused existing Microsoft Edge YouTube tab:" in r_focus["tab_action"]
     assert plat.opened_urls == []  # 0 external opens!
     assert fresh_ctx.opened_by_agent is False  # Preserves user-opened ownership
     assert fresh_ctx.last_domain == "youtube.com"
@@ -2532,6 +2532,146 @@ async def test_fail_closed_protected_tab_guard_and_youtube_intent_routing(monkey
     res_prot_close = await ex_prot.browser_task(action="close_tab", skip_permission=True)
     assert res_prot_close["mode"] == "blocked_protected_tab"
     assert ["ctrl", "w"] not in plat_prot_close.hotkeys
+
+
+@pytest.mark.asyncio
+async def test_edge_no_orphan_tab_collapsed_youtube_play_and_no_google_leak() -> None:
+    """Verify collapsed single-step YouTube play, Edge naming, no orphan New tab fallback, and video-title reuse."""
+    from orchestrator.core.workflow_memory import (
+        ActiveTabContext,
+        browser_display_name,
+        is_blank_new_tab,
+        is_protected_app_tab,
+    )
+
+    # 1. Browser naming & HUD tab protection
+    assert browser_display_name("msedge.exe") == "Microsoft Edge"
+    assert browser_display_name("chrome.exe") == "Google Chrome"
+    assert browser_display_name("brave.exe") == "Brave"
+    assert browser_display_name("firefox.exe") == "Mozilla Firefox"
+    assert is_protected_app_tab("", "Voice Computer Agent HUD") is True
+    assert is_blank_new_tab("", "New tab and 1 more page - Personal - Microsoft Edge") is True
+
+    # 2. Compound command collapses into ONE browser_task targeting youtube.com (NO google.com step!)
+    collapsed = fallback_plan_from_text("open youtube and play Filmy moji latest video")
+    assert len(collapsed) == 1
+    assert collapsed[0].name == "browser_task"
+    assert collapsed[0].args["site"] == "youtube"
+    assert collapsed[0].args["auto_play"] is True
+    assert collapsed[0].args["query"] == "Filmy moji latest video"
+
+    # Explicit "in a new tab" sets new_tab=True, reuse_active_tab=False
+    collapsed_new = fallback_plan_from_text("open youtube and play Filmy moji latest video in a new tab")
+    assert len(collapsed_new) == 1
+    assert collapsed_new[0].args["new_tab"] is True
+    assert collapsed_new[0].args["reuse_active_tab"] is False
+
+    # Explicit Google search still targets Google; weather with no YouTube context targets Google
+    google_explicit = fallback_plan_from_text("open Google and search Python dataclasses")
+    assert len(google_explicit) == 1 and google_explicit[0].args["site"] == "google"
+    weather_plan = fallback_plan_from_text("search weather")
+    assert len(weather_plan) == 1 and weather_plan[0].args["site"] == "google"
+
+    # 3. Edge window title "New tab and 1 more page" does NOT spawn orphan tab / webbrowser.open!
+    class _EdgePlatform(FakeOSPlatform):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fg_title = "New tab and 1 more page - Personal - Microsoft Edge"
+            self.tabs: list[dict[str, Any]] = [
+                {
+                    "hwnd": 55,
+                    "browser_process": "msedge.exe",
+                    "browser_name": "Microsoft Edge",
+                    "tab_index": 0,
+                    "tab_title": "Voice Computer Agent HUD",
+                    "url": "https://bl-agent.onrender.com/",
+                    "is_selected": True,
+                    "is_foreground": True,
+                    "is_audio_playing": False,
+                }
+            ]
+            self.hotkeys: list[list[str]] = []
+            self.inplace_urls: list[str] = []
+            self.live_seq: list[tuple[str, str]] = [
+                ("edge://newtab", "New tab"),  # after Ctrl+T -> verified blank!
+                ("https://www.youtube.com/results?search_query=Filmy+moji+latest+video", "(137) Filmy moji latest video"),
+            ]
+
+        def get_active_window_info(self) -> tuple[str, str]:
+            return self.fg_title, "msedge.exe"
+
+        def get_active_window_hwnd(self) -> int:
+            return 55
+
+        def find_all_browser_tabs(self) -> list[dict[str, Any]]:
+            return [t for t in self.tabs if not is_protected_app_tab(t["url"], t["tab_title"])]
+
+        def focus_matching_window(self, candidates: list[str]) -> str | None:
+            return "Microsoft Edge"
+
+        def read_active_tab_live_info(self) -> tuple[str, str]:
+            if self.live_seq:
+                return self.live_seq.pop(0)
+            return ("https://www.youtube.com/watch?v=abc", "(137) Filmy moji latest video")
+
+        def send_hotkey(self, keys: list[str]) -> None:
+            self.hotkeys.append(keys)
+
+        def navigate_active_tab_in_place(self, url: str) -> bool:
+            self.inplace_urls.append(url)
+            self.tabs.append(
+                {
+                    "hwnd": 55,
+                    "browser_process": "msedge.exe",
+                    "browser_name": "Microsoft Edge",
+                    "tab_index": 1,
+                    "tab_title": "(137) Filmy moji latest video",
+                    "url": "",  # simulates non-selected tab title without "YouTube"
+                    "is_selected": True,
+                    "is_foreground": True,
+                    "is_audio_playing": True,
+                }
+            )
+            return True
+
+        def select_tab_in_window(self, hwnd: int, tab_title: str) -> bool:
+            return True
+
+    bus = InterruptBus()
+    sm = AgentStateMachine(AgentMode.LISTENING)
+    gate = PermissionGate(bus, sm)
+    indexer = AppIndexer()
+    tab_ctx = ActiveTabContext()
+    edge = _EdgePlatform()
+    executor = UniversalExecutor(
+        bus,
+        sm,
+        indexer,
+        gate,
+        platform=edge,
+        cdp_endpoint="http://127.0.0.1:59999",
+        active_tab_context=tab_ctx,
+    )
+
+    r1 = await executor.browser_task(**collapsed[0].args, skip_permission=True)
+    assert r1["mode"] == "uia_verified_new_tab"
+    assert r1["browser_name"] == "Microsoft Edge"
+    assert "Microsoft Edge" in r1["tab_action"]
+    assert "Google Chrome" not in r1["tab_action"]
+    assert edge.opened_urls == []  # Zero webbrowser.open calls!
+    assert edge.hotkeys.count(["ctrl", "t"]) == 1  # Strictly 1 Ctrl+T!
+    assert "google.com" not in r1["url"]
+
+    # 4. Follow-up "play Munnabhai gaming" reuses "(137) Filmy moji latest video" via active_tab_context (0 new tabs!)
+    follow = fallback_plan_from_text("play Munnabhai gaming", active_tab_context=tab_ctx)
+    assert len(follow) == 1 and follow[0].args["site"] == "youtube"
+    edge.live_seq = [("https://www.youtube.com/watch?v=abc", "(137) Filmy moji latest video")]
+    r2 = await executor.browser_task(**follow[0].args, skip_permission=True)
+    assert r2["reused_tab"] is True
+    assert r2["browser_name"] == "Microsoft Edge"
+    assert edge.hotkeys.count(["ctrl", "t"]) == 1  # Still ONLY 1 Ctrl+T total!
+    assert edge.opened_urls == []  # Still 0 webbrowser.open!
+    assert "youtube.com" in r2["url"] and "google.com" not in r2["url"]
 
 
 

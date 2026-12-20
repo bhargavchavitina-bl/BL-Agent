@@ -74,6 +74,10 @@ class Settings(BaseSettings):
 
     app_match_threshold: float = Field(default=62.0)
     extra_app_dirs: str = Field(default="")
+    enable_on_demand_screen_frame: bool = Field(
+        default=False,
+        description="Optional <=1 FPS JPEG screen frame attachment for non-Tier-1 windows (off by default for privacy/quota).",
+    )
     log_level: str = Field(default="INFO")
 
     @model_validator(mode="after")
