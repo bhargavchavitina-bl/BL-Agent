@@ -1,9 +1,28 @@
 import type { PermissionRequest, StepStatus, WorkflowGroup } from "../types/events";
 
+export interface PlanStepView {
+  index: number;
+  title: string;
+  status: "pending" | "running" | "waiting_for_user" | "done" | "blocked" | "skipped";
+  detail?: string;
+}
+
+export interface AgentOptionItem {
+  title?: string;
+  price?: string;
+  rating?: string;
+  detail?: string;
+}
+
 interface TaskTimelineProps {
   workflows: WorkflowGroup[];
   pendingPermission?: PermissionRequest | null;
   onPermissionRespond?: (requestId: string, approved: boolean, allowForSession?: boolean) => void;
+  activePlan?: PlanStepView[];
+  pinnedTargetLabel?: string;
+  extractedOptions?: AgentOptionItem[];
+  awaitingLabel?: string;
+  onOptionPick?: (index: number) => void;
 }
 
 const BADGE_STYLES: Record<StepStatus, { bg: string; color: string }> = {
@@ -129,11 +148,23 @@ export function TaskTimeline({
   workflows,
   pendingPermission,
   onPermissionRespond,
+  activePlan,
+  pinnedTargetLabel,
+  extractedOptions,
+  awaitingLabel,
+  onOptionPick,
 }: TaskTimelineProps) {
   const attachedWorkflowIds = new Set(workflows.map((w) => w.workflowId));
   const orphanPending =
     pendingPermission &&
     (!pendingPermission.workflowId || !attachedWorkflowIds.has(pendingPermission.workflowId));
+  const planBadgeColor = (st: PlanStepView["status"]) => {
+    if (st === "done") return "#86efac";
+    if (st === "running") return "#93c5fd";
+    if (st === "waiting_for_user") return "#fcd34d";
+    if (st === "blocked") return "#fca5a5";
+    return "#94a3b8";
+  };
 
   return (
     <section
@@ -149,12 +180,93 @@ export function TaskTimeline({
         maxHeight: 380,
       }}
     >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <h2 style={{ margin: 0, fontSize: 14, fontWeight: 700, color: "#e2e8f0" }}>
-          Task Execution Timeline
-        </h2>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <h2 style={{ margin: 0, fontSize: 14, fontWeight: 700, color: "#e2e8f0" }}>
+            Task Execution Timeline
+          </h2>
+          {pinnedTargetLabel && (
+            <span
+              style={{
+                fontSize: 10.5,
+                padding: "2px 7px",
+                borderRadius: 999,
+                background: "rgba(59,130,246,0.16)",
+                color: "#93c5fd",
+              }}
+            >
+              Pinned: {pinnedTargetLabel}
+            </span>
+          )}
+        </div>
         <span style={{ fontSize: 11, color: "#64748b" }}>{workflows.length} workflows</span>
       </div>
+
+      {activePlan && activePlan.length > 0 && (
+        <div
+          style={{
+            padding: 10,
+            borderRadius: 10,
+            background: "rgba(30, 41, 59, 0.55)",
+            border: "1px solid rgba(148, 163, 184, 0.16)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+          }}
+        >
+          <div style={{ fontSize: 11, fontWeight: 700, color: "#cbd5e1" }}>
+            Active Task Plan{awaitingLabel ? ` · ${awaitingLabel}` : ""}
+          </div>
+          {activePlan.map((ps) => (
+            <div key={ps.index} style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 11.5 }}>
+              <span style={{ color: "#e2e8f0" }}>
+                {ps.index}. {ps.title}
+              </span>
+              <span style={{ color: planBadgeColor(ps.status), fontWeight: 600, textTransform: "uppercase", fontSize: 10 }}>
+                {ps.status.replace(/_/g, " ")}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {extractedOptions && extractedOptions.length > 0 && (
+        <div
+          style={{
+            padding: 10,
+            borderRadius: 10,
+            background: "rgba(30, 58, 138, 0.22)",
+            border: "1px solid rgba(96, 165, 250, 0.35)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+          }}
+        >
+          <div style={{ fontSize: 11, fontWeight: 700, color: "#93c5fd" }}>
+            Options Found — Pick One to Continue
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {extractedOptions.map((opt, idx) => (
+              <button
+                key={idx}
+                type="button"
+                onClick={() => onOptionPick?.(idx)}
+                style={{
+                  padding: "5px 9px",
+                  borderRadius: 7,
+                  border: "1px solid rgba(147,197,253,0.4)",
+                  background: "rgba(15,23,42,0.75)",
+                  color: "#f1f5f9",
+                  fontSize: 11,
+                  cursor: "pointer",
+                }}
+              >
+                {idx + 1}. {opt.title ?? "Option"} {opt.price ? `(${opt.price})` : ""}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 10 }}>
         {orphanPending && pendingPermission && onPermissionRespond && (

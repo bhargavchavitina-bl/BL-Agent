@@ -383,6 +383,23 @@ def fallback_plan_from_text(
                     )
                 ]
 
+    # Multi-step in-page shopping / booking / on-this-page goals -> run_agent_loop
+    if re.search(
+        r"\b(?:on\s+this\s+page|fill\s+this\s+form|book\s+(?:a\s+|the\s+)?(?:flight|train|bus|hotel|movie|ticket|cab|table|appointment)|"
+        r"(?:buy|order|shop|find)\s+.+?\s+under\s+(?:rs\.?|inr|₹|\$)?\s*\d|add\s+to\s+cart)\b",
+        cleaned,
+        re.IGNORECASE,
+    ):
+        return [
+            ToolCallRequest(
+                id="agent-loop-goal",
+                name="run_agent_loop",
+                app_name="Browser",
+                description=f"Multi-step plan: {cleaned}",
+                args={"goal": cleaned},
+            )
+        ]
+
     # Social messaging & file/image sharing ("send hi to Rahul on whatsapp", "send latest screenshot to Priya on instagram")
     m_social = re.match(
         r"^(?:send|message|dm|text)\s+(?:(latest\s+screenshot|last\s+screenshot|.+?)\s+)?to\s+(.+?)\s+on\s+(whatsapp|instagram|facebook|twitter|x)(?:\s+with\s+caption\s+(.+))?$",

@@ -82,6 +82,26 @@ class Settings(BaseSettings):
         default=False,
         description="Optional flag to route dictation-only sessions to gemini-transcribe-live-1 (mode='SMART'). Off by default to preserve free-tier quota.",
     )
+    max_steps: int = Field(
+        default=20,
+        description="Maximum iterations for the multi-step Skydive agent loop (MAX_STEPS).",
+    )
+    max_wall_time_s: float = Field(
+        default=120.0,
+        description="Maximum wall-clock seconds per multi-step agent loop run (MAX_WALL_TIME_S).",
+    )
+    task_planner_model: str = Field(
+        default="gemini-4-hydrogen",
+        description="Planner model ID for step-by-step action selection (TASK_PLANNER_MODEL).",
+    )
+    enable_computer_use_fallback: bool = Field(
+        default=False,
+        description="Optional paid visual fallback using types.ComputerUse when DOM/UIA stalls (ENABLE_COMPUTER_USE_FALLBACK).",
+    )
+    computer_use_model: str = Field(
+        default="gemini-3.8-flash",
+        description="Gemini Computer Use model ID when visual fallback is enabled (COMPUTER_USE_MODEL).",
+    )
     log_level: str = Field(default="INFO")
 
     @model_validator(mode="after")

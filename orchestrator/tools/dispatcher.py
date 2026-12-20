@@ -281,7 +281,15 @@ class ToolDispatcher:
                 explicit_status = str(data_dict.get("status") or "").strip().lower()
                 is_honest_failure = (
                     data_dict.get("ok") is False
-                    or explicit_status in {"blocked", "not_found", "failed", "partial", "awaiting_confirmation", "unverified"}
+                    or explicit_status in {
+                        "blocked",
+                        "not_found",
+                        "failed",
+                        "partial",
+                        "awaiting_confirmation",
+                        "awaiting_user",
+                        "unverified",
+                    }
                 )
                 step_msg = (
                     str(data_dict.get("detail") or data_dict.get("tab_action") or call.description or f"{call.name} completed")
@@ -588,6 +596,25 @@ class ToolDispatcher:
             if not res.success:
                 raise RuntimeError(res.stderr or f"Script failed (code={res.returncode})")
             return res.to_dict()
+
+        if name == "run_agent_loop":
+            runner = getattr(self, "agent_loop_runner", None)
+            if runner is None:
+                return {
+                    "ok": False,
+                    "status": "blocked",
+                    "browser_or_app": "Browser",
+                    "tab_decision": "none",
+                    "detail": "Multi-step agent loop runner is not attached in this runtime.",
+                }
+            loop_res = await runner(
+                str(args.get("goal") or ""),
+                user_reply=str(args.get("user_reply") or ""),
+                max_steps=args.get("max_steps"),
+                emit=emit,
+                workflow_id=call.id or None,
+            )
+            return loop_res.to_dict() if hasattr(loop_res, "to_dict") else dict(loop_res)
 
         if name == "run_vision_task":
             if self.vision_runner is None:

@@ -40,6 +40,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                                     "get_ui_tree",
                                     "clipboard_task",
                                     "run_vision_task",
+                                    "run_agent_loop",
                                     "run_approved_script",
                                 ],
                             },
@@ -322,6 +323,24 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "goal": {"type": "string"},
+                "max_steps": {"type": "integer", "nullable": True},
+            },
+            "required": ["goal"],
+        },
+    },
+    {
+        "name": "run_agent_loop",
+        "description": (
+            "Skydive-style multi-step in-page/in-app loop (Observe -> Decide -> Act -> Verify -> Repeat) pinned to the "
+            "active non-protected tab or window. Use for shopping, booking, filtering, sorting, comparing options, "
+            "filling forms, or follow-up actions ('on this page', 'book this', 'buy the first one', 'filter by'). "
+            "Pauses safely for missing user info, option selection, OTP/CAPTCHA/login, and final commit confirmation."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "User's end-to-end goal."},
+                "user_reply": {"type": "string", "nullable": True, "description": "Optional reply resuming a paused loop."},
                 "max_steps": {"type": "integer", "nullable": True},
             },
             "required": ["goal"],
