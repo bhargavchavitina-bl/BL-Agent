@@ -237,7 +237,11 @@ def _build_leave_letter(recipient: str, topic: str) -> tuple[str, str]:
     return subject, body
 
 
-from orchestrator.core.workflow_memory import RecentContext, extract_domain
+from orchestrator.core.workflow_memory import (
+    ActiveTabContext,
+    RecentContext,
+    extract_domain,
+)
 
 _NEW_TAB_RE = re.compile(
     r"\b(?:in\s+)?(?:a\s+|an\s+)?(?:new|another|separate)\s+(?:tab|window)\b",
@@ -251,38 +255,65 @@ _SAME_TAB_RE = re.compile(
 
 def _extract_context_fields(
     recent_context: RecentContext | dict[str, Any] | None,
-) -> tuple[str, str, str, str]:
-    """Return (last_domain, last_url, last_app, last_window_title) from RecentContext or dict."""
-    if recent_context is None:
-        return "", "", "", ""
+    active_tab_context: ActiveTabContext | dict[str, Any] | None = None,
+) -> tuple[str, str, str, str, bool]:
+    """Return (last_domain, last_url, last_app, last_window_title, opened_by_agent)."""
+    dom = ""
+    url = ""
+    app = ""
+    title = ""
+    opened_by_agent = False
+
     if isinstance(recent_context, RecentContext):
-        return (
-            recent_context.last_domain.lower(),
-            recent_context.last_url,
-            recent_context.last_app.lower(),
-            recent_context.last_browser_window_title.lower(),
-        )
-    if isinstance(recent_context, dict):
-        return (
-            str(recent_context.get("last_domain") or "").lower(),
-            str(recent_context.get("last_url") or ""),
-            str(recent_context.get("last_app") or "").lower(),
-            str(recent_context.get("last_browser_window_title") or "").lower(),
-        )
-    return "", "", "", ""
+        dom = recent_context.last_domain.lower()
+        url = recent_context.last_url
+        app = recent_context.last_app.lower()
+        title = recent_context.last_browser_window_title.lower()
+    elif isinstance(recent_context, dict):
+        dom = str(recent_context.get("last_domain") or "").lower()
+        url = str(recent_context.get("last_url") or "")
+        app = str(recent_context.get("last_app") or "").lower()
+        title = str(recent_context.get("last_browser_window_title") or "").lower()
+
+    if isinstance(active_tab_context, ActiveTabContext):
+        if active_tab_context.last_domain:
+            dom = active_tab_context.last_domain.lower()
+        if active_tab_context.last_url:
+            url = active_tab_context.last_url
+        if active_tab_context.last_tab_title:
+            title = active_tab_context.last_tab_title.lower()
+        if active_tab_context.opened_by_agent:
+            opened_by_agent = True
+    elif isinstance(active_tab_context, dict):
+        if active_tab_context.get("last_domain"):
+            dom = str(active_tab_context["last_domain"]).lower()
+        if active_tab_context.get("last_url"):
+            url = str(active_tab_context["last_url"])
+        if active_tab_context.get("last_tab_title"):
+            title = str(active_tab_context["last_tab_title"]).lower()
+        if active_tab_context.get("opened_by_agent"):
+            opened_by_agent = True
+
+    return dom, url, app, title, opened_by_agent
 
 
 def _resolve_new_tab(
     text: str,
     target_site_or_url: str,
     recent_context: RecentContext | dict[str, Any] | None,
+    active_tab_context: ActiveTabContext | dict[str, Any] | None = None,
 ) -> bool:
-    """Reuse existing tab when target matches recent_context; open new tab only when explicit or unmatched."""
+    """Reuse single agent tab by default; open new tab ONLY when user explicitly asks for one."""
     if _NEW_TAB_RE.search(text):
         return True
     if _SAME_TAB_RE.search(text):
         return False
-    ctx_domain, _ctx_url, _ctx_app, ctx_title = _extract_context_fields(recent_context)
+    ctx_domain, _ctx_url, _ctx_app, ctx_title, opened_by_agent = _extract_context_fields(
+        recent_context,
+        active_tab_context,
+    )
+    if opened_by_agent:
+        return False
     target_domain = extract_domain(target_site_or_url)
     if ctx_domain and target_domain and (
         ctx_domain == target_domain or ctx_domain.endswith(f".{target_domain}") or target_domain.endswith(f".{ctx_domain}")
@@ -290,7 +321,7 @@ def _resolve_new_tab(
         return False
     if target_site_or_url and ctx_title and target_site_or_url.split(".")[0].lower() in ctx_title:
         return False
-    return True
+    return False
 
 
 def _strip_tab_qualifier(text: str) -> str:
@@ -302,21 +333,25 @@ def _strip_tab_qualifier(text: str) -> str:
 def fallback_plan_from_text(
     text: str,
     recent_context: RecentContext | dict[str, Any] | None = None,
+    active_tab_context: ActiveTabContext | dict[str, Any] | None = None,
 ) -> list[ToolCallRequest]:
     """Deterministic multi-step local planner when Gemini API is offline or unavailable."""
     cleaned = normalize_stt_text(text)
     cleaned_no_tab = _strip_tab_qualifier(cleaned)
     low = cleaned_no_tab.lower()
-    ctx_domain, _ctx_url, ctx_app, ctx_title = _extract_context_fields(recent_context)
+    ctx_domain, _ctx_url, ctx_app, ctx_title, _opened = _extract_context_fields(
+        recent_context,
+        active_tab_context,
+    )
     on_youtube = (
         ctx_domain == "youtube.com"
         or "youtube" in ctx_title
         or ctx_app == "youtube"
     )
 
-    # Context-dependent video playback follow-ups (e.g. "open any video", "play that")
+    # Context-dependent video playback follow-ups (e.g. "open any video", "play that", "play a music video")
     if on_youtube and re.fullmatch(
-        r"(?:open|play|watch|start)\s+(?:any|a|the\s+first|first|next|that|it|this|one)?\s*(?:video|song|track|one)?",
+        r"(?:open|play|watch|start)\s+(?:any|a|the\s+first|first|next|that|it|this|one)?\s*(?:music\s+)?(?:video|song|track|one)?",
         low,
     ):
         return [
@@ -329,6 +364,7 @@ def fallback_plan_from_text(
                     "action": "play_first_video",
                     "site": "youtube",
                     "new_tab": False,
+                    "reuse_active_tab": True,
                     "target_description": "first video",
                 },
             )
@@ -389,13 +425,19 @@ def fallback_plan_from_text(
         rest = m_yt.group(2).strip()
         clauses = [c.strip() for c in re.split(r",?\s+and\s+", rest, flags=re.IGNORECASE) if c.strip()]
         query = clauses[0]
-        use_new_tab = _resolve_new_tab(cleaned, site, recent_context)
+        use_new_tab = _resolve_new_tab(cleaned, site, recent_context, active_tab_context)
         steps: list[dict[str, Any]] = [
             TaskStep(
                 tool="browser_task",
                 app_name=site.capitalize(),
                 description=f"Search {site} for '{query}'",
-                args={"action": "search", "site": site, "query": query, "new_tab": use_new_tab},
+                args={
+                    "action": "search",
+                    "site": site,
+                    "query": query,
+                    "new_tab": use_new_tab,
+                    "reuse_active_tab": not use_new_tab,
+                },
             ).model_dump()
         ]
         for extra in clauses[1:]:
@@ -520,13 +562,19 @@ def fallback_plan_from_text(
             else:
                 inferred_site = "google"
         query = m_search.group(2).strip()
-        use_new_tab = _resolve_new_tab(cleaned, inferred_site, recent_context)
+        use_new_tab = _resolve_new_tab(cleaned, inferred_site, recent_context, active_tab_context)
         return [
             ToolCallRequest(
                 id="local-1",
                 name="browser_task",
                 app_name=inferred_site.capitalize(),
-                args={"action": "search", "site": inferred_site, "query": query, "new_tab": use_new_tab},
+                args={
+                    "action": "search",
+                    "site": inferred_site,
+                    "query": query,
+                    "new_tab": use_new_tab,
+                    "reuse_active_tab": not use_new_tab,
+                },
             )
         ]
 
@@ -593,13 +641,18 @@ def fallback_plan_from_text(
         target = m_open.group(1).strip()
         low_target = target.lower()
         if low_target in {"youtube", "google", "gmail", "github", "reddit", "wikipedia"} or "." in low_target:
-            use_new_tab = _resolve_new_tab(cleaned, low_target, recent_context)
+            use_new_tab = _resolve_new_tab(cleaned, low_target, recent_context, active_tab_context)
             return [
                 ToolCallRequest(
                     id="local-1",
                     name="browser_task",
                     app_name=target.capitalize(),
-                    args={"action": "navigate", "site": target, "new_tab": use_new_tab},
+                    args={
+                        "action": "navigate",
+                        "site": target,
+                        "new_tab": use_new_tab,
+                        "reuse_active_tab": not use_new_tab,
+                    },
                 )
             ]
         return [

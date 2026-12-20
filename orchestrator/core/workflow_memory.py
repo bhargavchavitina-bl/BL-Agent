@@ -45,6 +45,22 @@ _SITE_DOMAINS: dict[str, str] = {
 
 _BROWSER_APP_HINTS = ("chrome", "edge", "msedge", "firefox", "brave", "opera", "safari", "browser")
 
+_DASHBOARD_TAB_MARKERS = (
+    "bl-agent.onrender.com",
+    "voice command center",
+    "desktop agent",
+    "localhost:5173",
+    "127.0.0.1:5173",
+    "localhost:8765",
+    "127.0.0.1:8765",
+)
+
+
+def is_protected_dashboard_tab(title: str | None = "", url: str | None = "") -> bool:
+    """Return True if a browser tab/window belongs to this app's dashboard and must never be overwritten."""
+    combined = f"{title or ''} {url or ''}".lower()
+    return any(marker in combined for marker in _DASHBOARD_TAB_MARKERS)
+
 
 def extract_domain(url_or_site: str | None) -> str:
     """Extract normalized bare domain from a URL, hostname, or common site alias."""
@@ -275,6 +291,170 @@ class SavedWorkflow:
         }
 
 
+@dataclass(slots=True)
+class ActiveTabContext:
+    """Dedicated per-session handle for the single agent-managed browser tab."""
+
+    hwnd: int | None = None
+    browser_process: str = ""
+    cdp_target_id: str = ""
+    page_id: str = ""
+    last_url: str = ""
+    last_domain: str = ""
+    last_tab_title: str = ""
+    last_entity: str = ""
+    last_query: str = ""
+    opened_by_agent: bool = False
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hwnd": self.hwnd,
+            "browser_process": self.browser_process,
+            "cdp_target_id": self.cdp_target_id,
+            "page_id": self.page_id,
+            "last_url": self.last_url,
+            "last_domain": self.last_domain,
+            "last_tab_title": self.last_tab_title,
+            "last_entity": self.last_entity,
+            "last_query": self.last_query,
+            "opened_by_agent": self.opened_by_agent,
+            "updated_at": self.updated_at,
+        }
+
+    def clear(self) -> None:
+        self.hwnd = None
+        self.browser_process = ""
+        self.cdp_target_id = ""
+        self.page_id = ""
+        self.last_url = ""
+        self.last_domain = ""
+        self.last_tab_title = ""
+        self.last_entity = ""
+        self.last_query = ""
+        self.opened_by_agent = False
+        self.updated_at = 0.0
+
+    def update(
+        self,
+        *,
+        hwnd: int | None = None,
+        browser_process: str | None = None,
+        cdp_target_id: str | None = None,
+        page_id: str | None = None,
+        url: str | None = None,
+        site: str | None = None,
+        tab_title: str | None = None,
+        entity: str | None = None,
+        query: str | None = None,
+        opened_by_agent: bool | None = None,
+    ) -> None:
+        # Never bind active_tab_context to the app's own dashboard tab
+        if is_protected_dashboard_tab(tab_title or "", url or ""):
+            return
+        if hwnd is not None:
+            self.hwnd = int(hwnd)
+        if browser_process:
+            self.browser_process = str(browser_process).strip().lower()
+        if cdp_target_id is not None and cdp_target_id:
+            self.cdp_target_id = str(cdp_target_id).strip()
+        if page_id is not None and page_id:
+            self.page_id = str(page_id).strip()
+        if url:
+            clean_url = str(url).strip()
+            self.last_url = clean_url
+            dom = extract_domain(clean_url)
+            if dom:
+                self.last_domain = dom
+        elif site:
+            dom = extract_domain(site)
+            if dom:
+                self.last_domain = dom
+        if tab_title:
+            clean_title = str(tab_title).strip()
+            self.last_tab_title = clean_title
+            if not self.last_domain:
+                inferred = _infer_domain_from_window_title(clean_title)
+                if inferred:
+                    self.last_domain = inferred
+        if entity:
+            self.last_entity = str(entity).strip()
+        if query:
+            self.last_query = str(query).strip()
+        if opened_by_agent is not None:
+            self.opened_by_agent = bool(opened_by_agent)
+        self.updated_at = time.time()
+
+    def update_from_tool_result(
+        self,
+        tool_name: str,
+        args: dict[str, Any] | None,
+        result_data: dict[str, Any] | None = None,
+        *,
+        window_title: str = "",
+        app_hint: str = "",
+    ) -> None:
+        d = dict(result_data or {})
+        nested_ctx = d.get("active_tab_context")
+        if isinstance(nested_ctx, dict):
+            self.update(
+                hwnd=nested_ctx.get("hwnd"),
+                browser_process=nested_ctx.get("browser_process") or None,
+                cdp_target_id=nested_ctx.get("cdp_target_id") or None,
+                page_id=nested_ctx.get("page_id") or None,
+                url=nested_ctx.get("last_url") or None,
+                tab_title=nested_ctx.get("last_tab_title") or None,
+                entity=nested_ctx.get("last_entity") or None,
+                query=nested_ctx.get("last_query") or None,
+                opened_by_agent=nested_ctx.get("opened_by_agent"),
+            )
+            return
+
+        if tool_name not in {"browser_task", "compose_email"}:
+            return
+        a = dict(args or {})
+        res_url = str(d.get("url") or d.get("compose_url") or a.get("url") or "").strip()
+        res_site = str(a.get("site") or ("gmail" if tool_name == "compose_email" else "")).strip()
+        res_title = str(d.get("tab_title") or d.get("title") or d.get("window_title") or window_title or "").strip()
+        if is_protected_dashboard_tab(res_title, res_url):
+            return
+        self.update(
+            hwnd=d.get("hwnd"),
+            browser_process=str(d.get("browser_process") or "") or None,
+            cdp_target_id=str(d.get("cdp_target_id") or "") or None,
+            page_id=str(d.get("page_id") or "") or None,
+            url=res_url or None,
+            site=res_site or None,
+            tab_title=res_title or (res_site.capitalize() if res_site else None),
+            entity=res_site.capitalize() if res_site else (extract_domain(res_url) or app_hint or self.last_entity),
+            query=str(a.get("query") or a.get("subject") or "") or None,
+            opened_by_agent=True if (res_url or res_site or d.get("opened")) else self.opened_by_agent,
+        )
+
+    def format_summary(self, max_age_s: float = 1800.0) -> str:
+        """Return a compact single-line summary for planner, fast-path, and Live turns."""
+        if not self.updated_at or (time.time() - self.updated_at) > max_age_s:
+            return ""
+        parts: list[str] = []
+        if self.opened_by_agent:
+            parts.append("opened_by_agent=true")
+        if self.browser_process:
+            parts.append(f"browser={self.browser_process}")
+        if self.hwnd is not None:
+            parts.append(f"hwnd={self.hwnd}")
+        if self.last_domain:
+            parts.append(f"domain={self.last_domain}")
+        if self.last_url:
+            parts.append(f"url={self.last_url[:140]}")
+        if self.last_tab_title:
+            parts.append(f"tab_title={self.last_tab_title[:80]}")
+        if self.last_entity:
+            parts.append(f"entity={self.last_entity[:60]}")
+        if self.last_query:
+            parts.append(f"query={self.last_query[:60]}")
+        return ", ".join(parts)
+
+
 class WorkflowMemory:
     """Stores abstract successful multi-step workflows locally without sensitive payloads."""
 
@@ -282,6 +462,13 @@ class WorkflowMemory:
         self.storage_path = storage_path or get_app_paths().workflows_file
         self.max_entries = max_entries
         self.recent_context = RecentContext()
+        self.active_tab_context = ActiveTabContext()
+
+    def get_active_tab_context(self) -> ActiveTabContext:
+        return self.active_tab_context
+
+    def format_tab_context_summary(self, max_age_s: float = 1800.0) -> str:
+        return self.active_tab_context.format_summary(max_age_s=max_age_s)
 
     def get_recent_context(self) -> RecentContext:
         return self.recent_context

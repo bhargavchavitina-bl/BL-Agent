@@ -89,6 +89,10 @@ class FakeOSPlatform:
 
     def type_chunk(self, chunk: str) -> None:
         self.typed_chunks.append(chunk)
+        if "mail.google.com" in chunk:
+            self.fg_title = "Gmail - Google Chrome"
+        elif "youtube.com" in chunk:
+            self.fg_title = "YouTube - Google Chrome"
 
     def press_enter(self) -> None:
         self.typed_chunks.append("\n")
@@ -2131,6 +2135,201 @@ async def test_single_live_session_orphaned_fn_response_and_error_sanitization(c
     assert gm._session is not first_session
     await gm.stop()
     assert active_sessions["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_single_tab_reuse_dashboard_protection_and_reconnect_persistence() -> None:
+    """Verify single-tab reuse across follow-ups & domains, dashboard protection, explicit new tab, and reconnect persistence."""
+    from contextlib import asynccontextmanager
+    from orchestrator.core.workflow_memory import ActiveTabContext, is_protected_dashboard_tab
+
+    # 1. Dashboard tab detection protects Voice Command Center / bl-agent.onrender.com / localhost dashboard
+    assert is_protected_dashboard_tab("Voice Command Center - Google Chrome", "") is True
+    assert is_protected_dashboard_tab("Tab", "https://bl-agent.onrender.com/") is True
+    assert is_protected_dashboard_tab("Tab", "http://localhost:5173/") is True
+    assert is_protected_dashboard_tab("YouTube - Google Chrome", "https://www.youtube.com") is False
+
+    # 2. UIA/desktop single-tab reuse: open YouTube -> open Wikipedia -> explicit new tab
+    class _TabMockPlatform(FakeOSPlatform):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tabs: list[str] = ["Voice Command Center - Google Chrome"]
+            self.selected_tabs: list[str] = []
+            self.inplace_urls: list[str] = []
+            self.hwnd_counter = 101
+
+        def get_active_window_hwnd(self) -> int:
+            return self.hwnd_counter
+
+        def focus_hwnd(self, hwnd: int) -> str | None:
+            return self.fg_title if hwnd == self.hwnd_counter else None
+
+        def select_browser_tab(self, match_candidates: list[str], hwnd: int | None = None) -> str | None:
+            for tab in self.tabs:
+                if is_protected_dashboard_tab(tab, ""):
+                    continue
+                if any(c.lower() in tab.lower() for c in match_candidates if c):
+                    self.selected_tabs.append(tab)
+                    self.fg_title = tab
+                    return tab
+            return None
+
+        def navigate_active_tab_in_place(self, url: str) -> bool:
+            self.inplace_urls.append(url)
+            if "wikipedia" in url:
+                self.tabs = ["Voice Command Center - Google Chrome", "Wikipedia - Google Chrome"]
+                self.fg_title = "Wikipedia - Google Chrome"
+            elif "youtube" in url:
+                self.tabs = ["Voice Command Center - Google Chrome", "YouTube - Google Chrome"]
+                self.fg_title = "YouTube - Google Chrome"
+            return True
+
+        def open_url_default_browser(self, url: str) -> bool:
+            self.opened_urls.append(url)
+            if "youtube" in url:
+                self.tabs.append("YouTube - Google Chrome")
+                self.fg_title = "YouTube - Google Chrome"
+            else:
+                self.tabs.append("New Site - Google Chrome")
+                self.fg_title = "New Site - Google Chrome"
+            return True
+
+    bus = InterruptBus()
+    sm = AgentStateMachine(AgentMode.LISTENING)
+    gate = PermissionGate(bus, sm)
+    indexer = AppIndexer()
+    tab_ctx = ActiveTabContext()
+    plat = _TabMockPlatform()
+    executor = UniversalExecutor(
+        bus,
+        sm,
+        indexer,
+        gate,
+        platform=plat,
+        cdp_endpoint="http://127.0.0.1:59999",  # Force UIA/desktop single-tab path
+        active_tab_context=tab_ctx,
+    )
+
+    # First navigation opens the initial single agent tab (1 external open)
+    r1 = await executor.browser_task(action="navigate", site="youtube", skip_permission=True)
+    assert r1["reused_tab"] is False
+    assert "Opened initial agent tab:" in r1["tab_action"]
+    assert len(plat.opened_urls) == 1
+    assert tab_ctx.opened_by_agent is True
+    assert tab_ctx.last_domain == "youtube.com"
+
+    # Follow-up "open Wikipedia" reuses that exact agent tab in-place (0 extra external opens!)
+    plan_wiki = fallback_plan_from_text("open Wikipedia", active_tab_context=tab_ctx)
+    assert len(plan_wiki) == 1
+    assert plan_wiki[0].args["reuse_active_tab"] is True
+    assert plan_wiki[0].args["new_tab"] is False
+    r2 = await executor.browser_task(**plan_wiki[0].args, skip_permission=True)
+    assert r2["reused_tab"] is True
+    assert "Reused existing tab:" in r2["tab_action"]
+    assert len(plat.opened_urls) == 1  # Still only 1 external open!
+    assert plat.inplace_urls == ["https://wikipedia.com"]
+    assert all(not is_protected_dashboard_tab(t, "") for t in plat.selected_tabs)
+
+    # Explicit "open GitHub in a new tab" opens a new tab (reuse_active_tab=False)
+    plan_new = fallback_plan_from_text("open GitHub in a new tab", active_tab_context=tab_ctx)
+    assert plan_new[0].args["new_tab"] is True
+    assert plan_new[0].args["reuse_active_tab"] is False
+    r3 = await executor.browser_task(**plan_new[0].args, skip_permission=True)
+    assert r3["reused_tab"] is False
+    assert "Opened new tab:" in r3["tab_action"]
+    assert len(plat.opened_urls) == 2
+
+    # 3. CDP path skips dashboard tab and reuses YouTube tab via page.goto (0 new_page calls!)
+    class _FakePage:
+        def __init__(self, url: str, title: str, target_id: str) -> None:
+            self.url = url
+            self._title = title
+            self.target_id = target_id
+            self.gotos: list[str] = []
+
+        async def title(self) -> str:
+            return self._title
+
+        async def bring_to_front(self) -> None:
+            pass
+
+        async def goto(self, url: str, wait_until: str = "domcontentloaded") -> None:
+            self.gotos.append(url)
+            self.url = url
+            self._title = "Munnabhai Gaming - YouTube" if "results" in url else "YouTube"
+
+    class _FakeCtx:
+        def __init__(self, pages: list[_FakePage]) -> None:
+            self.pages = pages
+            self.new_page_calls = 0
+
+        async def new_page(self) -> _FakePage:
+            self.new_page_calls += 1
+            p = _FakePage("about:blank", "New Tab", f"t-{self.new_page_calls}")
+            self.pages.append(p)
+            return p
+
+    dash_page = _FakePage("https://bl-agent.onrender.com/", "Voice Command Center", "dash-1")
+    yt_page = _FakePage("https://www.youtube.com/", "YouTube", "yt-1")
+    fake_ctx = _FakeCtx([dash_page, yt_page])
+    cdp_tab_ctx = ActiveTabContext(opened_by_agent=True, last_domain="youtube.com", cdp_target_id="yt-1")
+    cdp_exec = UniversalExecutor(bus, sm, indexer, gate, platform=FakeOSPlatform(), active_tab_context=cdp_tab_ctx)
+    cdp_exec._try_connect_cdp = lambda: asyncio.sleep(0, result=type("B", (), {"contexts": [fake_ctx]})())  # type: ignore[method-assign]
+
+    res_cdp = await cdp_exec.browser_task(action="search", site="youtube", query="Munnabhai Gaming", skip_permission=True)
+    assert res_cdp["reused_tab"] is True
+    assert fake_ctx.new_page_calls == 0
+    assert dash_page.gotos == []  # Dashboard tab untouched!
+    assert yt_page.gotos == ["https://www.youtube.com/results?search_query=Munnabhai+Gaming"]
+    assert cdp_tab_ctx.last_tab_title == "Munnabhai Gaming - YouTube"
+
+    # 4. active_tab_context persists across a simulated Gemini Live reconnect
+    seen_instructions: list[str] = []
+
+    class _FakeReconnectSession:
+        async def send_client_content(self, **_kwargs: Any) -> None:
+            pass
+
+        async def send_realtime_input(self, **_kwargs: Any) -> None:
+            pass
+
+        async def receive(self) -> Any:
+            await asyncio.sleep(0.05)
+            if False:
+                yield None
+
+    class _FakeReconnectLive:
+        @asynccontextmanager
+        async def connect(self, *, model: str, config: Any) -> Any:
+            seen_instructions.append(str(config.system_instruction))
+            yield _FakeReconnectSession()
+
+    gm = GeminiLiveClient(
+        api_key="AIzaSyFakeTabReconnectKey123456",
+        model="gemini-4-live",
+        interrupt_bus=bus,
+        state_machine=sm,
+        pipeline=ToolDispatcher(bus, sm, cdp_exec),
+        permission_gate=gate,
+        emit=lambda _m: asyncio.sleep(0),
+        context_provider=lambda: f"active_tab_context=({cdp_tab_ctx.format_summary()})",
+    )
+    gm._build_client = lambda: type("FakeClient", (), {"aio": type("Aio", (), {"live": _FakeReconnectLive()})()})()  # type: ignore[method-assign]
+    await gm.start()
+    for _ in range(30):
+        if gm.is_connected:
+            break
+        await asyncio.sleep(0.01)
+    await gm.stop()
+    await gm.start()
+    for _ in range(30):
+        if gm.is_connected:
+            break
+        await asyncio.sleep(0.01)
+    await gm.stop()
+    assert len(seen_instructions) == 2
+    assert "Munnabhai Gaming - YouTube" in seen_instructions[1]
+    assert "domain=youtube.com" in seen_instructions[1]
 
 
 

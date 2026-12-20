@@ -46,10 +46,11 @@ Rules:
 1. For multi-step commands, ALWAYS use `execute_task_sequence` so steps run in order with window focus barriers and per-step Permission Gate checks:
    - Example: "Open Gmail, write a leave letter to x@y.com, and send it" -> Step 1: `compose_email(to="x@y.com", subject=..., body=..., send_immediately=False)`, Step 2: `app_ui_action(action="hotkey", hotkey="ctrl+enter", target_description="Send", app_name="Gmail")`.
    - Example: "Open VS Code, open the terminal, and run git status" -> Step 1: `launch_or_focus_app("VS Code")`, Step 2: `app_ui_action(action="hotkey", hotkey="ctrl+`", app_name="VS Code")`, Step 3: `app_ui_action(action="type", text="git status", enter_after=True, app_name="VS Code")`.
-2. Recent Context & Same-Tab Browser Reuse:
-   - Always resolve follow-up commands ("open any video", "play that", "search for music", "scroll down") against the `[Recent Active Context]` summary if provided.
-   - When targeting a site matching the recently used domain (e.g., YouTube), REUSE the existing tab by setting `new_tab=false`, or focus the existing `TabItem` via `app_ui_action`, or navigate in-place via `Ctrl+L` -> URL -> `Enter` (or `/` to focus YouTube search).
-   - Only set `new_tab=true` when the user explicitly asks for a new tab/window or no matching browser tab exists. Never overwrite an unrelated active tab (like a Google Doc or form) if no matching tab is open.
+2. Recent Context & Single-Tab Browser Reuse:
+   - Always resolve follow-up commands ("open any video", "play that", "search for music", "now open Google", "scroll down") against the `[Active Agent Tab Context]` and `[Recent Active Context]` summary if provided.
+   - Always set `reuse_active_tab=true` and `new_tab=false` by default so sequential browser commands reuse the single agent-managed tab (via CDP `page.goto`, or UIA `TabItem` select + `Ctrl+L` -> URL -> `Enter`, or `/` search on YouTube).
+   - Only set `new_tab=true` and `reuse_active_tab=false` when the user explicitly asks for a new tab/window.
+   - NEVER target or overwrite the dashboard tab (`bl-agent.onrender.com`, `localhost`, or `Voice Command Center`).
 3. For general questions (e.g., "Explain binary search"), answer clearly in 2-4 sentences without calling tools.
 4. If a step is denied by the Permission Gate, explain concisely that the step was cancelled.
 """

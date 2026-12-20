@@ -51,7 +51,7 @@ from orchestrator.core.event_types import (
 )
 from orchestrator.core.interrupt_bus import InterruptBus, OperationAbortedError
 from orchestrator.core.state_machine import AgentStateMachine
-from orchestrator.core.workflow_memory import RecentContext
+from orchestrator.core.workflow_memory import ActiveTabContext, RecentContext
 from orchestrator.engine.four_layer_engine import choose_execution_layer
 from orchestrator.security.permission_gate import EmitCallback, PermissionGate
 from orchestrator.tools.dispatcher import ExecuteTaskSequenceParams
@@ -1065,6 +1065,7 @@ class CloudToolDispatcher:
         pair_code: str = "",
         local_relay: ClientLocalRelayBridge | None = None,
         recent_context: RecentContext | None = None,
+        active_tab_context: ActiveTabContext | None = None,
     ) -> None:
         self.interrupt_bus = interrupt_bus
         self.state_machine = state_machine
@@ -1073,6 +1074,7 @@ class CloudToolDispatcher:
         self.pair_code = normalize_pair_code(pair_code)
         self.local_relay = local_relay
         self.recent_context = recent_context or RecentContext()
+        self.active_tab_context = active_tab_context or ActiveTabContext()
 
     def set_pair_code(self, pair_code: str) -> str:
         self.pair_code = normalize_pair_code(pair_code)
@@ -1268,7 +1270,11 @@ class CloudToolDispatcher:
                         id=call.id,
                         name=call.name,
                         success=True,
-                        message=call.description or f"{call.name} completed",
+                        message=(
+                            str(data["tab_action"])
+                            if isinstance(data, dict) and data.get("tab_action")
+                            else (call.description or f"{call.name} completed")
+                        ),
                         data=data,
                         duration_ms=(time.perf_counter() - t0) * 1000.0,
                         step_index=step_index,
@@ -1288,7 +1294,11 @@ class CloudToolDispatcher:
                         id=call.id,
                         name=call.name,
                         success=True,
-                        message=call.description or f"{call.name} completed",
+                        message=(
+                            str(data["tab_action"])
+                            if isinstance(data, dict) and data.get("tab_action")
+                            else (call.description or f"{call.name} completed")
+                        ),
                         data=data,
                         duration_ms=(time.perf_counter() - t0) * 1000.0,
                         step_index=step_index,
@@ -1377,6 +1387,13 @@ class CloudToolDispatcher:
             if isinstance(res.data, dict):
                 fg_after = str(res.data.get("window_title") or res.data.get("title") or "")
             self.recent_context.update_from_tool_result(
+                call.name,
+                call.args,
+                res.data if isinstance(res.data, dict) else None,
+                window_title=fg_after,
+                app_hint=app_hint,
+            )
+            self.active_tab_context.update_from_tool_result(
                 call.name,
                 call.args,
                 res.data if isinstance(res.data, dict) else None,
@@ -1840,6 +1857,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
 
         local_relay = ClientLocalRelayBridge(emit)
         recent_context = RecentContext()
+        active_tab_context = ActiveTabContext()
         dispatcher = CloudToolDispatcher(
             interrupt_bus=interrupt_bus,
             state_machine=state_machine,
@@ -1848,6 +1866,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             pair_code="",
             local_relay=local_relay,
             recent_context=recent_context,
+            active_tab_context=active_tab_context,
         )
 
         async def emit_bridge_telemetry(code: str = "") -> None:
@@ -1902,6 +1921,16 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
 
         state_machine.add_listener(on_state_change)
 
+        def _build_session_context() -> str:
+            parts: list[str] = []
+            tab_summary = active_tab_context.format_summary()
+            if tab_summary:
+                parts.append(f"active_tab_context=({tab_summary})")
+            rec_summary = recent_context.format_summary()
+            if rec_summary:
+                parts.append(rec_summary)
+            return "; ".join(parts)
+
         gemini_client = GeminiLiveSessionManager(
             api_key=runtime.settings.effective_api_key,
             model=runtime.settings.gemini_live_model,
@@ -1911,7 +1940,7 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
             pipeline=dispatcher,  # type: ignore[arg-type]
             permission_gate=permission_gate,
             emit=emit,
-            context_provider=lambda: recent_context.format_summary(),
+            context_provider=_build_session_context,
         )
 
         async def handle_stop(reason: str) -> None:
@@ -2015,7 +2044,11 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
                             await state_machine.to_idle("turn_complete")
                     return
 
-                calls = fallback_plan_from_text(text, recent_context=recent_context)
+                calls = fallback_plan_from_text(
+                    text,
+                    recent_context=recent_context,
+                    active_tab_context=active_tab_context,
+                )
                 if calls:
                     results = await dispatcher.execute_chain(calls, emit=emit, goal=text)
                     if all(r.success for r in results):

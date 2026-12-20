@@ -118,6 +118,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         runtime.state_machine.add_listener(on_state_change)
         recent_context = RecentContext()
+        active_tab_context = runtime.executor.active_tab_context
+
+        def _build_local_context() -> str:
+            parts: list[str] = []
+            tab_summary = active_tab_context.format_summary()
+            if tab_summary:
+                parts.append(f"active_tab_context=({tab_summary})")
+            rec_summary = recent_context.format_summary()
+            if rec_summary:
+                parts.append(rec_summary)
+            return "; ".join(parts)
+
         gemini_client = GeminiLiveSessionManager(
             api_key=runtime.settings.effective_api_key,
             model=runtime.settings.gemini_live_model,
@@ -127,7 +139,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             pipeline=runtime.pipeline,
             permission_gate=runtime.permission_gate,
             emit=emit,
-            context_provider=lambda: recent_context.format_summary(),
+            context_provider=_build_local_context,
         )
 
         async def handle_stop(reason: str) -> None:
@@ -229,7 +241,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             await runtime.state_machine.to_idle("turn_complete")
                     return
 
-                calls = fallback_plan_from_text(text, recent_context=recent_context)
+                calls = fallback_plan_from_text(
+                    text,
+                    recent_context=recent_context,
+                    active_tab_context=active_tab_context,
+                )
                 if calls:
                     results = await runtime.pipeline.execute_chain(calls, emit=emit, goal=text)
                     for req_item, res_item in zip(calls, results):

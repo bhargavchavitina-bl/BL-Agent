@@ -130,7 +130,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "site": {"type": "string", "nullable": True},
                 "target_description": {"type": "string", "nullable": True},
                 "text": {"type": "string", "nullable": True},
-                "new_tab": {"type": "boolean"},
+                "new_tab": {
+                    "type": "boolean",
+                    "description": "Set true ONLY when the user explicitly requests a new tab or new window. Defaults to false (reuse active agent tab).",
+                },
+                "reuse_active_tab": {
+                    "type": "boolean",
+                    "description": "Reuse the single agent-managed browser tab (default true). Never overwrite the dashboard tab.",
+                },
                 "enter_after": {"type": "boolean"},
             },
         },

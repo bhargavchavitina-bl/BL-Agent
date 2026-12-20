@@ -33,6 +33,11 @@ from orchestrator.core.event_types import (
 )
 from orchestrator.core.interrupt_bus import InterruptBus, OperationAbortedError
 from orchestrator.core.state_machine import AgentStateMachine
+from orchestrator.core.workflow_memory import (
+    ActiveTabContext,
+    extract_domain,
+    is_protected_dashboard_tab,
+)
 from orchestrator.executors.base_executor import BaseExecutor
 from orchestrator.executors.platform_adapters import (
     launch_posix_app,
@@ -307,6 +312,157 @@ class WindowsPlatformAdapter:
     def open_url_default_browser(self, url: str) -> bool:
         return webbrowser.open(url, new=2)
 
+    def get_active_window_hwnd(self) -> int | None:
+        if sys.platform != "win32":
+            return None
+        try:
+            hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+            return hwnd if hwnd else None
+        except Exception:
+            return None
+
+    def focus_hwnd(self, hwnd: int) -> str | None:
+        if sys.platform != "win32" or not hwnd:
+            return None
+        try:
+            if not ctypes.windll.user32.IsWindow(hwnd):
+                return None
+            ctypes.windll.user32.ShowWindow(hwnd, 9)
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+            length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                ctypes.windll.user32.GetWindowTextW(hwnd, buf, length + 1)
+                return buf.value.strip()
+        except Exception as exc:
+            logger.debug("focus_hwnd failed: %s", exc)
+        return None
+
+    def _find_browser_root(self, hwnd: int | None = None) -> Any:
+        if sys.platform != "win32":
+            return None
+        import uiautomation as auto
+
+        if hwnd and ctypes.windll.user32.IsWindow(hwnd):
+            try:
+                return auto.ControlFromHandle(hwnd)
+            except Exception:
+                pass
+        root = auto.GetForegroundControl()
+        if root is not None:
+            proc_name = self._pid_to_name(root.ProcessId).lower()
+            if proc_name in BROWSER_PROCESS_NAMES:
+                return root
+        return None
+
+    def list_browser_tabs(self, hwnd: int | None = None) -> list[dict[str, Any]]:
+        """List non-dashboard UIA TabItem controls for the active/tracked browser window."""
+        if sys.platform != "win32":
+            return []
+        import uiautomation as auto
+
+        tabs: list[dict[str, Any]] = []
+        with auto.UIAutomationInitializerInThread():
+            root = self._find_browser_root(hwnd)
+            if root is None:
+                return []
+            stack: list[tuple[Any, int]] = [(root, 0)]
+            seen: set[str] = set()
+            while stack and len(tabs) < 40:
+                ctrl, depth = stack.pop()
+                ctrl_type = getattr(ctrl, "ControlTypeName", "")
+                if ctrl_type == "TabItemControl":
+                    name = (getattr(ctrl, "Name", "") or "").strip()
+                    if name and name not in seen and not is_protected_dashboard_tab(name, ""):
+                        seen.add(name)
+                        selected = False
+                        try:
+                            sel_pat = ctrl.GetSelectionItemPattern()
+                            selected = bool(getattr(sel_pat, "IsSelected", False))
+                        except Exception:
+                            pass
+                        tabs.append({"name": name, "hwnd": int(getattr(root, "NativeWindowHandle", 0) or 0), "selected": selected})
+                if depth < 7:
+                    try:
+                        for child in reversed(ctrl.GetChildren()):
+                            stack.append((child, depth + 1))
+                    except Exception:
+                        pass
+        return tabs
+
+    def select_browser_tab(self, match_candidates: list[str], hwnd: int | None = None) -> str | None:
+        """Select a non-dashboard TabItem matching candidates (never touching the dashboard tab)."""
+        if sys.platform != "win32":
+            return None
+        import uiautomation as auto
+
+        norm_candidates = [c.strip().lower() for c in match_candidates if c and c.strip()]
+        with auto.UIAutomationInitializerInThread():
+            root = self._find_browser_root(hwnd)
+            if root is None:
+                return None
+            stack: list[tuple[Any, int]] = [(root, 0)]
+            matched_ctrl: Any = None
+            matched_name: str = ""
+            while stack:
+                ctrl, depth = stack.pop()
+                if getattr(ctrl, "ControlTypeName", "") == "TabItemControl":
+                    name = (getattr(ctrl, "Name", "") or "").strip()
+                    if name and not is_protected_dashboard_tab(name, ""):
+                        low_name = name.lower()
+                        if any(cand in low_name for cand in norm_candidates):
+                            matched_ctrl = ctrl
+                            matched_name = name
+                            break
+                if depth < 7:
+                    try:
+                        for child in reversed(ctrl.GetChildren()):
+                            stack.append((child, depth + 1))
+                    except Exception:
+                        pass
+            if matched_ctrl is None:
+                return None
+            try:
+                sel_pat = matched_ctrl.GetSelectionItemPattern()
+                sel_pat.Select()
+            except Exception:
+                try:
+                    matched_ctrl.Click(simulateMove=False)
+                except Exception:
+                    return None
+            return matched_name
+
+    def navigate_active_tab_in_place(self, url: str) -> bool:
+        """Navigate the currently focused non-dashboard tab in-place via Ctrl+L -> URL -> Enter."""
+        if sys.platform != "win32":
+            self.send_hotkey(["ctrl", "l"])
+            time.sleep(0.08)
+            self.type_chunk(url)
+            self.press_enter()
+            return True
+        try:
+            self.send_hotkey(["ctrl", "l"])
+            time.sleep(0.08)
+            used_clipboard = False
+            try:
+                import pyperclip  # type: ignore[import-not-found]
+
+                prev_clip = pyperclip.paste()
+                pyperclip.copy(url)
+                self.send_hotkey(["ctrl", "v"])
+                used_clipboard = True
+                time.sleep(0.04)
+                pyperclip.copy(prev_clip)
+            except Exception:
+                pass
+            if not used_clipboard:
+                self.type_chunk(url)
+            self.press_enter()
+            return True
+        except Exception as exc:
+            logger.debug("navigate_active_tab_in_place failed: %s", exc)
+            return False
+
     def capture_ui_tree(self, max_nodes: int = 80, max_depth: int = 8) -> UITreeSnapshot:
         if sys.platform != "win32":
             return UITreeSnapshot()
@@ -471,6 +627,7 @@ class UniversalExecutor(BaseExecutor):
         cdp_endpoint: str = "http://127.0.0.1:9222",
         typing_chunk_size: int = 4,
         typing_interval_ms: int = 14,
+        active_tab_context: ActiveTabContext | None = None,
     ) -> None:
         super().__init__(interrupt_bus, permission_gate=permission_gate)
         self.state_machine = state_machine
@@ -484,6 +641,7 @@ class UniversalExecutor(BaseExecutor):
         self._playwright: Any = None
         self._browser: Any = None
         self._active_page: Any = None
+        self.active_tab_context: ActiveTabContext = active_tab_context or ActiveTabContext()
         self._committed_partial: str = ""
 
     def reset_dictation_buffer(self) -> None:
@@ -709,6 +867,297 @@ class UniversalExecutor(BaseExecutor):
             logger.debug("CDP port unavailable (%s); using OS browser fallback", exc)
             return None
 
+    async def _find_reusable_cdp_page(self, ctx: Any, target_url: str) -> Any | None:
+        """Select tracked non-dashboard Playwright Page matching active_tab_context or target domain."""
+        pages = list(getattr(ctx, "pages", None) or [])
+        target_domain = extract_domain(target_url)
+        candidates: list[Any] = []
+        for p in pages:
+            try:
+                p_url = str(getattr(p, "url", "") or "")
+                p_title = str(await p.title()) if hasattr(p, "title") else ""
+            except Exception:
+                continue
+            if is_protected_dashboard_tab(p_title, p_url):
+                continue
+            candidates.append((p, p_url, p_title))
+
+        if not candidates:
+            return None
+
+        # 1. Exact tracked Playwright page handle
+        if self._active_page is not None:
+            for p, _u, _t in candidates:
+                if p is self._active_page:
+                    return p
+
+        # 2. Match tracked CDP page_id / target_id
+        tracked_id = self.active_tab_context.cdp_target_id or self.active_tab_context.page_id
+        if tracked_id:
+            for p, _u, _t in candidates:
+                if str(id(p)) == tracked_id or str(getattr(p, "target_id", "") or "") == tracked_id:
+                    return p
+
+        # 3. Match target domain or previously opened agent domain
+        for wanted_dom in (target_domain, self.active_tab_context.last_domain):
+            if wanted_dom:
+                for p, p_url, _t in candidates:
+                    if extract_domain(p_url) == wanted_dom:
+                        return p
+
+        # 4. If agent previously opened a tab, reuse the last non-dashboard tab
+        if self.active_tab_context.opened_by_agent:
+            return candidates[-1][0]
+        return None
+
+    async def navigate_single_tab(
+        self,
+        target_url: str,
+        *,
+        site: str | None = None,
+        query: str | None = None,
+        reuse_active_tab: bool = True,
+        gen: int | None = None,
+    ) -> dict[str, Any]:
+        """Shared single-tab navigation helper routed through CDP -> UIA TabItem + Ctrl+L -> initial open.
+
+        Never overwrites the app's own dashboard tab (bl-agent.onrender.com / localhost / Voice Command Center).
+        """
+        target_domain = extract_domain(target_url) or extract_domain(site)
+        display_label = (site or target_domain or target_url).strip()
+
+        # 1. Playwright / CDP path
+        browser = await self._try_connect_cdp()
+        if browser is not None:
+            try:
+                contexts = browser.contexts
+                ctx = contexts[0] if contexts else await browser.new_context()
+                reused = False
+                if reuse_active_tab:
+                    page = await self._find_reusable_cdp_page(ctx, target_url)
+                    if page is not None:
+                        reused = True
+                    else:
+                        page = await ctx.new_page()
+                else:
+                    page = await ctx.new_page()
+
+                self._active_page = page
+                await page.bring_to_front()
+                await page.goto(target_url, wait_until="domcontentloaded")
+                if gen is not None:
+                    self.check_abort(gen)
+                page_url = str(getattr(page, "url", "") or target_url)
+                page_title = str(await page.title()) if hasattr(page, "title") else display_label
+                if is_protected_dashboard_tab(page_title, page_url):
+                    page_title = display_label
+                page_id_val = str(getattr(page, "target_id", "") or id(page))
+                self.active_tab_context.update(
+                    cdp_target_id=page_id_val,
+                    page_id=page_id_val,
+                    url=page_url,
+                    site=site,
+                    tab_title=page_title,
+                    entity=site.capitalize() if site else (target_domain or display_label),
+                    query=query,
+                    opened_by_agent=True,
+                )
+                tab_action = (
+                    f"Reused existing tab: {page_title}"
+                    if reused
+                    else (
+                        f"Opened new tab: {page_title}"
+                        if not reuse_active_tab
+                        else f"Opened initial agent tab: {page_title}"
+                    )
+                )
+                logger.info(tab_action)
+                return {
+                    "mode": "cdp",
+                    "url": page_url,
+                    "title": page_title,
+                    "tab_title": page_title,
+                    "cdp_target_id": page_id_val,
+                    "reused_tab": reused,
+                    "tab_action": tab_action,
+                    "active_tab_context": self.active_tab_context.to_dict(),
+                }
+            except Exception as exc:
+                logger.debug("CDP navigation failed, falling back to UIA/desktop navigation: %s", exc)
+
+        # 2. Desktop / Windows UIA single-tab reuse path
+        if reuse_active_tab and (self.active_tab_context.opened_by_agent or self.active_tab_context.last_domain):
+            match_candidates = [
+                c
+                for c in (
+                    self.active_tab_context.last_tab_title,
+                    self.active_tab_context.last_domain.split(".")[0] if self.active_tab_context.last_domain else "",
+                    target_domain.split(".")[0] if target_domain else "",
+                    site or "",
+                )
+                if c and not is_protected_dashboard_tab(c, "")
+            ]
+
+            focus_hwnd_fn = getattr(self.platform, "focus_hwnd", None)
+            select_tab_fn = getattr(self.platform, "select_browser_tab", None)
+            nav_inplace_fn = getattr(self.platform, "navigate_active_tab_in_place", None)
+
+            focused_title = ""
+            if callable(focus_hwnd_fn) and self.active_tab_context.hwnd:
+                res_focus = await self.run_blocking_checked(
+                    focus_hwnd_fn,
+                    self.active_tab_context.hwnd,
+                    expected_generation=gen,
+                )
+                focused_title = str(res_focus or "")
+
+            if not focused_title:
+                browser_cands = [
+                    self.active_tab_context.last_tab_title,
+                    self.active_tab_context.browser_process.replace(".exe", "") if self.active_tab_context.browser_process else "",
+                    "chrome",
+                    "edge",
+                    "firefox",
+                    "youtube",
+                ]
+                res_win = await self.run_blocking_checked(
+                    self.platform.focus_matching_window,
+                    [c for c in browser_cands if c and not is_protected_dashboard_tab(c, "")],
+                    expected_generation=gen,
+                )
+                focused_title = str(res_win or "")
+
+            selected_tab: str | None = None
+            if callable(select_tab_fn) and match_candidates:
+                selected_tab = await self.run_blocking_checked(
+                    select_tab_fn,
+                    match_candidates,
+                    self.active_tab_context.hwnd,
+                    expected_generation=gen,
+                )
+
+            fg_title, fg_proc = await self.run_blocking_checked(
+                self.platform.get_active_window_info,
+                expected_generation=gen,
+            )
+            fg_is_browser = (fg_proc or "").lower() in BROWSER_PROCESS_NAMES or any(
+                b in (fg_title or "").lower() for b in ("chrome", "edge", "firefox", "brave")
+            )
+            fg_is_dashboard = is_protected_dashboard_tab(fg_title or focused_title, "")
+
+            can_reuse_in_place = bool(
+                selected_tab
+                or (
+                    self.active_tab_context.opened_by_agent
+                    and fg_is_browser
+                    and not fg_is_dashboard
+                )
+            )
+            if can_reuse_in_place and not is_protected_dashboard_tab(selected_tab or "", ""):
+                if callable(nav_inplace_fn):
+                    nav_ok = await self.run_blocking_checked(
+                        nav_inplace_fn,
+                        target_url,
+                        expected_generation=gen,
+                    )
+                else:
+                    await self.run_blocking_checked(
+                        self.platform.send_hotkey,
+                        ["ctrl", "l"],
+                        expected_generation=gen,
+                    )
+                    await self.run_blocking_checked(
+                        self.platform.type_chunk,
+                        target_url,
+                        expected_generation=gen,
+                    )
+                    await self.run_blocking_checked(
+                        self.platform.press_enter,
+                        expected_generation=gen,
+                    )
+                    nav_ok = True
+                if nav_ok:
+                    tab_label = (selected_tab or fg_title or display_label).strip()
+                    get_hwnd_fn = getattr(self.platform, "get_active_window_hwnd", None)
+                    hwnd_val = (
+                        await self.run_blocking_checked(get_hwnd_fn, expected_generation=gen)
+                        if callable(get_hwnd_fn)
+                        else self.active_tab_context.hwnd
+                    )
+                    self.active_tab_context.update(
+                        hwnd=hwnd_val,
+                        browser_process=fg_proc or self.active_tab_context.browser_process,
+                        url=target_url,
+                        site=site,
+                        tab_title=display_label if is_protected_dashboard_tab(tab_label, "") else tab_label,
+                        entity=site.capitalize() if site else (target_domain or display_label),
+                        query=query,
+                        opened_by_agent=True,
+                    )
+                    tab_action = f"Reused existing tab: {self.active_tab_context.last_tab_title or display_label}"
+                    logger.info(tab_action)
+                    return {
+                        "mode": "uia_in_place",
+                        "url": target_url,
+                        "title": self.active_tab_context.last_tab_title or display_label,
+                        "tab_title": self.active_tab_context.last_tab_title or display_label,
+                        "hwnd": self.active_tab_context.hwnd,
+                        "browser_process": self.active_tab_context.browser_process,
+                        "reused_tab": True,
+                        "tab_action": tab_action,
+                        "active_tab_context": self.active_tab_context.to_dict(),
+                    }
+
+        # 3. Initial open (or explicit new_tab / user closed previous tab)
+        opened = await self.run_blocking_checked(
+            self.platform.open_url_default_browser,
+            target_url,
+            expected_generation=gen,
+        )
+        fg_title, fg_proc = await self.run_blocking_checked(
+            self.platform.get_active_window_info,
+            expected_generation=gen,
+        )
+        get_hwnd_fn = getattr(self.platform, "get_active_window_hwnd", None)
+        hwnd_val = (
+            await self.run_blocking_checked(get_hwnd_fn, expected_generation=gen)
+            if callable(get_hwnd_fn)
+            else None
+        )
+        initial_title = (
+            display_label
+            if not fg_title or is_protected_dashboard_tab(fg_title, "")
+            else fg_title
+        )
+        self.active_tab_context.update(
+            hwnd=hwnd_val,
+            browser_process=fg_proc or "",
+            url=target_url,
+            site=site,
+            tab_title=initial_title,
+            entity=site.capitalize() if site else (target_domain or display_label),
+            query=query,
+            opened_by_agent=True,
+        )
+        tab_action = (
+            f"Opened new tab: {initial_title}"
+            if not reuse_active_tab
+            else f"Opened initial agent tab: {initial_title}"
+        )
+        logger.info(tab_action)
+        return {
+            "mode": "os_browser_initial",
+            "url": target_url,
+            "opened": opened,
+            "title": initial_title,
+            "tab_title": initial_title,
+            "hwnd": hwnd_val,
+            "browser_process": fg_proc or "",
+            "reused_tab": False,
+            "tab_action": tab_action,
+            "active_tab_context": self.active_tab_context.to_dict(),
+        }
+
     async def browser_task(
         self,
         action: str = "navigate",
@@ -717,7 +1166,8 @@ class UniversalExecutor(BaseExecutor):
         site: str | None = None,
         target_description: str | None = None,
         text: str | None = None,
-        new_tab: bool = True,
+        new_tab: bool = False,
+        reuse_active_tab: bool | None = None,
         enter_after: bool = False,
         *,
         emit: EmitCallback | None = None,
@@ -742,34 +1192,19 @@ class UniversalExecutor(BaseExecutor):
                 emit=emit,
             )
 
-        # Navigation & search tasks work with CDP or seamlessly fall back to webbrowser.open()
+        effective_reuse = (not new_tab) if reuse_active_tab is None else bool(reuse_active_tab)
+
+        # Route all navigation & search tasks through the shared single-tab helper
         if action in {"navigate", "search", "open_url"} or (url or query or site):
             normalized_site = normalize_stt_text(site) if site else None
             target_url = build_navigation_url(url=url, query=query, site=normalized_site)
-            browser = await self._try_connect_cdp()
-            if browser is not None:
-                try:
-                    contexts = browser.contexts
-                    ctx = contexts[0] if contexts else await browser.new_context()
-                    page = await ctx.new_page() if (new_tab or not ctx.pages) else ctx.pages[-1]
-                    self._active_page = page
-                    await page.bring_to_front()
-                    await page.goto(target_url, wait_until="domcontentloaded")
-                    self.check_abort(gen)
-                    return {
-                        "mode": "cdp",
-                        "url": page.url,
-                        "title": await page.title(),
-                    }
-                except Exception as exc:
-                    logger.debug("CDP navigation failed, falling back to OS browser: %s", exc)
-
-            opened = await self.run_blocking_checked(
-                self.platform.open_url_default_browser,
+            return await self.navigate_single_tab(
                 target_url,
-                expected_generation=gen,
+                site=normalized_site,
+                query=query,
+                reuse_active_tab=effective_reuse,
+                gen=gen,
             )
-            return {"mode": "os_browser_fallback", "url": target_url, "opened": opened}
 
         # Tab & Scroll controls via CDP or universal keyboard shortcuts
         browser = await self._try_connect_cdp()
@@ -823,26 +1258,72 @@ class UniversalExecutor(BaseExecutor):
         if action == "play_first_video":
             browser = await self._try_connect_cdp()
             if browser is not None and browser.contexts and browser.contexts[0].pages:
-                page = self._active_page or browser.contexts[0].pages[-1]
-                video_link = page.locator("a#video-title, ytd-video-renderer a#thumbnail").first
-                if await video_link.count() > 0:
-                    await video_link.click()
-                    return {"mode": "cdp", "action": "play_first_video"}
-            # Fallback: focus browser and press Tab/Enter or click matching UIA link
-            await self.sleep_checked(0.6, expected_generation=gen)
+                page = await self._find_reusable_cdp_page(
+                    browser.contexts[0],
+                    self.active_tab_context.last_url or "https://www.youtube.com",
+                )
+                if page is not None:
+                    self._active_page = page
+                    await page.bring_to_front()
+                    video_link = page.locator("a#video-title, ytd-video-renderer a#thumbnail").first
+                    if await video_link.count() > 0:
+                        await video_link.click()
+                        p_url = str(getattr(page, "url", "") or self.active_tab_context.last_url)
+                        p_title = str(await page.title()) if hasattr(page, "title") else "YouTube"
+                        self.active_tab_context.update(url=p_url, tab_title=p_title, opened_by_agent=True)
+                        return {
+                            "mode": "cdp",
+                            "action": "play_first_video",
+                            "url": p_url,
+                            "tab_title": p_title,
+                            "reused_tab": True,
+                            "tab_action": f"Reused existing tab: {p_title}",
+                            "active_tab_context": self.active_tab_context.to_dict(),
+                        }
+            # Fallback: focus existing non-dashboard browser tab and click matching UIA video link
+            select_tab_fn = getattr(self.platform, "select_browser_tab", None)
+            if callable(select_tab_fn):
+                await self.run_blocking_checked(
+                    select_tab_fn,
+                    [self.active_tab_context.last_tab_title, "youtube"],
+                    self.active_tab_context.hwnd,
+                    expected_generation=gen,
+                )
+            await self.sleep_checked(0.4, expected_generation=gen)
             try:
-                return await self.desktop_interact(
+                res_click = await self.desktop_interact(
                     action="click",
                     target_description=target_description or "video",
                     skip_permission=True,
                 )
+                fg_title, _ = await self.run_blocking_checked(
+                    self.platform.get_active_window_info,
+                    expected_generation=gen,
+                )
+                title_label = fg_title if fg_title and not is_protected_dashboard_tab(fg_title, "") else (self.active_tab_context.last_tab_title or "YouTube")
+                self.active_tab_context.update(tab_title=title_label, opened_by_agent=True)
+                return {
+                    **res_click,
+                    "reused_tab": True,
+                    "tab_title": title_label,
+                    "tab_action": f"Reused existing tab: {title_label}",
+                    "active_tab_context": self.active_tab_context.to_dict(),
+                }
             except Exception:
                 await self.run_blocking_checked(
                     self.platform.send_hotkey,
                     ["enter"],
                     expected_generation=gen,
                 )
-                return {"mode": "keyboard_fallback", "action": "play_first_video"}
+                title_label = self.active_tab_context.last_tab_title or "YouTube"
+                return {
+                    "mode": "keyboard_fallback",
+                    "action": "play_first_video",
+                    "reused_tab": True,
+                    "tab_title": title_label,
+                    "tab_action": f"Reused existing tab: {title_label}",
+                    "active_tab_context": self.active_tab_context.to_dict(),
+                }
 
         if action in {"click", "type", "focus"} and target_description:
             return await self.desktop_interact(
@@ -1148,45 +1629,31 @@ class UniversalExecutor(BaseExecutor):
             )
 
         compose_url = build_gmail_compose_url(to=to, subject=subject, body=body)
-        browser = await self._try_connect_cdp()
+        nav = await self.navigate_single_tab(
+            compose_url,
+            site="gmail",
+            query=subject,
+            reuse_active_tab=True,
+            gen=gen,
+        )
+        mode = str(nav.get("mode") or "os_browser_initial")
         sent = False
-        mode = "os_browser_fallback"
-
-        if browser is not None:
-            try:
-                contexts = browser.contexts
-                ctx = contexts[0] if contexts else await browser.new_context()
-                page = await ctx.new_page()
-                self._active_page = page
-                await page.bring_to_front()
-                await page.goto(compose_url, wait_until="domcontentloaded")
-                self.check_abort(gen)
-                mode = "cdp"
-                if send_immediately:
-                    send_btn = page.get_by_role("button", name="Send").first
-                    if await send_btn.count() > 0:
-                        await send_btn.click()
-                        sent = True
-            except Exception as exc:
-                logger.debug("CDP compose_email fell back to OS browser: %s", exc)
-                mode = "os_browser_fallback"
-
-        if mode == "os_browser_fallback":
+        if mode == "cdp" and send_immediately and self._active_page is not None:
+            send_btn = self._active_page.get_by_role("button", name="Send").first
+            if await send_btn.count() > 0:
+                await send_btn.click()
+                sent = True
+        elif send_immediately:
+            await self.sleep_checked(1.2, expected_generation=gen)
             await self.run_blocking_checked(
-                self.platform.open_url_default_browser,
-                compose_url,
+                self.platform.send_hotkey,
+                ["ctrl", "enter"],
                 expected_generation=gen,
             )
-            if send_immediately:
-                await self.sleep_checked(1.2, expected_generation=gen)
-                await self.run_blocking_checked(
-                    self.platform.send_hotkey,
-                    ["ctrl", "enter"],
-                    expected_generation=gen,
-                )
-                sent = True
+            sent = True
 
         return {
+            **nav,
             "mode": mode,
             "to": to,
             "subject": subject,

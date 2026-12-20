@@ -270,7 +270,11 @@ class ToolDispatcher:
                     id=call.id,
                     name=call.name,
                     success=True,
-                    message=call.description or f"{call.name} completed",
+                    message=(
+                        str(data["tab_action"])
+                        if isinstance(data, dict) and data.get("tab_action")
+                        else (call.description or f"{call.name} completed")
+                    ),
                     data=data,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                     step_index=step_index,
@@ -457,6 +461,12 @@ class ToolDispatcher:
             )
 
         if name == "browser_task":
+            explicit_new_tab = bool(args.get("new_tab", False))
+            reuse_flag = (
+                bool(args["reuse_active_tab"])
+                if "reuse_active_tab" in args and args["reuse_active_tab"] is not None
+                else (not explicit_new_tab)
+            )
             return await self.executor.browser_task(
                 action=str(args.get("action") or "navigate"),
                 url=args.get("url"),
@@ -464,7 +474,8 @@ class ToolDispatcher:
                 site=args.get("site"),
                 target_description=args.get("target_description"),
                 text=args.get("text"),
-                new_tab=bool(args.get("new_tab", True)),
+                new_tab=not reuse_flag,
+                reuse_active_tab=reuse_flag,
                 enter_after=bool(args.get("enter_after", False)),
                 emit=emit,
                 skip_permission=True,
