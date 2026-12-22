@@ -62,7 +62,10 @@ class ToolDispatcher:
         self.execution_log: list[dict[str, Any]] = []
         self.vision_runner: Any = None
         self.agent_loop_runner: Any = build_runtime_agent_loop_runner(self.executor)
-        self.supervisor = Supervisor(agent_loop_runner=self.agent_loop_runner)
+        self.supervisor = Supervisor(
+            executor=self.executor,
+            agent_loop_runner=self.agent_loop_runner,
+        )
         self._last_user_utterance: str = ""
 
     def set_last_user_utterance(self, text: str) -> None:

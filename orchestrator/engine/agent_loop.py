@@ -922,13 +922,18 @@ def extract_storage_variant(text: str) -> str:
 
 
 def extract_flipkart_query(goal: str) -> str:
-    cleaned = str(goal or "").strip()
+    from orchestrator.packs.browser_pack.pack import extract_clean_search_query
+
+    cleaned = extract_clean_search_query(goal, site="flipkart")
+    if cleaned:
+        return cleaned
+    fallback = str(goal or "").strip()
     for _ in range(4):
-        prev = cleaned
-        cleaned = _FLIPKART_QUERY_CLEAN_RE.sub(" ", cleaned).strip(" ,.")
-        if cleaned == prev:
+        prev = fallback
+        fallback = _FLIPKART_QUERY_CLEAN_RE.sub(" ", fallback).strip(" ,.")
+        if fallback == prev:
             break
-    return re.sub(r"\s+", " ", cleaned).strip()
+    return re.sub(r"\s+", " ", fallback).strip()
 
 
 def _parse_flipkart_raw_cards(raw_cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1174,12 +1179,14 @@ async def run_flipkart_cart_flow(
         nav_res = await executor.safe_navigate_tab(search_url, site="flipkart", query=query, reuse_active_tab=True)
         pinned.url = str(nav_res.get("verified_url") or search_url)
         pinned.title = str(nav_res.get("verified_title") or pinned.title)
+    from orchestrator.packs.browser_pack.cdp_discovery import CDP_HELP_HINT
+
     return AgentLoopResult(
         ok=False,
         status="partial",
         summary=(
             f"Opened Flipkart search directly ({search_url}) in {b_name} — "
-            "CDP/Playwright DOM access is needed to inspect variants and verify 'Go to cart' automatically."
+            f"CDP/Playwright DOM access is needed to inspect variants and verify 'Go to cart' automatically. {CDP_HELP_HINT}"
         ),
         steps_taken=2,
         pinned_target=pinned.to_dict(),

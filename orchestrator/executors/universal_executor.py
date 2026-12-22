@@ -1984,13 +1984,19 @@ class UniversalExecutor(BaseExecutor):
                     return self._browser
             except Exception:
                 self._browser = None
+        from orchestrator.packs.browser_pack.cdp_discovery import discover_cdp_endpoint
+
+        endpoint = discover_cdp_endpoint(self.cdp_endpoint, timeout_s=1.0)
+        if not endpoint:
+            logger.debug("No reachable CDP endpoint (fast probe <=1.0s); using OS browser fallback")
+            return None
         try:
             from playwright.async_api import async_playwright
 
             if self._playwright is None:
                 self._playwright = await async_playwright().start()
             self._browser = await self._playwright.chromium.connect_over_cdp(
-                self.cdp_endpoint,
+                endpoint,
                 timeout=1200,
             )
             return self._browser

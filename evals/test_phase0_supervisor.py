@@ -118,7 +118,9 @@ async def test_01_runtime_attachment_and_startup_log(caplog: pytest.LogCaptureFi
     assert startup_logs, "Expected Supervisor startup attachment log line"
     assert "run_agent_loop attached: True" in startup_logs[0]
     assert "observation=" in startup_logs[0]
-    assert "packs=['browser_loop']" in startup_logs[0]
+    assert "browser_pack" in startup_logs[0]
+    assert "office_os_pack" in startup_logs[0]
+    assert "code_sandbox_pack" in startup_logs[0]
 
     res = await dispatcher.execute_tool(
         ToolCallRequest(id="s1", name="run_agent_loop", args={"goal": "open flipkart and add iphone 17 to cart"})
