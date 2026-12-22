@@ -19,6 +19,10 @@ from orchestrator.adapters.clipboard_utils import (
     copy_files_to_clipboard_hdrop,
     paste_text_atomic_via_clipboard,
 )
+from orchestrator.security.foreground_guard import (
+    assert_safe_keyboard_target,
+    is_omnibox_hotkey,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -191,8 +195,33 @@ def is_composer_like_label(name: str, aria_label: str = "", role: str = "") -> b
 class SocialMessagingAdapter:
     """Executes messaging & media-sharing workflows across WhatsApp, Instagram, Facebook, and X."""
 
-    def __init__(self, platform_adapter: Any = None) -> None:
+    def __init__(
+        self,
+        platform_adapter: Any = None,
+        *,
+        extra_protected_hosts: set[str] | None = None,
+    ) -> None:
         self.platform_adapter = platform_adapter
+        self.extra_protected_hosts = extra_protected_hosts
+
+    def _guard_keyboard(self, plat: SocialPlatform) -> tuple[bool, dict[str, Any]]:
+        """Fail-closed foreground target check immediately before any hotkey/paste/Enter."""
+        allowed, reason, _snap = assert_safe_keyboard_target(
+            expected_app=plat,
+            expected_domains={PLATFORM_DOMAINS[plat]},
+            extra_protected_hosts=self.extra_protected_hosts,
+            platform_adapter=self.platform_adapter,
+        )
+        if allowed:
+            return True, {}
+        return False, {
+            "ok": False,
+            "status": "blocked",
+            "verified": False,
+            "browser_or_app": plat.capitalize(),
+            "tab_decision": "blocked",
+            "detail": reason,
+        }
 
     async def execute(
         self,
@@ -415,6 +444,11 @@ class SocialMessagingAdapter:
                 adapter.open_url_default_browser(wa_uri)
                 time.sleep(0.35)
         else:
+            # FAIL-CLOSED GUARD: verify target app/tab holds foreground BEFORE any hotkey/paste/Enter!
+            ok_guard, blocked_res = self._guard_keyboard(plat)
+            if not ok_guard:
+                return blocked_res
+
             # Find generic search input via UIA substring (never hardcoded legacy UWP name!)
             found_search = False
             if hasattr(adapter, "capture_ui_tree"):
@@ -425,12 +459,23 @@ class SocialMessagingAdapter:
                             found_search = bool(adapter.click_ui_node(node))
                         break
             if not found_search and hasattr(adapter, "send_hotkey"):
-                # Keyboard-driven search works inside WhatsApp WebView2 (Ctrl+Alt+/ or Ctrl+F)
-                adapter.send_hotkey(["ctrl", "f"])
+                # Never allow browser omnibox shortcuts (Ctrl+K/E/L, Alt+D, F6) inside messaging flows!
+                search_hotkey = ["ctrl", "f"]
+                if not is_omnibox_hotkey(search_hotkey):
+                    ok_guard, blocked_res = self._guard_keyboard(plat)
+                    if not ok_guard:
+                        return blocked_res
+                    adapter.send_hotkey(search_hotkey)
             if hasattr(adapter, "send_hotkey"):
+                ok_guard, blocked_res = self._guard_keyboard(plat)
+                if not ok_guard:
+                    return blocked_res
                 paste_text_atomic_via_clipboard(recipient, adapter.send_hotkey)
                 time.sleep(0.3)
                 if hasattr(adapter, "press_enter"):
+                    ok_guard, blocked_res = self._guard_keyboard(plat)
+                    if not ok_guard:
+                        return blocked_res
                     adapter.press_enter()
                 time.sleep(0.3)
 
@@ -480,11 +525,17 @@ class SocialMessagingAdapter:
                     "clipboard_cmd": clipboard_cmd,
                 }
             if hasattr(adapter, "send_hotkey"):
+                ok_guard, blocked_res = self._guard_keyboard(plat)
+                if not ok_guard:
+                    return blocked_res
                 adapter.send_hotkey(["ctrl", "v"])
                 time.sleep(0.8)
 
         # 4. Atomic Unicode clipboard paste for text/caption
         if text and hasattr(adapter, "send_hotkey"):
+            ok_guard, blocked_res = self._guard_keyboard(plat)
+            if not ok_guard:
+                return blocked_res
             paste_text_atomic_via_clipboard(text, adapter.send_hotkey)
 
         # 5. Tier 2 Safety Guardrail: stage & await confirmation before pressing Send!
@@ -503,6 +554,9 @@ class SocialMessagingAdapter:
                 "clipboard_cmd": clipboard_cmd,
             }
 
+        ok_guard, blocked_res = self._guard_keyboard(plat)
+        if not ok_guard:
+            return blocked_res
         if hasattr(adapter, "press_enter"):
             adapter.press_enter()
         return {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import logging
 import os
@@ -3625,6 +3626,7 @@ class UniversalExecutor(BaseExecutor):
         *,
         emit: EmitCallback | None = None,
         skip_permission: bool = False,
+        focus_timeout_s: float = 5.0,
     ) -> dict[str, Any]:
         """Stage or send messages/files/images across WhatsApp (WebView2/Web), Instagram, Facebook, and X."""
         plat = normalize_social_platform(platform)
@@ -3648,13 +3650,29 @@ class UniversalExecutor(BaseExecutor):
             )
 
         # Native-app-first resolution (e.g., WhatsApp Desktop WebView2 or installed IG/FB/X PWA)
+        # Never blindly open a browser URL or press keys if target app/tab cannot be verified!
         cdp_page = None
         dom = PLATFORM_DOMAINS[plat]
         if plat == "whatsapp":
-            try:
-                await self.launch_or_focus_app("whatsapp", skip_permission=True)
-            except Exception:
-                await self.safe_navigate_tab(PLATFORM_URLS[plat], site=dom, focus_only_if_found=True, gen=gen)
+            focused = await self.run_blocking_checked(
+                self.platform.focus_matching_window,
+                ["whatsapp", "WhatsApp"],
+                expected_generation=gen,
+            )
+            if not focused:
+                entry = self.app_indexer.resolve("whatsapp") if self.app_indexer is not None else None
+                if entry is not None and entry.launch_kind != "url":
+                    await self.run_blocking_checked(
+                        self.platform.launch_entry,
+                        entry,
+                        expected_generation=gen,
+                    )
+                else:
+                    existing = await self.find_existing_site_tab(dom)
+                    if existing is not None:
+                        await self._focus_discovered_tab(existing, target_domain=dom, gen=gen)
+                        if existing.get("source") == "cdp":
+                            cdp_page = existing.get("page")
         else:
             existing = await self.find_existing_site_tab(dom)
             if existing is not None:
@@ -3662,24 +3680,76 @@ class UniversalExecutor(BaseExecutor):
                 if existing.get("source") == "cdp":
                     cdp_page = existing.get("page")
             else:
-                try:
-                    await self.launch_or_focus_app(plat, skip_permission=True)
-                except Exception:
-                    nav = await self.safe_navigate_tab(PLATFORM_URLS[plat], site=dom, focus_only_if_found=True, gen=gen)
-                    if nav.get("mode") in {"cdp", "cdp_new_tab"}:
-                        cdp_page = self._active_page
+                entry = self.app_indexer.resolve(plat) if self.app_indexer is not None else None
+                if entry is not None and entry.launch_kind != "url":
+                    await self.run_blocking_checked(
+                        self.platform.launch_entry,
+                        entry,
+                        expected_generation=gen,
+                    )
 
-        adapter = SocialMessagingAdapter(platform_adapter=self.platform)
-        return await adapter.execute(
-            platform=plat,
-            action=action,  # type: ignore[arg-type]
-            recipient=recipient,
-            text=text,
-            file_path=file_path,
-            caption=caption,
-            confirmed=confirmed,
-            page=cdp_page,
+        # Wait up to ~5s for target app/tab to genuinely hold foreground focus (fail-closed!)
+        if cdp_page is None:
+            from orchestrator.security.foreground_guard import assert_safe_keyboard_target
+
+            deadline = time.monotonic() + max(0.0, float(focus_timeout_s))
+            last_guard_reason = f"'{plat}' did not gain foreground focus."
+            focused_ok = False
+            while True:
+                self.interrupt_bus.raise_if_aborted(gen)
+                allowed, reason, _snap = assert_safe_keyboard_target(
+                    expected_app=plat,
+                    expected_domains={dom},
+                    extra_protected_hosts=getattr(self, "extra_protected_hosts", None),
+                    platform_adapter=self.platform,
+                )
+                if allowed:
+                    focused_ok = True
+                    break
+                last_guard_reason = reason
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.15)
+            if not focused_ok:
+                return _standard_action_result(
+                    ok=False,
+                    status="blocked",
+                    browser_or_app=plat.capitalize(),
+                    tab_decision="blocked",
+                    detail=(
+                        f"Refused to type recipient '{recipient}' because {plat.capitalize()} "
+                        f"did not gain verified foreground focus within 5s ({last_guard_reason})."
+                    ),
+                    verified=False,
+                )
+
+        adapter = SocialMessagingAdapter(
+            platform_adapter=self.platform,
+            extra_protected_hosts=getattr(self, "extra_protected_hosts", None),
         )
+        try:
+            return await asyncio.wait_for(
+                adapter.execute(
+                    platform=plat,
+                    action=action,  # type: ignore[arg-type]
+                    recipient=recipient,
+                    text=text,
+                    file_path=file_path,
+                    caption=caption,
+                    confirmed=confirmed,
+                    page=cdp_page,
+                ),
+                timeout=15.0,
+            )
+        except asyncio.TimeoutError:
+            return _standard_action_result(
+                ok=False,
+                status="blocked",
+                browser_or_app=plat.capitalize(),
+                tab_decision="blocked",
+                detail=f"{plat.capitalize()} messaging action timed out after 15s (stopped safely without hanging).",
+                verified=False,
+            )
 
     async def write_document_text(
         self,
