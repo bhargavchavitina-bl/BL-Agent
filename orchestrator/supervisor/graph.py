@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from orchestrator.packs import BrowserPack, CodeSandboxPack, OfficeOSPack
-from orchestrator.packs.browser_pack.cdp_discovery import is_cdp_available
 from orchestrator.supervisor.artifact_bus import ArtifactBus
+from orchestrator.supervisor.env_caps import probe_local_capabilities
 from orchestrator.supervisor.envelope import TaskEnvelope
 from orchestrator.supervisor.job_queue import AsyncJobQueue
 from orchestrator.supervisor.router import CapabilityRouter
@@ -71,20 +71,28 @@ class Supervisor:
             self.office_os_pack.register(self.router)
             self.code_sandbox_pack.register(self.router)
 
-        self.cdp_detected = is_cdp_available(
-            getattr(executor, "cdp_endpoint", None) if executor is not None else None,
-            timeout_s=0.4,
+        self.capabilities = probe_local_capabilities(
+            cdp_endpoint=getattr(executor, "cdp_endpoint", None) if executor is not None else None,
+            cdp_timeout_s=0.4,
         )
+        self.cdp_detected = bool(self.capabilities.get("cdp_endpoint"))
 
         if log_startup:
             packs = self.router.list_packs()
             logger.info(
-                "[Supervisor] run_agent_loop attached: %s | observation=%s | cdp_detected=%s | packs=%s",
+                "[Supervisor] run_agent_loop attached: %s | os=%s | browser=%s | cdp=%s | playwright=%s | packs=%s",
                 self.agent_loop_runner is not None,
-                self.observation_backend,
+                self.capabilities.get("platform"),
+                self.capabilities.get("default_browser"),
                 self.cdp_detected,
+                bool(self.capabilities.get("has_playwright")),
                 packs,
             )
+
+    async def close(self) -> None:
+        """Close managed persistent browser session cleanly on shutdown."""
+        if hasattr(self.browser_pack, "managed_browser"):
+            await self.browser_pack.managed_browser.close()
 
     def attach_agent_loop_runner(self, runner: Callable[..., Awaitable[Any]] | None) -> None:
         """Keep the router, browser_pack, and runner attribute synchronized if updated after init."""

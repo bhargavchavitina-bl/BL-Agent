@@ -13,12 +13,11 @@ from orchestrator.adapters.document_writer import WriteMode, write_to_notepad, w
 from orchestrator.core.app_tab_registry import AppTabRegistry
 from orchestrator.core.target_resolver import resolve_target
 from orchestrator.supervisor.artifact_bus import ArtifactBus
+from orchestrator.supervisor.env_caps import format_install_hint
 from orchestrator.supervisor.envelope import TaskEnvelope
 from orchestrator.supervisor.router import CapabilityRouter
 
 logger = logging.getLogger(__name__)
-
-_PYTHON_INSTALL_HINT = r"C:\Python314\python.exe -m pip install"
 
 
 def _default_output_path(target_file: str | None, stem: str, suffix: str) -> Path:
@@ -29,13 +28,14 @@ def _default_output_path(target_file: str | None, stem: str, suffix: str) -> Pat
 
 
 def _missing_pkg_envelope(job_id: str, capability: str, pkg: str) -> TaskEnvelope:
+    hint = format_install_hint(pkg)
     return TaskEnvelope(
         job_id=job_id,
         capability=capability,
         status="blocked",
         verified=False,
-        error=f"Optional library '{pkg}' is not installed. Install with: {_PYTHON_INSTALL_HINT} {pkg}",
-        summary=f"Missing optional library '{pkg}' — install with: {_PYTHON_INSTALL_HINT} {pkg}",
+        error=f"Optional library '{pkg}' is not installed. Install with: {hint}",
+        summary=f"Missing optional library '{pkg}' — install with: {hint}",
     )
 
 
@@ -154,8 +154,17 @@ class OfficeOSPack:
         **_kwargs: Any,
     ) -> TaskEnvelope:
         act = str(action or "").strip().lower()
-        # Battery/system info via lazy WMI
+        # Battery/system info via lazy WMI (Windows only)
         if act in {"battery", "system_info"}:
+            if sys.platform != "win32":
+                return TaskEnvelope(
+                    job_id=job_id,
+                    capability="os.system_control",
+                    status="not_implemented",
+                    verified=False,
+                    error=f"WMI '{act}' query is only supported on Windows (current platform: {sys.platform}).",
+                    summary=f"'{act}' is not implemented on {sys.platform}.",
+                )
             try:
                 import wmi  # type: ignore[import-not-found]
 
@@ -197,6 +206,15 @@ class OfficeOSPack:
                 )
 
         if act == "brightness_set" and self.executor is None:
+            if sys.platform != "win32":
+                return TaskEnvelope(
+                    job_id=job_id,
+                    capability="os.system_control",
+                    status="not_implemented",
+                    verified=False,
+                    error=f"Brightness control is only supported on Windows (current platform: {sys.platform}).",
+                    summary=f"Brightness control is not implemented on {sys.platform}.",
+                )
             try:
                 import screen_brightness_control as sbc  # type: ignore[import-not-found]
 

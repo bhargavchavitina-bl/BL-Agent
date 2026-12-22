@@ -17,9 +17,13 @@ from orchestrator.core.workflow_memory import (
 from orchestrator.engine.agent_loop import build_runtime_agent_loop_runner
 from orchestrator.packs.browser_pack.cdp_discovery import (
     CDP_HELP_HINT,
+    ManagedBrowserSession,
     discover_cdp_endpoint,
+    discover_cdp_endpoint_detailed,
+    is_managed_browser_disabled,
 )
 from orchestrator.supervisor.artifact_bus import ArtifactBus
+from orchestrator.supervisor.env_caps import format_install_hint
 from orchestrator.supervisor.envelope import TaskEnvelope
 from orchestrator.supervisor.router import CapabilityRouter
 
@@ -33,8 +37,15 @@ _CLAUSE_SPLIT_RE = re.compile(
     r"\s*[,;]\s*(?=(?:click|select|choose|pick|tap|open|add|put|buy|order|play|pause|scroll|verify|check|press|type|enter|then|if\s+available)\b)",
     re.IGNORECASE,
 )
+_LEADING_SITE_NAMES = r"(?:flipkart|flipcart|fk|amazon|amzon|youtube|yt|myntra|meesho|swiggy|zomato|github|wikipedia)"
 _LEADING_ACTION_RE = re.compile(
-    r"^(?:please\s+)?(?:search\s+(?:for\s+)?|find\s+|look\s+up\s+|show\s+(?:me\s+)?|add\s+|put\s+|buy\s+|order\s+|play\s+|open\s+)",
+    rf"^(?:please\s+)?(?:"
+    rf"(?:open|go\s+to|visit|launch)\s+(?:the\s+)?{_LEADING_SITE_NAMES}\s+(?:and\s+)?|"
+    rf"(?:on|in)\s+(?:the\s+)?{_LEADING_SITE_NAMES}\s*[,:]?\s*|"
+    rf"{_LEADING_SITE_NAMES}\s*[,:]\s*|"
+    rf"search\s+(?:for\s+|on\s+{_LEADING_SITE_NAMES}\s+(?:for\s+)?)?|"
+    rf"find\s+|look\s+up\s+|show\s+(?:me\s+)?|add\s+|put\s+|buy\s+|order\s+|play\s+|open\s+"
+    rf")",
     re.IGNORECASE,
 )
 _TRAILING_CLAUSE_RES: tuple[re.Pattern[str], ...] = (
@@ -43,8 +54,8 @@ _TRAILING_CLAUSE_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\s+\bon\s+(?:this|the)\s+(?:page|tab|screen|site|website)\b.*$", re.IGNORECASE),
     re.compile(r"\s+\band\s+(?:click|select|choose|pick|add|put|buy|order|play|verify|open)\b.*$", re.IGNORECASE),
     re.compile(r"\s+\bif\s+available\b.*$", re.IGNORECASE),
-    re.compile(r"\s+(?:on|in|into|from|to)\s+(?:the\s+|my\s+)?(?:flipkart|flipcart|fk|amazon|amzon|youtube|yt|myntra|meesho|swiggy|zomato|github|wikipedia)(?:\s+(?:search\s+)?(?:page|site|tab|cart))?\s*$", re.IGNORECASE),
-    re.compile(r"\s+(?:to|into|in)\s+(?:the\s+|my\s+)?cart\s*$", re.IGNORECASE),
+    re.compile(rf"\s+(?:on|in|into|from|to)\s+(?:the\s+|my\s+)?{_LEADING_SITE_NAMES}(?:\s+(?:search\s+)?(?:page|site|tab|cart))?\s*$", re.IGNORECASE),
+    re.compile(rf"\s+(?:to|into|in)\s+(?:the\s+|my\s+)?(?:{_LEADING_SITE_NAMES}\s+)?cart\s*$", re.IGNORECASE),
     re.compile(r"\s+\b(?:variant|option|listing|product)\s*$", re.IGNORECASE),
 )
 
@@ -88,9 +99,11 @@ class BrowserPack:
         agent_loop_runner: Callable[..., Awaitable[Any]] | None = None,
         artifact_bus: ArtifactBus | None = None,
         app_tab_registry: AppTabRegistry | None = None,
+        managed_browser: ManagedBrowserSession | None = None,
     ) -> None:
         self.executor = executor
         self.artifact_bus = artifact_bus
+        self.managed_browser = managed_browser or ManagedBrowserSession()
         self.app_tab_registry = app_tab_registry or (
             getattr(executor, "app_tab_registry", None) if executor is not None else AppTabRegistry()
         )
@@ -389,19 +402,39 @@ class BrowserPack:
                 error="run_agent_loop is not attached in this Supervisor.",
                 summary="Multi-step browser loop is currently blocked (runner not attached).",
             )
-        # Fast pre-flight CDP discovery when caller explicitly requires DOM control
+        # Tier 1 -> Tier 2 -> Tier 3 DOM readiness when caller explicitly requires DOM control
         if cdp_required and self.executor is not None:
             explicit_ep = getattr(self.executor, "cdp_endpoint", None)
-            if not discover_cdp_endpoint(explicit_ep, timeout_s=1.0):
-                return TaskEnvelope(
-                    job_id=job_id,
-                    capability="browser.run_loop",
-                    status="blocked",
-                    verified=False,
-                    evidence={"cdp_detected": False},
-                    error=f"No reachable Chromium CDP endpoint. {CDP_HELP_HINT}",
-                    summary=f"Blocked: in-page DOM control requires CDP. {CDP_HELP_HINT}",
-                )
+            found_ep, reason = discover_cdp_endpoint_detailed(explicit_ep, timeout_s=1.0)
+            if not found_ep:
+                if is_managed_browser_disabled():
+                    return TaskEnvelope(
+                        job_id=job_id,
+                        capability="browser.run_loop",
+                        status="blocked",
+                        verified=False,
+                        evidence={"cdp_detected": False, "cdp_reason": reason, "managed_browser": "disabled"},
+                        error=f"No reachable CDP endpoint ({reason}) and DISABLE_MANAGED_BROWSER=true. {CDP_HELP_HINT}",
+                        summary=f"Blocked: CDP unavailable ({reason}) and managed browser is disabled. {CDP_HELP_HINT}",
+                    )
+                page, note = await self.managed_browser.ensure_page()
+                if page is None:
+                    hint = (
+                        f"Install with: {format_install_hint('playwright')}"
+                        if "not installed" in note.lower()
+                        else CDP_HELP_HINT
+                    )
+                    return TaskEnvelope(
+                        job_id=job_id,
+                        capability="browser.run_loop",
+                        status="blocked",
+                        verified=False,
+                        evidence={"cdp_detected": False, "cdp_reason": reason},
+                        error=f"{note} {hint}".strip(),
+                        summary=f"Blocked: browser DOM control unavailable ({note}).",
+                    )
+                # Managed persistent browser page is ready (Tier 2 zero-setup)
+                _kwargs["managed_note"] = note
 
         raw = await self.agent_loop_runner(
             goal,

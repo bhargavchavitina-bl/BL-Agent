@@ -499,7 +499,7 @@ async def test_09_office_writers_artifact_bus_missing_lib_and_word_com(tmp_path:
     monkeypatch.setattr(builtins, "__import__", real_import)
     assert env_missing.status == "blocked"
     assert env_missing.verified is False
-    assert r"C:\Python314\python.exe -m pip install openpyxl" in (env_missing.error or "")
+    assert f"{sys.executable} -m pip install openpyxl" in (env_missing.error or "")
 
     # Mock python-docx / openpyxl / pptx creation + ArtifactBus registration
     class _FakeDocx:
@@ -709,14 +709,15 @@ async def test_12_addendum_strict_query_extraction_and_cdp_discovery(
     found = discover_cdp_endpoint(
         None,
         user_data_dirs=[edge_dir],
-        probe_fn=lambda ep: ep == "http://127.0.0.1:9333",
+        probe_fn=lambda ep: ep == "ws://127.0.0.1:9333/devtools/browser/fake-id",
     )
-    assert found == "http://127.0.0.1:9333"
+    assert found == "ws://127.0.0.1:9333/devtools/browser/fake-id"
 
-    # When no CDP endpoint is reachable & cdp_required=True, return blocked fast with edge://inspect hint
+    # When no CDP endpoint is reachable, managed browser is disabled, & cdp_required=True:
+    monkeypatch.setenv("DISABLE_MANAGED_BROWSER", "true")
     monkeypatch.setattr(
-        "orchestrator.packs.browser_pack.pack.discover_cdp_endpoint",
-        lambda *_a, **_kw: None,
+        "orchestrator.packs.browser_pack.pack.discover_cdp_endpoint_detailed",
+        lambda *_a, **_kw: (None, "connection_refused"),
     )
     disp, _exec, _plat = _make_runtime(tmp_path)
     env_blocked = await disp.supervisor.dispatch(

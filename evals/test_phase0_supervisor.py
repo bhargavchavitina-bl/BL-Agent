@@ -117,7 +117,10 @@ async def test_01_runtime_attachment_and_startup_log(caplog: pytest.LogCaptureFi
     startup_logs = [rec.message for rec in caplog.records if "[Supervisor] run_agent_loop attached:" in rec.message]
     assert startup_logs, "Expected Supervisor startup attachment log line"
     assert "run_agent_loop attached: True" in startup_logs[0]
-    assert "observation=" in startup_logs[0]
+    assert "os=" in startup_logs[0]
+    assert "browser=" in startup_logs[0]
+    assert "cdp=" in startup_logs[0]
+    assert "playwright=" in startup_logs[0]
     assert "browser_pack" in startup_logs[0]
     assert "office_os_pack" in startup_logs[0]
     assert "code_sandbox_pack" in startup_logs[0]

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from orchestrator.supervisor.artifact_bus import ArtifactBus
+from orchestrator.supervisor.env_caps import get_workspace_dir
 from orchestrator.supervisor.envelope import TaskEnvelope
 from orchestrator.supervisor.router import CapabilityRouter
 from orchestrator.supervisor.verifier import Verifier
@@ -43,13 +44,7 @@ _APPROVAL_PATTERNS_PY_STR: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def default_workspace_dir() -> Path:
-    env_dir = os.environ.get("AGENT_WORKSPACE_DIR", "").strip()
-    if env_dir:
-        return Path(env_dir).expanduser()
-    local_app = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_app:
-        return Path(local_app) / "bl-agent" / "workspace"
-    return Path.home() / ".local" / "share" / "bl-agent" / "workspace"
+    return get_workspace_dir()
 
 
 def _is_sensitive_path(raw: str) -> bool:
