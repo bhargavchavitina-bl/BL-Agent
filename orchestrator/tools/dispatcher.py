@@ -27,6 +27,7 @@ from orchestrator.engine.agent_loop import build_runtime_agent_loop_runner
 from orchestrator.engine.four_layer_engine import choose_execution_layer
 from orchestrator.executors.base_executor import PermissionDeniedError
 from orchestrator.security.permission_gate import EmitCallback
+from orchestrator.supervisor import Supervisor, TaskEnvelope, Verifier
 
 if TYPE_CHECKING:
     from orchestrator.executors.universal_executor import UniversalExecutor
@@ -61,6 +62,7 @@ class ToolDispatcher:
         self.execution_log: list[dict[str, Any]] = []
         self.vision_runner: Any = None
         self.agent_loop_runner: Any = build_runtime_agent_loop_runner(self.executor)
+        self.supervisor = Supervisor(agent_loop_runner=self.agent_loop_runner)
         self._last_user_utterance: str = ""
 
     def set_last_user_utterance(self, text: str) -> None:
@@ -286,13 +288,33 @@ class ToolDispatcher:
                     or explicit_status in {
                         "blocked",
                         "not_found",
+                        "not_implemented",
                         "failed",
                         "partial",
                         "awaiting_confirmation",
+                        "awaiting_approval",
                         "awaiting_user",
+                        "cancelled",
                         "unverified",
                     }
                 )
+                step_verified = not is_honest_failure and bool(data_dict.get("verified", True))
+                if data_dict and not is_honest_failure:
+                    step_env = Verifier.verify_step(
+                        TaskEnvelope.from_legacy_result(call.name, data_dict, job_id=call.id or None)
+                    )
+                    if step_env.status != "success" or not step_env.verified:
+                        is_honest_failure = True
+                        step_verified = False
+                        data_dict = {
+                            **data_dict,
+                            "status": step_env.status,
+                            "verified": step_env.verified,
+                            "ok": False,
+                        }
+                        if step_env.error and not data_dict.get("detail"):
+                            data_dict["detail"] = step_env.error
+                        data = data_dict
                 step_msg = (
                     str(data_dict.get("detail") or data_dict.get("tab_action") or call.description or f"{call.name} completed")
                     if data_dict
@@ -309,7 +331,7 @@ class ToolDispatcher:
                     total_steps=total_steps,
                     workflow_id=workflow_id,
                     layer=used_layer,
-                    verified=not is_honest_failure and bool(data_dict.get("verified", True)),
+                    verified=step_verified,
                 )
             except PermissionDeniedError as exc:
                 res = ToolResult(
@@ -407,9 +429,26 @@ class ToolDispatcher:
                 emit=emit,
                 workflow_id=call.id or None,
             )
-            all_ok = len(step_results) == len(parsed.steps) and all(
-                r.success and r.verified is not False for r in step_results
-            )
+            child_envelopes: list[TaskEnvelope] = []
+            for r in step_results:
+                raw_child: dict[str, Any] = dict(r.data) if isinstance(r.data, dict) else {}
+                if r.aborted:
+                    raw_child["status"] = "cancelled"
+                    raw_child["ok"] = False
+                    raw_child["verified"] = False
+                elif r.denied:
+                    raw_child["status"] = "blocked"
+                    raw_child["ok"] = False
+                    raw_child["verified"] = False
+                else:
+                    raw_child.setdefault("ok", r.success)
+                    raw_child.setdefault("verified", bool(r.verified))
+                raw_child.setdefault("detail", r.message)
+                child_envelopes.append(
+                    Verifier.verify_step(TaskEnvelope.from_legacy_result(r.name, raw_child, job_id=r.id or None))
+                )
+            rollup = Verifier.rollup_workflow(child_envelopes)
+            all_ok = len(step_results) == len(parsed.steps) and rollup == "success"
             any_denied = any(r.denied for r in step_results)
             any_aborted = any(r.aborted for r in step_results)
             total_ms = sum(r.duration_ms for r in step_results)
@@ -425,8 +464,9 @@ class ToolDispatcher:
                 denied=any_denied,
                 aborted=any_aborted,
                 message=summary_msg,
-                data={"steps": [r.model_dump() for r in step_results]},
+                data={"status": rollup, "steps": [r.model_dump() for r in step_results]},
                 duration_ms=total_ms,
+                verified=all_ok,
             )
 
         wf_id = call.id or uuid.uuid4().hex[:10]
@@ -603,22 +643,46 @@ class ToolDispatcher:
 
         if name == "run_agent_loop":
             runner = getattr(self, "agent_loop_runner", None)
+            self.supervisor.attach_agent_loop_runner(runner)
             if runner is None:
                 return {
                     "ok": False,
                     "status": "blocked",
+                    "verified": False,
                     "browser_or_app": "Browser",
                     "tab_decision": "none",
                     "detail": "Multi-step agent loop runner is not attached in this runtime.",
                 }
-            loop_res = await runner(
-                str(args.get("goal") or ""),
+            env = await self.supervisor.dispatch(
+                "browser.run_loop",
+                job_id=call.id or None,
+                goal=str(args.get("goal") or ""),
                 user_reply=str(args.get("user_reply") or ""),
                 max_steps=args.get("max_steps"),
                 emit=emit,
                 workflow_id=call.id or None,
             )
-            return loop_res.to_dict() if hasattr(loop_res, "to_dict") else dict(loop_res)
+            ev = env.evidence or {}
+            out: dict[str, Any] = {
+                "ok": env.status == "success" and env.verified,
+                "status": env.status,
+                "verified": env.verified,
+                "job_id": env.job_id,
+                "capability": env.capability,
+                "evidence": dict(ev),
+                "artifacts": [dict(a) for a in env.artifacts],
+                "error": env.error,
+                "browser_or_app": str(ev.get("browser_or_app") or ev.get("browser_name") or "Browser"),
+                "tab_decision": str(ev.get("tab_decision") or "none"),
+                "verified_title": str(ev.get("verified_title") or ""),
+                "verified_url": str(ev.get("verified_url") or ""),
+                "detail": env.summary or env.error or "",
+                "summary": env.summary,
+            }
+            for extra_key in ("steps_taken", "extracted_options", "pending_state", "plan"):
+                if extra_key in ev:
+                    out[extra_key] = ev[extra_key]
+            return out
 
         if name == "run_vision_task":
             if self.vision_runner is None:
