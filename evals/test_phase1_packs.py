@@ -107,7 +107,17 @@ def _make_runtime(tmp_path: Path, windows: list[tuple[int, str, str]] | None = N
 async def test_01_router_maps_phase1_packs_and_keeps_phase2_3_unimplemented(tmp_path: Path) -> None:
     sup = Supervisor(workspace_dir=tmp_path / "ws", log_startup=False)
     packs = sup.router.list_packs()
-    assert packs == ["browser_pack", "code_sandbox_pack", "office_os_pack"]
+    assert packs == [
+        "browser_pack",
+        "code_sandbox_pack",
+        "comms_pack",
+        "mcp_pack",
+        "media_pack",
+        "office_os_pack",
+        "scheduler",
+        "supervisor",
+        "vision_fallback_pack",
+    ]
 
     for cap in (
         "browser.navigate",
@@ -125,13 +135,19 @@ async def test_01_router_maps_phase1_packs_and_keeps_phase2_3_unimplemented(tmp_
         "code.run_python",
         "code.run_powershell",
         "code.detect_wsl",
+        "comms.email_list",
+        "comms.send_message",
+        "media.edit_edl",
+        "media.probe",
+        "mcp.list_servers",
+        "vision.computer_use",
+        "scheduler.create",
+        "supervisor.telemetry_summary",
     ):
         assert sup.router.has_capability(cap), f"Missing capability: {cap}"
 
-    env_comms = await sup.dispatch("comms.send_message")
-    env_media = await sup.dispatch("media.edit_edl")
-    assert env_comms.status == "not_implemented"
-    assert env_media.status == "not_implemented"
+    env_unknown = await sup.dispatch("future.unbuilt_pack")
+    assert env_unknown.status == "not_implemented"
 
 
 # ---------------------------------------------------------------------------

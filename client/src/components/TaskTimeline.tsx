@@ -1,4 +1,5 @@
 import type { PermissionRequest, StepStatus, WorkflowGroup } from "../types/events";
+import { HudSupervisorPanels } from "./HudSupervisorPanels";
 
 export interface PlanStepView {
   index: number;
@@ -269,6 +270,7 @@ export function TaskTimeline({
       )}
 
       <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 10 }}>
+        <HudSupervisorPanels />
         {orphanPending && pendingPermission && onPermissionRespond && (
           <InlineApprovalCard request={pendingPermission} onRespond={onPermissionRespond} />
         )}

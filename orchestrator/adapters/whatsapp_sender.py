@@ -145,6 +145,16 @@ class WhatsAppDraftStore:
 _DRAFT_STORE = WhatsAppDraftStore()
 
 
+def get_pending_whatsapp_draft(session_id: str = "default") -> PendingWhatsAppDraft | None:
+    """Return the active non-expired staged WhatsApp draft for this session."""
+    return _DRAFT_STORE.get(session_id)
+
+
+def discard_pending_whatsapp_draft(session_id: str = "default") -> PendingWhatsAppDraft | None:
+    """Discard any staged WhatsApp draft for this session."""
+    return _DRAFT_STORE.pop(session_id)
+
+
 async def _insert_multiline_web(page: Any, composer: Any, text: str) -> None:
     """Insert multi-line text using Shift+Enter between lines (never bare Enter!)."""
     lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -538,87 +548,90 @@ async def send_whatsapp_desktop(
                 summary=reason,
             )
     elif not phone_digits:
-        # 3. Official WhatsApp Desktop Search shortcut: Ctrl + Alt + / (NEVER Ctrl+L/Alt+D/F6!)
-        search_combo = ["ctrl", "alt", "/"]
-        if is_omnibox_hotkey(search_combo):
-            raise RuntimeError("Omnibox shortcut refused in WhatsApp Desktop flow.")
-        ok, reason = _guard()
-        if not ok:
-            return TaskEnvelope(
-                job_id=job_id,
-                capability="comms.whatsapp.send",
-                status="blocked",
-                verified=False,
-                evidence={"platform": "whatsapp", "engine": "desktop_webview2"},
-                error=reason,
-                summary=reason,
-            )
-        if hasattr(platform_adapter, "send_hotkey"):
-            platform_adapter.send_hotkey(search_combo)
-        await asyncio.sleep(0.05)
-
-        ok, reason = _guard()
-        if not ok:
-            return TaskEnvelope(
-                job_id=job_id,
-                capability="comms.whatsapp.send",
-                status="blocked",
-                verified=False,
-                evidence={"platform": "whatsapp", "engine": "desktop_webview2"},
-                error=reason,
-                summary=reason,
-            )
-        if hasattr(platform_adapter, "send_hotkey"):
-            paster(recipient, platform_adapter.send_hotkey)
-
-        # Inspect UIA results/header if exposed by WebView2; never blindly Enter on unverified chat!
-        exposed_header = ""
-        if hasattr(platform_adapter, "capture_ui_tree"):
-            snap = platform_adapter.capture_ui_tree(max_nodes=80)
-            nodes = list(getattr(snap, "nodes", []) or [])
-            matches = [n for n in nodes if _norm_contact(recipient) in _norm_contact(getattr(n, "name", ""))]
-            if len(matches) > 1:
+        staged = store.get(session_id) if confirmed else None
+        already_staged = bool(staged and _norm_contact(staged.recipient) == _norm_contact(recipient))
+        if not already_staged:
+            # 3. Official WhatsApp Desktop Search shortcut: Ctrl + Alt + / (NEVER Ctrl+L/Alt+D/F6!)
+            search_combo = ["ctrl", "alt", "/"]
+            if is_omnibox_hotkey(search_combo):
+                raise RuntimeError("Omnibox shortcut refused in WhatsApp Desktop flow.")
+            ok, reason = _guard()
+            if not ok:
                 return TaskEnvelope(
                     job_id=job_id,
                     capability="comms.whatsapp.send",
-                    status="awaiting_user",
+                    status="blocked",
+                    verified=False,
+                    evidence={"platform": "whatsapp", "engine": "desktop_webview2"},
+                    error=reason,
+                    summary=reason,
+                )
+            if hasattr(platform_adapter, "send_hotkey"):
+                platform_adapter.send_hotkey(search_combo)
+            await asyncio.sleep(0.05)
+
+            ok, reason = _guard()
+            if not ok:
+                return TaskEnvelope(
+                    job_id=job_id,
+                    capability="comms.whatsapp.send",
+                    status="blocked",
+                    verified=False,
+                    evidence={"platform": "whatsapp", "engine": "desktop_webview2"},
+                    error=reason,
+                    summary=reason,
+                )
+            if hasattr(platform_adapter, "send_hotkey"):
+                paster(recipient, platform_adapter.send_hotkey)
+
+            # Inspect UIA results/header if exposed by WebView2; never blindly Enter on unverified chat!
+            exposed_header = ""
+            if hasattr(platform_adapter, "capture_ui_tree"):
+                snap = platform_adapter.capture_ui_tree(max_nodes=80)
+                nodes = list(getattr(snap, "nodes", []) or [])
+                matches = [n for n in nodes if _norm_contact(recipient) in _norm_contact(getattr(n, "name", ""))]
+                if len(matches) > 1:
+                    return TaskEnvelope(
+                        job_id=job_id,
+                        capability="comms.whatsapp.send",
+                        status="awaiting_user",
+                        verified=False,
+                        evidence={
+                            "platform": "whatsapp",
+                            "engine": "desktop_webview2",
+                            "candidates": [str(getattr(n, "name", "")) for n in matches[:5]],
+                        },
+                        summary=f"Multiple WhatsApp contacts match '{recipient}'. Please select the right chat.",
+                    )
+                if len(matches) == 1:
+                    exposed_header = str(getattr(matches[0], "name", "") or recipient)
+            if not exposed_header and not confirmed:
+                store.save(
+                    PendingWhatsAppDraft(
+                        session_id=session_id,
+                        recipient=recipient,
+                        recipient_verified=recipient,
+                        text=text,
+                        attachment_path=attachment_path,
+                        engine="desktop_webview2",
+                    )
+                )
+                return TaskEnvelope(
+                    job_id=job_id,
+                    capability="comms.whatsapp.send",
+                    status="awaiting_approval",
                     verified=False,
                     evidence={
                         "platform": "whatsapp",
                         "engine": "desktop_webview2",
-                        "candidates": [str(getattr(n, "name", "")) for n in matches[:5]],
+                        "recipient_verified": recipient,
+                        "message_preview": text,
                     },
-                    summary=f"Multiple WhatsApp contacts match '{recipient}'. Please select the right chat.",
+                    summary=(
+                        f"Opened WhatsApp Desktop and searched '{recipient}' — WebView2 didn't expose "
+                        "chat verification, so please confirm the open chat before sending."
+                    ),
                 )
-            if len(matches) == 1:
-                exposed_header = str(getattr(matches[0], "name", "") or recipient)
-        if not exposed_header and not confirmed:
-            store.save(
-                PendingWhatsAppDraft(
-                    session_id=session_id,
-                    recipient=recipient,
-                    recipient_verified=recipient,
-                    text=text,
-                    attachment_path=attachment_path,
-                    engine="desktop_webview2",
-                )
-            )
-            return TaskEnvelope(
-                job_id=job_id,
-                capability="comms.whatsapp.send",
-                status="awaiting_approval",
-                verified=False,
-                evidence={
-                    "platform": "whatsapp",
-                    "engine": "desktop_webview2",
-                    "recipient_verified": recipient,
-                    "message_preview": text,
-                },
-                summary=(
-                    f"Opened WhatsApp Desktop and searched '{recipient}' — WebView2 didn't expose "
-                    "chat verification, so please confirm the open chat before sending."
-                ),
-            )
 
     # 4. Attachment via CF_HDROP clipboard paste
     if attachment_path:

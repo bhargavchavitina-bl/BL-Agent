@@ -60,7 +60,7 @@ _SCROLL_RE = re.compile(
     re.IGNORECASE,
 )
 _TAB_RE = re.compile(
-    r"^(?:(?:please|can you)\s+)?(close|new|open\s+new|next|previous|prev)\s+tab$",
+    r"^(?:(?:please|can you)\s+)?(close|new|open\s+new|next|previous|prev)\s+(?:the\s+|this\s+|that\s+)?tab$",
     re.IGNORECASE,
 )
 _WINDOW_RE = re.compile(
@@ -402,6 +402,38 @@ def fallback_plan_from_text(
             )
         ]
 
+    # Two-step WhatsApp confirmation / cancel resume when a staged draft is waiting
+    from orchestrator.adapters.whatsapp_sender import (
+        discard_pending_whatsapp_draft,
+        get_pending_whatsapp_draft,
+    )
+
+    pending_wa = get_pending_whatsapp_draft()
+    if pending_wa is not None:
+        if re.fullmatch(
+            r"(?:yes|yeah|yep|yup|sure|ok|okay|confirm|go\s+ahead|send|send\s+it|send\s+the\s+message|yes\s*,?\s*send(?:\s+it|\s+the\s+message)?|please\s+send(?:\s+it|\s+the\s+message)?)",
+            low,
+        ):
+            return [
+                ToolCallRequest(
+                    id="social-whatsapp-confirm",
+                    name="social_message",
+                    app_name="WhatsApp",
+                    description=f"Send drafted WhatsApp message to {pending_wa.recipient}",
+                    args={
+                        "platform": "whatsapp",
+                        "action": "send_file" if pending_wa.attachment_path else "send_text",
+                        "recipient": pending_wa.recipient,
+                        "text": pending_wa.text,
+                        "file_path": pending_wa.attachment_path,
+                        "confirmed": True,
+                    },
+                )
+            ]
+        if re.fullmatch(r"(?:no|nope|cancel|don'?t\s+send|do\s+not\s+send|never\s*mind|abort)", low):
+            discard_pending_whatsapp_draft()
+            return []
+
     # Social messaging & file/image sharing ("send hi to Rahul on whatsapp", "send latest screenshot to Priya on instagram")
     m_social = re.match(
         r"^(?:send|message|dm|text)\s+(?:(latest\s+screenshot|last\s+screenshot|.+?)\s+)?to\s+(.+?)\s+on\s+(whatsapp|instagram|facebook|twitter|x)(?:\s+with\s+caption\s+(.+))?$",
@@ -492,7 +524,7 @@ def fallback_plan_from_text(
     # Named tab close: "close youtube tab", "close github tab", "close gmail tab"
     # MUST run before generic blind Ctrl+W so the agent locates & verifies the named tab first!
     m_close_site = re.match(
-        r"^(?:(?:please|can you)\s+)?close\s+(?:the\s+)?(youtube|yt|google|gmail|github|reddit|wikipedia|whatsapp|spotify|docs|drive)\s+tab$",
+        r"^(?:(?:please|can you)\s+)?close\s+(?:the\s+|this\s+|that\s+)?(youtube|yt|google|gmail|github|reddit|wikipedia|whatsapp|spotify|docs|drive|flipkart|flipcart|amazon|instagram|facebook|twitter|x|bing)\s+tab$",
         cleaned_no_tab,
         re.IGNORECASE,
     )

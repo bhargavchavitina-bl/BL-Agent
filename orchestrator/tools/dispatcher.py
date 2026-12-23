@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 import uuid
 from typing import TYPE_CHECKING, Any
@@ -27,12 +28,42 @@ from orchestrator.engine.agent_loop import build_runtime_agent_loop_runner
 from orchestrator.engine.four_layer_engine import choose_execution_layer
 from orchestrator.executors.base_executor import PermissionDeniedError
 from orchestrator.security.permission_gate import EmitCallback
-from orchestrator.supervisor import Supervisor, TaskEnvelope, Verifier
+from orchestrator.supervisor import (
+    CircuitBreaker,
+    DAGPlanner,
+    Supervisor,
+    TaskEnvelope,
+    Verifier,
+    is_retryable_capability,
+    should_use_dag_planner,
+)
+from orchestrator.supervisor.voice_bridge import format_reply
 
 if TYPE_CHECKING:
     from orchestrator.executors.universal_executor import UniversalExecutor
 
 logger = logging.getLogger(__name__)
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+_TOOL_CAPABILITY_MAP: dict[str, str] = {
+    "system_control": "os.system_control",
+    "launch_or_focus_app": "os.launch_app",
+    "browser_task": "browser.navigate",
+    "file_task": "os.file_op",
+    "social_message": "comms.send_message",
+    "compose_email": "comms.email_send",
+    "run_approved_script": "code.run_python",
+    "run_script": "code.run_python",
+    "run_agent_loop": "browser.run_loop",
+    "get_ui_tree": "os.get_ui_tree",
+}
 
 
 class ExecuteTaskSequenceParams(BaseModel):
@@ -66,7 +97,28 @@ class ToolDispatcher:
             executor=self.executor,
             agent_loop_runner=self.agent_loop_runner,
         )
+        self.dag_enabled: bool = _env_flag("SUPERVISOR_ENABLE_DAG", True)
+        self.recovery_enabled: bool = _env_flag("SUPERVISOR_ENABLE_RECOVERY", True)
+        self.circuit_breaker: CircuitBreaker = getattr(self.supervisor, "circuit_breaker", CircuitBreaker())
+        self.planner: DAGPlanner = getattr(
+            self.supervisor,
+            "planner",
+            DAGPlanner(
+                dispatch_fn=self.supervisor.dispatch,
+                artifact_bus=self.supervisor.artifact_bus,
+                job_queue=self.supervisor.job_queue,
+            ),
+        )
         self._last_user_utterance: str = ""
+
+    def format_spoken_summary(self, result: Any) -> str:
+        """Return a concise, truthful, secret-redacted spoken summary for any tool/envelope result."""
+        return format_reply(result)
+
+    def _refresh_runtime_flags(self) -> tuple[bool, bool]:
+        dag_on = _env_flag("SUPERVISOR_ENABLE_DAG", self.dag_enabled)
+        rec_on = _env_flag("SUPERVISOR_ENABLE_RECOVERY", self.recovery_enabled)
+        return dag_on, rec_on
 
     def set_last_user_utterance(self, text: str) -> None:
         cleaned = str(text or "").strip()
@@ -268,11 +320,43 @@ class ToolDispatcher:
                             assessment.reason or f"Step {step_index} ({call.name}) denied by user."
                         )
 
+                _dag_on, rec_on = self._refresh_runtime_flags()
+                cap_key = _TOOL_CAPABILITY_MAP.get(call.name, call.name)
+                used_fallback = False
                 try:
-                    data = await self._dispatch_atomic(call, emit=emit)
+                    if rec_on and self.circuit_breaker.is_open(cap_key):
+                        data = {
+                            "ok": False,
+                            "status": "blocked",
+                            "verified": False,
+                            "circuit_open": True,
+                            "detail": f"Temporarily paused '{call.name}' after repeated failures. Try again shortly.",
+                        }
+                    else:
+                        max_attempts = 2 if (rec_on and is_retryable_capability(cap_key)) else 1
+                        last_err: Exception | None = None
+                        data = None
+                        for attempt_idx in range(max_attempts):
+                            try:
+                                data = await self._dispatch_atomic(call, emit=emit)
+                                last_err = None
+                                if rec_on:
+                                    self.circuit_breaker.record_success(cap_key)
+                                break
+                            except (PermissionDeniedError, OperationAbortedError, asyncio.CancelledError):
+                                raise
+                            except Exception as exc:
+                                last_err = exc
+                                if rec_on:
+                                    self.circuit_breaker.record_failure(cap_key)
+                                if attempt_idx + 1 < max_attempts:
+                                    await asyncio.sleep(0.05 * (2 ** attempt_idx))
+                        if last_err is not None:
+                            raise last_err
                 except Exception as primary_exc:
                     if "Vision" in fallbacks and self.vision_runner is not None:
                         used_layer = "Vision"
+                        used_fallback = True
                         vis_res = await self.vision_runner(
                             call.description or f"{call.name}: {call.args}",
                             emit=emit,
@@ -280,9 +364,22 @@ class ToolDispatcher:
                         )
                         if not vis_res.success:
                             raise RuntimeError(vis_res.message) from primary_exc
-                        data = vis_res.data
+                        data = (
+                            {**vis_res.data, "used_fallback": True, "fallback_engine": "Vision"}
+                            if isinstance(vis_res.data, dict)
+                            else vis_res.data
+                        )
                     else:
                         raise
+                if used_fallback and hasattr(self.supervisor, "telemetry"):
+                    self.supervisor.telemetry.record(
+                        pack="vision_fallback_pack",
+                        capability=cap_key,
+                        status="success",
+                        verified=True,
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                        used_fallback=True,
+                    )
 
                 data_dict = data if isinstance(data, dict) else {}
                 explicit_status = str(data_dict.get("status") or "").strip().lower()
@@ -644,6 +741,54 @@ class ToolDispatcher:
                 raise RuntimeError(res.stderr or f"Script failed (code={res.returncode})")
             return res.to_dict()
 
+        if name == "plan.resume":
+            env = await self.planner.resume_pending(
+                session_id=str(args.get("session_id") or "default"),
+                plan_id=str(args.get("plan_id") or ""),
+                step_id=str(args.get("step_id") or ""),
+                decision=str(args.get("decision") or "approve"),
+            )
+            return {
+                "ok": env.status == "success" and env.verified,
+                "status": env.status,
+                "verified": env.verified,
+                "job_id": env.job_id,
+                "capability": env.capability,
+                "evidence": dict(env.evidence or {}),
+                "detail": env.summary or env.error or "",
+                "summary": env.summary,
+            }
+
+        if name == "plan.patch_step":
+            patched = self.planner.patch_step(
+                session_id=str(args.get("session_id") or "default"),
+                plan_id=str(args.get("plan_id") or ""),
+                step_id=str(args.get("step_id") or ""),
+                param_updates=dict(args.get("param_updates") or {}),
+            )
+            if patched is None:
+                return {"ok": False, "status": "not_found", "verified": False, "detail": "Plan or step not found."}
+            return {
+                "ok": True,
+                "status": patched.status,
+                "verified": False,
+                "step": patched.to_dict(),
+                "detail": patched.reason or f"Updated step '{patched.step_id}'.",
+            }
+
+        if name == "plan.cancel_remaining":
+            count = self.planner.cancel_remaining(
+                session_id=str(args.get("session_id") or "default"),
+                plan_id=str(args.get("plan_id") or ""),
+            )
+            return {
+                "ok": count > 0,
+                "status": "cancelled" if count > 0 else "not_found",
+                "verified": count > 0,
+                "cancelled_count": count,
+                "detail": f"Cancelled {count} remaining step(s)." if count > 0 else "No pending steps to cancel.",
+            }
+
         if name == "run_agent_loop":
             runner = getattr(self, "agent_loop_runner", None)
             self.supervisor.attach_agent_loop_runner(runner)
@@ -656,10 +801,52 @@ class ToolDispatcher:
                     "tab_decision": "none",
                     "detail": "Multi-step agent loop runner is not attached in this runtime.",
                 }
+            goal_text = str(args.get("goal") or "")
+            dag_on, _rec_on = self._refresh_runtime_flags()
+            if dag_on and should_use_dag_planner(goal_text):
+                plan = self.planner.plan_sync(
+                    goal_text,
+                    session_id=str(args.get("session_id") or "default"),
+                )
+                # Forward explicit user_reply / max_steps onto cohesive loop step when present
+                if plan.steps and plan.steps[0].capability == "browser.run_loop":
+                    if args.get("user_reply"):
+                        plan.steps[0].params["user_reply"] = str(args.get("user_reply"))
+                    if args.get("max_steps") is not None:
+                        plan.steps[0].params["max_steps"] = args.get("max_steps")
+                    if emit is not None:
+                        plan.steps[0].params["emit"] = emit
+                    if call.id:
+                        plan.steps[0].params["workflow_id"] = call.id
+                executed = await self.planner.execute_plan(plan)
+                last_env = next((s.envelope for s in reversed(executed.steps) if s.envelope is not None), None)
+                if last_env is not None:
+                    ev = last_env.evidence or {}
+                    out = {
+                        "ok": executed.status == "success" and last_env.verified,
+                        "status": executed.status,
+                        "verified": last_env.verified,
+                        "job_id": last_env.job_id,
+                        "capability": last_env.capability,
+                        "plan_id": executed.plan_id,
+                        "evidence": dict(ev),
+                        "artifacts": [dict(a) for a in last_env.artifacts],
+                        "error": last_env.error,
+                        "browser_or_app": str(ev.get("browser_or_app") or ev.get("browser_name") or "Browser"),
+                        "tab_decision": str(ev.get("tab_decision") or "none"),
+                        "verified_title": str(ev.get("verified_title") or ""),
+                        "verified_url": str(ev.get("verified_url") or ""),
+                        "detail": last_env.summary or last_env.error or "",
+                        "summary": last_env.summary,
+                    }
+                    for extra_key in ("steps_taken", "extracted_options", "pending_state", "plan"):
+                        if extra_key in ev:
+                            out[extra_key] = ev[extra_key]
+                    return out
             env = await self.supervisor.dispatch(
                 "browser.run_loop",
                 job_id=call.id or None,
-                goal=str(args.get("goal") or ""),
+                goal=goal_text,
                 user_reply=str(args.get("user_reply") or ""),
                 max_steps=args.get("max_steps"),
                 emit=emit,

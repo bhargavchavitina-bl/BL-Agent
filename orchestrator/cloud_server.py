@@ -2386,6 +2386,12 @@ def create_cloud_app(settings: Settings | None = None) -> FastAPI:
         async def serve_spa() -> FileResponse:
             return FileResponse(str(client_dist / "index.html"))
 
+    from orchestrator.supervisor import Supervisor
+    from orchestrator.supervisor.hud_routes import create_hud_router
+
+    app.state.supervisor = Supervisor(log_startup=False)
+    app.include_router(create_hud_router(app.state.supervisor))
+
     return app
 
 

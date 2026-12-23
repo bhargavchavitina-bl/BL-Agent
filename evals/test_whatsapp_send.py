@@ -381,3 +381,67 @@ async def test_07_qr_login_detection_and_portability(monkeypatch: pytest.MonkeyP
     src = (repo_root / "orchestrator" / "adapters" / "whatsapp_sender.py").read_text(encoding="utf-8")
     for pat in (r"C:\\Users\\", r"\bbharg\b", r"C:\\Python314"):
         assert not re.search(pat, src, re.IGNORECASE), f"Hardcoded path matched: {pat}"
+
+
+# ---------------------------------------------------------------------------
+# 8. Confirm-resume ('send it' / 'yes' / 'send the message') & 'close the tab'
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_08_confirm_resume_and_close_the_tab_routing() -> None:
+    from orchestrator.adapters.whatsapp_sender import (
+        PendingWhatsAppDraft,
+        _DRAFT_STORE,
+        discard_pending_whatsapp_draft,
+    )
+    from orchestrator.voice.fast_path_router import FastPathRouter, fallback_plan_from_text
+
+    # Stage a draft for Honest Guy: "Hi"
+    discard_pending_whatsapp_draft()
+    _DRAFT_STORE.save(
+        PendingWhatsAppDraft(
+            session_id="default",
+            recipient="Honest Guy",
+            recipient_verified="Honest Guy",
+            text="Hi",
+            engine="desktop_webview2",
+        )
+    )
+    try:
+        for phrase in ("yes", "send it", "send the message", "go ahead"):
+            plan = fallback_plan_from_text(phrase)
+            assert len(plan) == 1
+            assert plan[0].name == "social_message"
+            assert plan[0].args["confirmed"] is True
+            assert plan[0].args["recipient"] == "Honest Guy"
+            assert plan[0].args["text"] == "Hi"
+
+        # Desktop send with confirmed=True on staged draft MUST skip re-pressing Ctrl+Alt+/!
+        plat = _FakePlatform(title="WhatsApp", proc="msedgewebview2.exe")
+        pasted: list[str] = []
+        await send_whatsapp_desktop(
+            job_id="cf1",
+            platform_adapter=plat,
+            recipient="Honest Guy",
+            text="Hi",
+            confirmed=True,
+            paste_fn=lambda txt, _fn: (pasted.append(txt) or True),
+        )
+        assert ["ctrl", "alt", "/"] not in plat.hotkeys
+        assert "Honest Guy" not in pasted
+        assert plat.enters == 1
+    finally:
+        discard_pending_whatsapp_draft()
+
+    # Fast-path & named tab close for "close the tab" / "close the whatsapp tab" / "close flipkart tab"
+    router = FastPathRouter()
+    m_tab = router.match("close the tab")
+    assert m_tab is not None and m_tab.action == "close_tab"
+
+    p_wa = fallback_plan_from_text("close the whatsapp tab")
+    assert len(p_wa) == 1 and p_wa[0].name == "browser_task" and p_wa[0].args["action"] == "close_tab"
+    assert p_wa[0].args["site"] == "whatsapp"
+
+    p_fk = fallback_plan_from_text("close flipkart tab")
+    assert len(p_fk) == 1 and p_fk[0].name == "browser_task" and p_fk[0].args["action"] == "close_tab"
+    assert p_fk[0].args["site"] == "flipkart"
+

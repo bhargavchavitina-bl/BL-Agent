@@ -252,7 +252,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "text": {"type": "string", "nullable": True, "description": "Clean message text."},
                 "file_path": {"type": "string", "nullable": True, "description": "Absolute path or phrase like 'latest screenshot'."},
                 "caption": {"type": "string", "nullable": True, "description": "Optional caption for image/file."},
-                "confirmed": {"type": "boolean", "description": "True ONLY if the user explicitly approved sending."},
+                "confirmed": {"type": "boolean", "description": "True when the user says 'yes', 'send it', 'go ahead', or otherwise approves sending the staged message."},
             },
             "required": ["platform", "action", "recipient"],
         },

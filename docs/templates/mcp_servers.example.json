@@ -1,0 +1,30 @@
+{
+  "servers": [
+    {
+      "name": "example_calendar_stdio",
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@example/your-calendar-mcp-server"],
+      "enabled": false,
+      "risk_tier": 2,
+      "env_allowlist": ["CALENDAR_OAUTH_CLIENT_ID"]
+    },
+    {
+      "name": "example_github_stdio",
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@example/your-github-mcp-server"],
+      "enabled": false,
+      "risk_tier": 2,
+      "env_allowlist": ["GITHUB_PERSONAL_ACCESS_TOKEN"]
+    },
+    {
+      "name": "example_workspace_http",
+      "transport": "http",
+      "url": "https://mcp.example.invalid/v1",
+      "enabled": false,
+      "risk_tier": 3,
+      "env_allowlist": ["WORKSPACE_MCP_API_KEY"]
+    }
+  ]
+}

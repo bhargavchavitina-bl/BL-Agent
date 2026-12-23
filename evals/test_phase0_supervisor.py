@@ -464,10 +464,10 @@ async def test_14_async_job_queue_lifecycle_and_cancel() -> None:
 @pytest.mark.asyncio
 async def test_15_unbuilt_pack_and_error_sanitization() -> None:
     sup = Supervisor(log_startup=False)
-    env = await sup.dispatch("media.edit_edl")
+    env = await sup.dispatch("future.unbuilt_pack")
     assert env.status == "not_implemented"
     assert env.verified is False
-    assert "media.edit_edl" in (env.error or "")
+    assert "future.unbuilt_pack" in (env.error or "")
 
     raw_aiza = "Upstream error with key AIzaSyFAKEKEY1234567890abcdefg"
     raw_aq = "Auth failed AQ.Ab8RN6FAKEKEY1234567890abcdefg"
