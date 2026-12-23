@@ -3723,6 +3723,32 @@ class UniversalExecutor(BaseExecutor):
                     verified=False,
                 )
 
+        if plat == "whatsapp":
+            from orchestrator.adapters.whatsapp_sender import (
+                format_whatsapp_spoken_reply,
+                send_whatsapp_message,
+            )
+
+            env = await send_whatsapp_message(
+                recipient=recipient,
+                text=(caption or text).strip(),
+                attachment_path=file_path,
+                confirmed=confirmed,
+                page=cdp_page,
+                platform_adapter=self.platform,
+                extra_protected_hosts=getattr(self, "extra_protected_hosts", None),
+                wall_time_s=20.0,
+            )
+            return _standard_action_result(
+                ok=(env.status == "success" and env.verified),
+                status=env.status,
+                browser_or_app="WhatsApp",
+                tab_decision="reused" if env.status in {"success", "awaiting_approval", "partial"} else "blocked",
+                detail=format_whatsapp_spoken_reply(env),
+                verified=env.verified,
+                evidence=env.evidence,
+            )
+
         adapter = SocialMessagingAdapter(
             platform_adapter=self.platform,
             extra_protected_hosts=getattr(self, "extra_protected_hosts", None),
@@ -3739,7 +3765,7 @@ class UniversalExecutor(BaseExecutor):
                     confirmed=confirmed,
                     page=cdp_page,
                 ),
-                timeout=15.0,
+                timeout=20.0,
             )
         except asyncio.TimeoutError:
             return _standard_action_result(
@@ -3747,7 +3773,7 @@ class UniversalExecutor(BaseExecutor):
                 status="blocked",
                 browser_or_app=plat.capitalize(),
                 tab_decision="blocked",
-                detail=f"{plat.capitalize()} messaging action timed out after 15s (stopped safely without hanging).",
+                detail=f"{plat.capitalize()} messaging action timed out after 20s (stopped safely without hanging).",
                 verified=False,
             )
 

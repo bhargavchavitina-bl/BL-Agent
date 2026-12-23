@@ -312,3 +312,169 @@ def assert_safe_keyboard_target(
         )
 
     return True, "ok (verified target window)", snap
+
+
+def nudge_webview2_accessibility(hwnd: int) -> bool:
+    """Gently wake WebView2 UIA accessibility tree via WM_GETOBJECT on Chrome_RenderWidgetHostHWND."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        WM_GETOBJECT = 0x003D
+        OBJID_CLIENT = 0xFFFFFFFC
+        child_hwnd = 0
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum_child(ch: int, _lp: int) -> bool:
+            nonlocal child_hwnd
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(ch, cls_buf, 128)
+            if "Chrome_RenderWidgetHostHWND" in str(cls_buf.value or ""):
+                child_hwnd = int(ch)
+                return False
+            return True
+
+        user32.EnumChildWindows(hwnd, _enum_child, 0)
+        target = child_hwnd or int(hwnd)
+        user32.SendMessageTimeoutW(target, WM_GETOBJECT, 0, OBJID_CLIENT, 0x0002, 200, None)
+        return True
+    except Exception as exc:
+        logger.debug("nudge_webview2_accessibility failed: %s", exc)
+        return False
+
+
+def _find_whatsapp_hwnd_windows(extra_protected_hosts: set[str] | None = None) -> int:
+    """Locate a running WhatsApp Desktop window handle (excluding browser HUD/dashboard tabs)."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        found = 0
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum_top(hwnd: int, _lp: int) -> bool:
+            nonlocal found
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            tlen = int(user32.GetWindowTextLengthW(hwnd) or 0)
+            if tlen <= 0:
+                return True
+            tbuf = ctypes.create_unicode_buffer(tlen + 1)
+            user32.GetWindowTextW(hwnd, tbuf, tlen + 1)
+            title = str(tbuf.value or "").strip()
+            if "whatsapp" not in title.lower():
+                return True
+            if is_protected_app_tab("", title, extra_protected_hosts):
+                return True
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls_buf, 128)
+            cls_name = str(cls_buf.value or "").strip()
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            proc_name = ""
+            if pid.value:
+                try:
+                    kernel32 = ctypes.windll.kernel32
+                    h_proc = kernel32.OpenProcess(0x1000, False, pid.value)
+                    if h_proc:
+                        try:
+                            pbuf = ctypes.create_unicode_buffer(512)
+                            sz = wintypes.DWORD(512)
+                            if kernel32.QueryFullProcessImageNameW(h_proc, 0, pbuf, ctypes.byref(sz)):
+                                proc_name = str(pbuf.value or "").rsplit("\\", 1)[-1].lower()
+                        finally:
+                            kernel32.CloseHandle(h_proc)
+                except Exception:
+                    proc_name = ""
+            if is_browser_process(proc_name):
+                return True
+            if (
+                "whatsapp" in proc_name
+                or cls_name == "ApplicationFrameWindow"
+                or proc_name in {"applicationframehost.exe", "msedgewebview2.exe", "webview2.exe"}
+            ):
+                found = int(hwnd)
+                return False
+            return True
+
+        user32.EnumWindows(_enum_top, 0)
+        return found
+    except Exception as exc:
+        logger.debug("_find_whatsapp_hwnd_windows failed: %s", exc)
+        return 0
+
+
+def restore_and_focus_whatsapp_window(
+    *,
+    timeout_s: float = 5.0,
+    extra_protected_hosts: set[str] | None = None,
+) -> tuple[bool, str, ForegroundSnapshot]:
+    """Restore minimized WhatsApp Desktop, bypass Win32 foreground lock safely, and poll focus up to timeout_s."""
+    import time
+
+    if sys.platform != "win32":
+        snap = ForegroundSnapshot(readable=False)
+        return False, f"Native WhatsApp window activation is only supported on Windows (current: {sys.platform}).", snap
+
+    hwnd = _find_whatsapp_hwnd_windows(extra_protected_hosts)
+    if not hwnd:
+        snap = read_live_foreground_snapshot()
+        return False, "WhatsApp Desktop window not found.", snap
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        SW_RESTORE = 9
+        VK_MENU = 0x12
+        KEYEVENTF_KEYUP = 0x0002
+
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+
+        user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+        user32.SetForegroundWindow(hwnd)
+
+        # Fallback nudge if Windows foreground lock held focus on previous window
+        if int(user32.GetForegroundWindow() or 0) != hwnd:
+            fg = int(user32.GetForegroundWindow() or 0)
+            cur_tid = int(kernel32.GetCurrentThreadId())
+            fg_tid = int(user32.GetWindowThreadProcessId(fg, None)) if fg else 0
+            attached = False
+            try:
+                if fg_tid and fg_tid != cur_tid:
+                    attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+                # Synthetic Alt tap unlocks SetForegroundWindow gently
+                user32.keybd_event(VK_MENU, 0, 0, 0)
+                user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                if attached and fg_tid and fg_tid != cur_tid:
+                    user32.AttachThreadInput(fg_tid, cur_tid, False)
+    except Exception as exc:
+        logger.debug("restore_and_focus_whatsapp_window nudge failed: %s", exc)
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    last_reason = "WhatsApp Desktop did not gain foreground focus."
+    while True:
+        allowed, reason, snap = assert_safe_keyboard_target(
+            expected_app="whatsapp",
+            expected_domains={"web.whatsapp.com"},
+            extra_protected_hosts=extra_protected_hosts,
+        )
+        if allowed:
+            nudge_webview2_accessibility(hwnd)
+            return True, "ok (WhatsApp Desktop focused)", snap
+        last_reason = reason
+        if time.monotonic() >= deadline:
+            return False, last_reason, snap
+        time.sleep(0.15)
